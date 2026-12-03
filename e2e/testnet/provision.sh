@@ -5,9 +5,18 @@
 #
 # The testnet has no LEZ faucet. Native balance reaches a LEZ account one way only: a note
 # the Bedrock node's wallet holds (mined PoW rewards on the PoWClaim key) is deposited into
-# the LEZ channel with the payer's id as metadata, and LEZ credits it once the deposit is
+# the LEZ channel with the recipient as metadata, and LEZ credits it once the deposit is
 # final on Bedrock (8 to 10 hours on the testnet). Every step checks before it acts, so a
 # re-run resumes: the payer is minted once, a pending deposit is waited for, not repeated.
+#
+# Deposit metadata on LEZ 0.4 (v0.4.1): borsh of
+#   DepositMetadata { recipient: DepositRecipient::Identified(PublicAccountEvidence::Key(key)) }
+# where `key` is the payer's INITIAL KEY (33 bytes: the key type byte, then the 32-byte key
+# commitment; `mint_payer` prints it as 66 hex on its second line, `--public-key` alone), so
+# the bytes are hex `0100` followed by the 66 hex of the key (lib.sh `deposit_metadata_json`).
+# A deposit names a key, not an account id, because it may credit an account that has never
+# existed on LEZ. LEZ 0.3 took the raw 32-byte account id (`DepositMetadata { recipient_id }`);
+# that form is not credited on 0.4.
 #
 # Steps:
 #   payer   mint the LEZ payer (a wallet under E2E_STATE); needs no chain
@@ -142,8 +151,9 @@ step_fund() {
         local note body resp
         note=$(bedrock_wallet "$key" | jq -r --argjson a "$DEPOSIT_AMOUNT" \
             '[.notes | to_entries[] | select(.value == $a) | .key][0]')
+        # The recipient is the payer's initial key, not its id (the header comment).
         body=$(jq -cn --arg ch "$LEZ_CHANNEL_ID" --arg note "$note" --arg key "$key" \
-            --argjson meta "$(account_bytes_json "$payer")" \
+            --argjson meta "$(deposit_metadata_json "$(payer_public_key)")" \
             '{tip:null, deposit:{channel_id:$ch, inputs:[$note], metadata:$meta},
               change_public_key:$key, funding_public_keys:[$key], max_tx_fee:100000}')
         resp=$(bedrock -X POST -H 'content-type: application/json' "http://$BEDROCK_HTTP/channel/deposit" \
@@ -178,9 +188,9 @@ step_status() {
     key=$(funding_key)
     say "node:    $(bedrock_info | jq -c '{slot, height, lib_slot, state}')"
     say "L1 $key: $(bedrock_wallet "$key" | jq -c '{balance, notes: (.notes | length)}')"
-    [ -n "$payer" ] && say "payer $payer: L2 balance $(lez_balance "$payer")"
+    [ -n "$payer" ] && say "payer $payer (key $(state_get payer_public_key)): L2 balance $(lez_balance "$payer")"
     [ -n "$(state_get pending_deposit)" ] && say "pending deposit $(state_get pending_deposit)"
-    say "zone:    $(zone / | jq -c '{head, newest_published, newest_finalized}' 2>/dev/null || echo 'not running')"
+    say "zone:    $(zone / | jq -c '{head, tree, inconsistencies, newest_published, newest_finalized}' 2>/dev/null || echo 'not running')"
 }
 
 case "$STEP" in

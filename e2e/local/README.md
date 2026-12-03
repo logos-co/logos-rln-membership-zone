@@ -1,4 +1,16 @@
+<!-- markdownlint-configure-file {
+  "MD013": { "line_length": 100, "tables": false, "code_blocks": false }
+} -->
 # The local target: the whole stack on one machine
+
+**v0.3, not yet ported to 0.4.** Everything below was written for LEZ v0.3.2, the node 0.3.2
+and the lez-rln branch `feat/rln-zone-events`: the stack, the scenarios and their asserts
+(`bedrock_status`, `active`, `removed`, a 20-element path, `TREE_ID` / `PROGRAM_ACCOUNT_ID`,
+`lez_preview`) do not match the 0.4 zone (LEZ v0.4.1 blocks with receipts, depth 9, the keys
+`channel_status`, `in_tree`, `status`, `ended`, `REGISTRATION_PROGRAM` / `REGISTRY_ID` /
+`LEZ_FIRST_SLOT`), and lez-rln at the deployed revision `ef874a4` ships no `slash_member`.
+The scripts are kept unchanged until a 0.4 local stack exists; the 0.4 verification runs on the
+testnet (`e2e/testnet/`, `parity.sh`).
 
 `run.sh` builds and runs everything the Zone needs, under this folder, and drives every
 scenario against it: a Bedrock dev node in docker, a LEZ v0.3.2 sequencer built from source on
@@ -44,9 +56,9 @@ bash e2e/local/run.sh purge            # down, then remove the clones and their 
 (tools, clones), `build` (guest in docker, lez-rln bins, Zone bins), `bedrock` (the dev node),
 `up` (payer, LEZ sequencer, program, `zone.env`), `zone` (the sequencer on `:3000`, the indexer
 on `:3001`), `scenarios`, `logs`; its own output goes to `logs/run-all.log` too. Each step
-resumes on its own: a clone, a built binary, a running node or a published program is kept. The first run
-builds for a long time (the guest in docker, the LEZ sequencer, the Zone: half an hour on a
-laptop); the second starts in a minute. `bedrock` after a `down` builds the node's docker image
+resumes on its own: a clone, a built binary, a running node or a published program is kept. The
+first run builds for a long time (the guest in docker, the LEZ sequencer, the Zone: half an hour
+on a laptop); the second starts in a minute. `bedrock` after a `down` builds the node's docker image
 again (`down` wipes it with the chain), ten minutes.
 
 `scenarios` runs, in order and each to its own log, the flow (`register`, `proof`, `slash`,

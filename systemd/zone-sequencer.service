@@ -1,6 +1,8 @@
 # The Zone sequencer as a systemd user service (systemctl --user). Install and operation:
-# README.md, "As a service". The repository is expected at
-# ~/logos-rln-membership-zone with a release build and a .env; adjust the three paths otherwise.
+# README.md, "As a service" (WSL2: enable-linger and XDG_RUNTIME_DIR). The repository is
+# expected at ~/logos-rln-membership-zone with a release build and a .env (BEDROCK_URL,
+# FUNDING_PK, ZONE_CHANNEL_NAME, LEZ_CHANNEL_ID, LEZ_FIRST_SLOT, REGISTRATION_PROGRAM,
+# REGISTRY_ID, ...; .env.example documents every variable); adjust the three paths otherwise.
 
 [Unit]
 Description=RLN Membership Zone sequencer
@@ -13,7 +15,7 @@ WorkingDirectory=%h/logos-rln-membership-zone
 EnvironmentFile=%h/logos-rln-membership-zone/.env
 Environment=RUST_LOG=warn,zone=info,logos_blockchain=info
 ExecStart=%h/logos-rln-membership-zone/target/release/zone
-# The node stops on SIGINT (Ctrl-C) and closes its store; stop it the same way.
+# The node stops on SIGINT (Ctrl-C) and saves its state files; stop it the same way.
 KillSignal=SIGINT
 TimeoutStopSec=30
 Restart=on-failure

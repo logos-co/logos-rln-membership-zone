@@ -1,8 +1,9 @@
 //! Verify an RLN proof (`generate_proof`'s file) against the valid-root window the Zone
-//! node serves: its `GET /roots/{window_size}` answer, the newest roots with the batches that
-//! carried them to Bedrock, handed in as JSON (`--roots`, `ZONE_ROOTS`) or fetched from
-//! `--zone-url`. This is the validator side of a Module: the proof is valid when the zkSNARK
-//! verifies and its root is one of the window. A root counts once a batch carries it; with
+//! node serves: its `GET /roots/{window_size}` answer, the newest roots (at the program's tree
+//! depth) with the batches that carried them to Bedrock, handed in as JSON (`--roots`,
+//! `ZONE_ROOTS`) or fetched from `--zone-url`. This is the validator side of a Module: the proof
+//! is valid when the zkSNARK verifies and its root is one of the window, each root lifted to
+//! Zerokit's circuit depth as the Module does. A root counts once a batch carries it; with
 //! `--finalized-only`, once that batch is finalized on Bedrock.
 //!
 //! ```bash
@@ -17,8 +18,8 @@ use std::{fs, path::PathBuf, process::ExitCode};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Parser;
 use rln::prelude::{
-    CanonicalDeserialize, CanonicalSerialize, Fr, Hasher, PoseidonHash, Proof, RLNBuilder,
-    RLNProofValues, default_graph_single, default_zkey_single, hash_to_field_le,
+    CanonicalDeserialize, CanonicalSerialize, DEFAULT_TREE_DEPTH, Fr, Hasher, PoseidonHash, Proof,
+    RLNBuilder, RLNProofValues, default_graph_single, default_zkey_single, hash_to_field_le,
 };
 use serde::Deserialize;
 
@@ -58,6 +59,8 @@ struct ProofFile {
 /// The Zone's `/roots/{window_size}` answer, the fields read.
 #[derive(Deserialize)]
 struct Roots {
+    /// The program's tree depth, the roots' depth.
+    depth: usize,
     head: Head,
     roots: Vec<RootEntry>,
 }
@@ -80,12 +83,12 @@ struct RootEntry {
 struct BatchEntry {
     /// The Zone SDK's word for where the batch stands on Bedrock: `pending`, `adopted` or
     /// `finalized`.
-    bedrock_status: String,
+    channel_status: String,
 }
 
 impl BatchEntry {
     fn is_finalized(&self) -> bool {
-        self.bedrock_status == "finalized"
+        self.channel_status == "finalized"
     }
 }
 
@@ -100,7 +103,7 @@ impl RootEntry {
     fn describe(&self) -> String {
         match self.batches.first() {
             Some(b) if b.is_finalized() => "finalized on Bedrock".into(),
-            Some(b) => format!("in a batch, {} on Bedrock", b.bedrock_status),
+            Some(b) => format!("in a batch, {} on Bedrock", b.channel_status),
             None => "in no batch".into(),
         }
     }
@@ -120,6 +123,22 @@ fn fr_to_hex(fr: &Fr) -> String {
     fr.serialize_compressed(&mut out[..])
         .expect("an Fr is 32 bytes");
     hex::encode(out)
+}
+
+/// The root of the depth-`DEFAULT_TREE_DEPTH` tree whose only non-empty subtree at `depth` has
+/// root `root`: what a proof made from the Zone's proof carries (`generate_proof` lifts the
+/// same way, as a Module does).
+fn lift_root(root: Fr, depth: usize) -> Fr {
+    let mut zero = Fr::default();
+    for _ in 0..depth {
+        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
+    }
+    let mut lifted = root;
+    for _ in depth..DEFAULT_TREE_DEPTH {
+        lifted = Hasher::<PoseidonHash>::hash_pair(lifted, zero);
+        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
+    }
+    lifted
 }
 
 async fn run(args: &Args) -> Result<bool> {
@@ -181,7 +200,7 @@ async fn run(args: &Args) -> Result<bool> {
         .iter()
         .filter(|e| e.counts(args.finalized_only))
     {
-        valid_roots.push(fr_from_hex(&entry.root, "root")?);
+        valid_roots.push(lift_root(fr_from_hex(&entry.root, "root")?, window.depth));
     }
     println!(
         "zone at LEZ block {}: {} root(s) in the window, {} carried by a batch{}",
@@ -196,7 +215,12 @@ async fn run(args: &Args) -> Result<bool> {
     );
     // Where the proof's root stands, said before the outcome so a refusal reads with its cause.
     let root = fr_to_hex(&values.root());
-    match window.roots.iter().find(|e| e.root == root) {
+    let lifted = |e: &RootEntry| {
+        fr_from_hex(&e.root, "root")
+            .map(|r| fr_to_hex(&lift_root(r, window.depth)))
+            .unwrap_or_default()
+    };
+    match window.roots.iter().find(|e| lifted(e) == root) {
         Some(entry) => {
             println!(
                 "proof root {root} = the Zone's root to LEZ block {} ({})",
@@ -215,10 +239,16 @@ async fn run(args: &Args) -> Result<bool> {
                 );
             }
         }
-        None if window.head.root == root => println!(
-            "proof root {root} is the Zone's root at its LEZ head, in no batch yet: the proof \
+        None if fr_from_hex(&window.head.root, "head root")
+            .map(|r| fr_to_hex(&lift_root(r, window.depth)))
+            .unwrap_or_default()
+            == root =>
+        {
+            println!(
+                "proof root {root} is the Zone's root at its LEZ head, in no batch yet: the proof \
              is refused until a batch carries it"
-        ),
+            )
+        }
         None => println!(
             "proof root {root} is not in the window (taken at the Zone's root {})",
             file.zone_root
@@ -262,19 +292,19 @@ mod test {
     /// The Zone's `/roots` answer as read here: extra keys are ignored, a root counts once a
     /// batch carries it, finalized when asked.
     #[test]
-    fn test_root_entries_count_by_bedrock_status() {
+    fn test_root_entries_count_by_channel_status() {
         let window: Roots = serde_json::from_str(
-            r#"{"head": {"lez_block_id": 9, "root": "aa", "lez_timestamp_ms": 1},
+            r#"{"depth": 9, "head": {"lez_block_id": 9, "root": "aa", "lez_timestamp_ms": 1},
                 "roots": [
                   {"root": "r1", "from_lez_block_id": 3, "to_lez_block_id": 4,
-                   "batches": [{"bedrock_status": "pending", "msg_id": "m1"}]},
+                   "batches": [{"channel_status": "pending", "msg_id": "m1"}]},
                   {"root": "r2", "to_lez_block_id": 2,
-                   "batches": [{"bedrock_status": "finalized", "l1_slot": 7}]},
+                   "batches": [{"channel_status": "finalized", "l1_slot": 7}]},
                   {"root": "r3", "to_lez_block_id": 1, "batches": []}
                 ]}"#,
         )
         .unwrap();
-        assert_eq!(window.head.lez_block_id, 9);
+        assert_eq!((window.depth, window.head.lez_block_id), (9, 9));
         assert_eq!(
             window
                 .roots

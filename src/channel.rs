@@ -1,12 +1,12 @@
-//! The Zone channel as a consumer keeps it, after LEZ's `chain_state`: a final tier
-//! (irreversible, from the finalized inscriptions) and a head that is always the final state
-//! folded over the view, the unfinalized message lineage the Zone SDK reports. Every node
-//! holding the same view derives the same head, and the pin is the view's last entry.
+//! The zone channel as a consumer keeps it: a final tier (irreversible, from the finalized
+//! inscriptions) and a head that is always the final state replayed over the view, the
+//! unfinalized message lineage the Zone SDK reports. Every node holding the same view derives
+//! the same head, and the parent of the next inscription is the view's last entry.
 //!
-//! A fold applies one batch the way LEZ applies one block: the batch must chain on the tip
-//! (`from_lez_block_id` continues it), its changes must replay to its `root_after`, and the
-//! judge (the indexer's own tree derived from LEZ) must agree with that root. A batch that
-//! fails parks: the tip freezes and every later entry parks after it, the LEZ semantics.
+//! A replay applies one batch the way LEZ applies one block: the batch must chain on the
+//! statement (`from_lez_block_id` continues it), its changes must replay to its `root_after`,
+//! and the derivation (the indexer's own tree mirrored from LEZ) must agree with that root. A
+//! batch that fails parks: the statement freezes and every later entry parks after it.
 //!
 //! A correction (RFC "Failure Handling") is a batch that starts inside the span the channel
 //! already covers: the sequencer says the channel's statements from that block on were wrong
@@ -14,9 +14,9 @@
 //! restates the tree from there. It must start right after a batch the channel still stands
 //! by (one that ends at `from - 1` in the effective lineage, or the registry's first block,
 //! where the tree is empty), its changes replay on that batch's tree, and it may not end
-//! before the tip. It applies under the same checks (replay, judge), moves a frozen tip too,
-//! and supersedes every applied batch whose span it re-covers: their roots are not valid any
-//! more. Its size is the changes since the first wrong batch, not the whole tree.
+//! before the statement. It applies under the same checks (replay, derivation), moves a frozen
+//! statement too, and supersedes every applied batch whose span it re-covers: their roots are
+//! not valid any more. Its size is the changes since the first wrong batch, not the whole tree.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -24,14 +24,14 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use borsh::{BorshDeserialize, BorshSerialize};
 use lb_core::mantle::ops::channel::MsgId;
 use prost::Message as _;
-use rln::prelude::{Fr, PoseidonHash};
+use rln::prelude::{PoseidonHash, RLNMerkleProof};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
-use zerokit_utils::merkle_tree::{OptimalMerkleConfig, OptimalMerkleTree, ZerokitMerkleTree};
+use zerokit_utils::merkle_tree::{OptimalMerkleTree, ZerokitMerkleTree};
 
 use crate::{
     batch::{Batch, Change, Kind},
-    reader::{ProofPath, TREE_DEPTH, fr_from_bytes_le, fr_to_bytes_le, proof_path_at, short},
+    registry::{empty_tree, fr_from_bytes_le, fr_to_bytes_le, proof_at, short},
 };
 
 /// One inscription on the channel's message lineage.
@@ -56,15 +56,16 @@ impl ChannelEntry {
     }
 }
 
-/// The parent the next batch must chain on.
+/// What the channel states so far: the LEZ block its newest applied batch covers to and the
+/// root it states there; the next batch must chain on it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Tip {
+pub struct Statement {
     pub to_lez_block_id: u64,
     #[serde(with = "hex::serde")]
     pub root: [u8; 32],
 }
 
-impl From<&Batch> for Tip {
+impl From<&Batch> for Statement {
     fn from(batch: &Batch) -> Self {
         let mut root = [0u8; 32];
         if batch.root_after.len() == 32 {
@@ -90,8 +91,8 @@ pub enum PublishRecord {
     Stale,
 }
 
-/// Why a batch does not apply on a tip (LEZ `BlockIngestError`, the batch's checks; the two
-/// last variants are the judge's and have no LEZ counterpart).
+/// Why a batch does not apply on a statement: the batch's own checks, then the derivation's
+/// (the two last variants).
 #[derive(Debug, Clone, PartialEq, thiserror::Error, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum BatchIngestError {
@@ -101,34 +102,34 @@ pub enum BatchIngestError {
     Deserialize(String),
     #[error("Unexpected block id: expected {expected}, got {got}")]
     UnexpectedBlockId { expected: u64, got: u64 },
-    /// The changes replay to `computed`, the batch claims `claimed`.
-    #[error("Hash mismatch: computed {computed}, claimed {claimed}")]
-    HashMismatch { computed: String, claimed: String },
-    /// The judge's tree derived from LEZ says `derived` at `to_lez_block_id`.
-    #[error("Derivation mismatch: derived {derived}, claimed {claimed}")]
-    DerivationMismatch { derived: String, claimed: String },
+    /// The changes replay to `computed`, the batch states `stated`.
+    #[error("Hash mismatch: computed {computed}, stated {stated}")]
+    HashMismatch { computed: String, stated: String },
+    /// The tree mirrored from LEZ says `derived` at `to_lez_block_id`.
+    #[error("Derivation mismatch: derived {derived}, stated {stated}")]
+    DerivationMismatch { derived: String, stated: String },
     #[error("LEZ not read up to block {to} yet")]
     LezNotRead { to: u64 },
 }
 
 impl BatchIngestError {
-    /// Whether the failure may pass later: the judge has not read LEZ that far yet.
+    /// Whether the failure may pass later: the derivation has not read LEZ that far yet.
     pub const fn is_retryable(&self) -> bool {
         matches!(self, Self::LezNotRead { .. })
     }
 }
 
-/// Outcome of feeding a batch to a tip.
+/// Outcome of feeding a batch to a statement.
 #[derive(Debug, PartialEq)]
 pub enum AcceptOutcome {
-    /// Chained and applied; the tip advances.
+    /// Chained and applied; the statement advances.
     Applied(Vec<Change>),
     /// A duplicate re-delivery of an already-applied batch. No state change.
     AlreadyApplied,
-    /// Did not chain or failed to apply; the tip stays frozen.
+    /// Did not chain or failed to apply; the statement stays frozen.
     Parked(BatchIngestError),
     /// Chained but failed to apply, possibly transiently ([`BatchIngestError::is_retryable`]);
-    /// nothing recorded, tip and state untouched. The caller retries later.
+    /// nothing recorded, statement and state untouched. The caller retries later.
     RetryableFailure(BatchIngestError),
 }
 
@@ -139,39 +140,41 @@ pub struct StallReason {
     pub msg: [u8; 32],
     pub l1_slot: u64,
     pub error: BatchIngestError,
-    /// Later finalized batches that could not apply since (parked after it, the tip being frozen).
+    /// Later finalized batches that could not apply since (parked after it, the statement
+    /// being frozen).
     pub orphans_since: u64,
 }
 
-/// What the tree derived from LEZ is at a block: the indexer's own derivation. The sequencer
-/// has no judge (`None`): its batches are its own tree's roots.
-pub trait Judge {
+/// What the tree mirrored from LEZ is at a block: the indexer's own derivation (RFC
+/// "Derivation Rules"). The sequencer has none (`None`): its batches are its own tree's roots.
+pub trait Derivation {
     /// The tree's root at `to_lez_block_id`; `None` while LEZ is not read that far.
-    fn root_at(&self, to_lez_block_id: u64) -> Option<[u8; 32]>;
+    fn derived_root_at(&self, to_lez_block_id: u64) -> Option<[u8; 32]>;
 }
 
-/// Whether `batch` corrects a channel whose tip is `tip`: it starts inside the covered span.
-pub fn is_correction(tip: Option<&Tip>, batch: &Batch) -> bool {
-    tip.is_some_and(|tip| batch.from_lez_block_id <= tip.to_lez_block_id)
+/// Whether `batch` corrects a channel whose statement is `statement`: it starts inside the
+/// covered span.
+pub fn is_correction(statement: Option<&Statement>, batch: &Batch) -> bool {
+    statement.is_some_and(|s| batch.from_lez_block_id <= s.to_lez_block_id)
 }
 
-/// `base` after `batch`, and the judge, if any, agrees. `base` is the tree the batch replays
-/// on: the tree at `tip` for a batch that chains on it (the empty tree for the first batch, on
-/// `first_lez_block_id`), the tree the channel states at `from - 1` for a correction
-/// (`None` when no applied batch ends there: the correction does not chain). A batch may not
-/// end before it starts or before the tip.
+/// `base` after `batch`, and the derivation, if any, agrees. `base` is the tree the batch
+/// replays on: the tree at `statement` for a batch that chains on it (the empty tree for the
+/// first batch, on `first_lez_block_id`), the tree the channel states at `from - 1` for a
+/// correction (`None` when no applied batch ends there: the correction does not chain). A
+/// batch may not end before it starts or before the statement.
 fn apply_batch(
     first_lez_block_id: u64,
-    tip: Option<&Tip>,
+    statement: Option<&Statement>,
     batch: &Batch,
     base: Option<&ReplayTree>,
-    judge: Option<&dyn Judge>,
+    derivation: Option<&dyn Derivation>,
 ) -> Result<ReplayTree, BatchIngestError> {
-    let expected = tip.map_or(first_lez_block_id, |tip| tip.to_lez_block_id + 1);
+    let expected = statement.map_or(first_lez_block_id, |s| s.to_lez_block_id + 1);
     let (from, to) = (batch.from_lez_block_id, batch.to_lez_block_id);
-    let correction = is_correction(tip, batch);
+    let correction = is_correction(statement, batch);
     // A gap, a correction after no batch the channel stands by, a span that ends before it
-    // starts or before the tip.
+    // starts or before the statement.
     let Some(base) = base.filter(|_| from == expected || correction) else {
         return Err(BatchIngestError::UnexpectedBlockId {
             expected,
@@ -190,28 +193,28 @@ fn apply_batch(
             batch.root_after.len()
         )));
     }
-    let claimed = Tip::from(batch).root;
+    let stated = Statement::from(batch).root;
     let mut next = base.clone();
     next.apply(&batch.changes)
         .map_err(|e| BatchIngestError::Deserialize(format!("{e:#}")))?;
     let computed = next.root();
-    if computed != claimed {
+    if computed != stated {
         return Err(BatchIngestError::HashMismatch {
             computed: hex::encode(computed),
-            claimed: hex::encode(claimed),
+            stated: hex::encode(stated),
         });
     }
-    if let Some(judge) = judge {
-        match judge.root_at(batch.to_lez_block_id) {
+    if let Some(derivation) = derivation {
+        match derivation.derived_root_at(batch.to_lez_block_id) {
             None => {
                 return Err(BatchIngestError::LezNotRead {
                     to: batch.to_lez_block_id,
                 });
             }
-            Some(derived) if derived != claimed => {
+            Some(derived) if derived != stated => {
                 return Err(BatchIngestError::DerivationMismatch {
                     derived: hex::encode(derived),
-                    claimed: hex::encode(claimed),
+                    stated: hex::encode(stated),
                 });
             }
             Some(_) => {}
@@ -234,12 +237,7 @@ impl ReplayTree {
     /// The empty tree, what every registry starts from.
     pub fn empty() -> Self {
         Self {
-            tree: OptimalMerkleTree::<PoseidonHash>::new(
-                TREE_DEPTH,
-                Fr::default(),
-                OptimalMerkleConfig::default(),
-            )
-            .expect("an in-memory tree of depth 20"),
+            tree: empty_tree(),
             leaves: BTreeMap::new(),
         }
     }
@@ -294,18 +292,18 @@ impl ReplayTree {
         changes
     }
 
-    /// The Merkle proof path of the leaf at `leaf_index` at this tree's root, if the leaf is
-    /// set (RLN-API form).
-    pub fn proof_path(&self, leaf_index: u64) -> Option<ProofPath> {
-        proof_path_at(&self.tree, leaf_index)
+    /// The Merkle proof of the leaf at `leaf_index` at this tree's root, if the leaf is set:
+    /// the leaf and the path from it up.
+    pub fn proof(&self, leaf_index: u64) -> Option<([u8; 32], RLNMerkleProof)> {
+        proof_at(&self.tree, leaf_index)
     }
 }
 
-/// The head after folding one view entry.
-struct Fold {
+/// The head after replaying one view entry.
+struct Replayed {
     state: ReplayTree,
-    tip: Option<Tip>,
-    /// The batch's changes, when the fold applied it; the error when it did not.
+    statement: Option<Statement>,
+    /// The batch's changes, when the replay applied it; the error when it did not.
     outcome: Result<Vec<Change>, BatchIngestError>,
 }
 
@@ -329,7 +327,7 @@ impl FinalEntry {
         Batch::decode(hex::decode(hex).ok()?.as_slice()).ok()
     }
 
-    /// Whether the judge has still to decide it (LEZ not read that far yet).
+    /// Whether the derivation has still to decide it (LEZ not read that far yet).
     pub fn is_waiting(&self) -> bool {
         self.error
             .as_ref()
@@ -337,7 +335,7 @@ impl FinalEntry {
     }
 }
 
-/// The persisted form of the view (LEZ `StoredView`).
+/// The persisted form of the view.
 #[derive(BorshSerialize, BorshDeserialize)]
 struct StoredView {
     final_msg: [u8; 32],
@@ -352,22 +350,23 @@ struct StoredEntry {
 }
 
 /// The final tier (irreversible, from `finalized`) and the head, which is always the final
-/// state folded over `view`.
+/// state replayed over `view`.
 pub struct ZoneChain {
-    /// The LEZ block the first batch starts at (the program's deployment block).
+    /// The LEZ block the first batch starts at.
     first_lez_block_id: u64,
     final_state: ReplayTree,
-    final_tip: Option<Tip>,
+    final_statement: Option<Statement>,
     /// The newest finalized entry on the message lineage, batch or not.
     final_msg: MsgId,
     /// Every finalized entry, in lineage order.
     final_entries: Vec<FinalEntry>,
-    /// The first finalized batch that could not apply, if any: the final tip is frozen there.
+    /// The first finalized batch that could not apply, if any: the final statement is frozen
+    /// there.
     stall: Option<StallReason>,
     /// The unfinalized message lineage, oldest first, chained on `final_msg`.
     view: Vec<ChannelEntry>,
-    /// `folds[i]` is the head after folding `view[..=i]`.
-    folds: Vec<Fold>,
+    /// `replayed[i]` is the head after replaying `view[..=i]`.
+    replayed: Vec<Replayed>,
 }
 
 impl ZoneChain {
@@ -376,24 +375,24 @@ impl ZoneChain {
         Self {
             first_lez_block_id,
             final_state: ReplayTree::empty(),
-            final_tip: None,
+            final_statement: None,
             final_msg: MsgId::root(),
             final_entries: vec![],
             stall: None,
             view: vec![],
-            folds: vec![],
+            replayed: vec![],
         }
     }
 
     /// State restored from a persisted final tier (the entries replay in order with the outcome
-    /// they were judged with: an applied batch moves the tip, the first parked one freezes it
-    /// as the stall, the ones parked after it count, a later applied one, a correction, ends the
-    /// stall) and the persisted view.
+    /// they were decided with: an applied batch moves the statement, the first parked one
+    /// freezes it as the stall, the ones parked after it count, a later applied one, a
+    /// correction, ends the stall) and the persisted view.
     pub fn restore(
         first_lez_block_id: u64,
         final_entries: Vec<FinalEntry>,
         view: &[u8],
-        judge: Option<&dyn Judge>,
+        derivation: Option<&dyn Derivation>,
     ) -> Result<Self> {
         let mut chain = Self::new(first_lez_block_id);
         for entry in final_entries {
@@ -403,13 +402,13 @@ impl ZoneChain {
                         let base = chain.base_for(&batch, true);
                         chain.final_state = apply_batch(
                             first_lez_block_id,
-                            chain.final_tip.as_ref(),
+                            chain.final_statement.as_ref(),
                             &batch,
                             base.as_ref(),
                             None,
                         )
                         .map_err(|e| anyhow!("final batch msg {}: {e}", short(&entry.msg)))?;
-                        chain.final_tip = Some(Tip::from(&batch));
+                        chain.final_statement = Some(Statement::from(&batch));
                         chain.stall = None;
                     }
                     Some(error) if error.is_retryable() => {}
@@ -430,13 +429,13 @@ impl ZoneChain {
             chain.final_entries.push(entry);
         }
         if !view.is_empty() {
-            chain.restore_view(view, judge)?;
+            chain.restore_view(view, derivation)?;
         }
         Ok(chain)
     }
 
-    pub fn final_tip(&self) -> Option<&Tip> {
-        self.final_tip.as_ref()
+    pub fn final_statement(&self) -> Option<&Statement> {
+        self.final_statement.as_ref()
     }
 
     pub fn final_msg(&self) -> MsgId {
@@ -459,22 +458,22 @@ impl ZoneChain {
     pub fn view_outcomes(
         &self,
     ) -> impl Iterator<Item = (&ChannelEntry, &Result<Vec<Change>, BatchIngestError>)> {
-        self.view.iter().zip(self.folds.iter().map(|f| &f.outcome))
+        self.view
+            .iter()
+            .zip(self.replayed.iter().map(|r| &r.outcome))
     }
 
-    /// Parent the next batch must chain on.
-    pub fn head_tip(&self) -> Option<&Tip> {
-        self.folds
+    /// What the head states: what the next batch must chain on.
+    pub fn head_statement(&self) -> Option<&Statement> {
+        self.replayed
             .last()
-            .map_or(self.final_tip.as_ref(), |fold| fold.tip.as_ref())
+            .map_or(self.final_statement.as_ref(), |r| r.statement.as_ref())
     }
 
-    /// The tree at the head tip: the final state folded over the view, the tree of the newest
-    /// applied batch, whose root is the newest valid root.
+    /// The tree at the head statement: the final state replayed over the view, the tree of the
+    /// newest applied batch, whose root is the newest valid root.
     pub fn head_state(&self) -> &ReplayTree {
-        self.folds
-            .last()
-            .map_or(&self.final_state, |fold| &fold.state)
+        self.replayed.last().map_or(&self.final_state, |r| &r.state)
     }
 
     /// The root the head's replay is at.
@@ -483,10 +482,10 @@ impl ZoneChain {
         self.head_state().root()
     }
 
-    /// The batches this reader parked, judged wrong and standing: in the final tier (the stall
+    /// The batches this node parked, decided wrong and standing: in the final tier (the stall
     /// and the ones parked after it, and the ones a correction since answered) and in the view.
-    /// A reader that applied the same batch unjudged counts it superseded instead, once a
-    /// correction re-covers it; both leave its root out.
+    /// A node that applied the same batch without a derivation counts it superseded instead,
+    /// once a correction re-covers it; both leave its root out.
     pub fn parked(&self) -> usize {
         let final_parked = self
             .final_entries
@@ -494,9 +493,9 @@ impl ZoneChain {
             .filter(|f| f.error.as_ref().is_some_and(|e| !e.is_retryable()))
             .count();
         let view_parked = self
-            .folds
+            .replayed
             .iter()
-            .filter(|fold| fold.outcome.as_ref().is_err_and(|e| !e.is_retryable()))
+            .filter(|r| r.outcome.as_ref().is_err_and(|e| !e.is_retryable()))
             .count();
         final_parked + view_parked
     }
@@ -530,7 +529,7 @@ impl ZoneChain {
     /// the empty tree for the registry's first block, else the tree after the applied batch
     /// ending at `from - 1` in the effective lineage (the applied batches less the ones a
     /// later correction re-covered); `None` when no batch ends there. Over the final tier
-    /// and the folds so far, or the final tier alone (`final_only`, for a batch finalizing).
+    /// and the replays so far, or the final tier alone (`final_only`, for a batch finalizing).
     /// A boundary inside the final tier replays the tier from the empty tree: a correction
     /// that far back is rare (a batch finalized hours ago), the view holds its tree otherwise.
     pub fn state_before(&self, from: u64, final_only: bool) -> Option<ReplayTree> {
@@ -549,9 +548,9 @@ impl ZoneChain {
         let view_batches = self
             .view
             .iter()
-            .zip(&self.folds)
+            .zip(&self.replayed)
             .enumerate()
-            .filter(|(_, (_, fold))| fold.outcome.is_ok())
+            .filter(|(_, (_, r))| r.outcome.is_ok())
             .filter_map(|(i, (e, _))| Some((Held::View(i), e.batch.clone()?)));
         let mut effective: Vec<(Held, Batch)> = vec![];
         let applied: Vec<(Held, Batch)> = if final_only {
@@ -579,7 +578,7 @@ impl ZoneChain {
             return None;
         }
         match held {
-            Held::View(i) => Some(self.folds[*i].state.clone()),
+            Held::View(i) => Some(self.replayed[*i].state.clone()),
             Held::Final if effective.len() == self.final_effective_len() => {
                 Some(self.final_state.clone())
             }
@@ -613,19 +612,19 @@ impl ZoneChain {
         effective.len()
     }
 
-    /// The tree `batch` replays on when it reaches the tip: the tip's tree for a batch that
-    /// chains on it, the tree the channel states at `from - 1` for a correction.
+    /// The tree `batch` replays on when it reaches the statement: the statement's tree for a
+    /// batch that chains on it, the tree the channel states at `from - 1` for a correction.
     fn base_for(&self, batch: &Batch, final_only: bool) -> Option<ReplayTree> {
-        let (state, tip) = if final_only {
-            (&self.final_state, self.final_tip.as_ref())
+        let (state, statement) = if final_only {
+            (&self.final_state, self.final_statement.as_ref())
         } else {
-            self.folds
+            self.replayed
                 .last()
-                .map_or((&self.final_state, self.final_tip.as_ref()), |fold| {
-                    (&fold.state, fold.tip.as_ref())
+                .map_or((&self.final_state, self.final_statement.as_ref()), |r| {
+                    (&r.state, r.statement.as_ref())
                 })
         };
-        if is_correction(tip, batch) {
+        if is_correction(statement, batch) {
             self.state_before(batch.from_lez_block_id, final_only)
         } else {
             Some(state.clone())
@@ -633,7 +632,7 @@ impl ZoneChain {
     }
 
     /// Parent the next inscription must chain on: the view's last entry.
-    pub fn pin(&self) -> MsgId {
+    pub fn parent(&self) -> MsgId {
         self.view.last().map_or(self.final_msg, |entry| entry.msg)
     }
 
@@ -648,7 +647,7 @@ impl ZoneChain {
     }
 
     /// The view and `final_msg` in their persisted form, every entry with its batch, so the
-    /// restored view folds to the same outcomes (a parked entry keeps its cause, a
+    /// restored view replays to the same outcomes (a parked entry keeps its cause, a
     /// contradicted one is still seen).
     pub fn encode_view(&self) -> Vec<u8> {
         let stored = StoredView {
@@ -666,11 +665,15 @@ impl ZoneChain {
         borsh::to_vec(&stored).expect("view serializes")
     }
 
-    /// Installs a persisted view on the restored final tier and folds it. The final tier is
+    /// Installs a persisted view on the restored final tier and replays it. The final tier is
     /// the authority on what is final: a persisted view written before the final tier moved
     /// (the files are written in that order) keeps its `final_msg` only while the tier holds
     /// no entry, and loses the entries the tier holds.
-    pub fn restore_view(&mut self, bytes: &[u8], judge: Option<&dyn Judge>) -> Result<()> {
+    pub fn restore_view(
+        &mut self,
+        bytes: &[u8],
+        derivation: Option<&dyn Derivation>,
+    ) -> Result<()> {
         let stored = StoredView::try_from_slice(bytes).context("the persisted channel view")?;
         if self.final_entries.is_empty() {
             self.final_msg = MsgId::from(stored.final_msg);
@@ -686,26 +689,30 @@ impl ZoneChain {
                 batch: entry.batch.and_then(|b| Batch::decode(b.as_slice()).ok()),
             })
             .collect();
-        self.fold_from(0, judge);
+        self.replay_from(0, derivation);
         Ok(())
     }
 
     /// Entries that entered the view, on a channel update that dropped nothing.
-    pub fn apply_extension(&mut self, adopted: Vec<ChannelEntry>, judge: Option<&dyn Judge>) {
+    pub fn apply_extension(
+        &mut self,
+        adopted: Vec<ChannelEntry>,
+        derivation: Option<&dyn Derivation>,
+    ) {
         for entry in adopted {
             // The Zone SDK re-reports held entries after a restart.
             if self.view.iter().any(|held| held.msg == entry.msg) {
                 continue;
             }
-            if entry.parent != self.pin() {
+            if entry.parent != self.parent() {
                 warn!(
-                    "adopted channel entry {} chains on {}, not on the pin {}",
+                    "adopted channel entry {} chains on {}, not on the parent {}",
                     short(&entry.msg.into()),
                     short(&entry.parent.into()),
-                    short(&self.pin().into())
+                    short(&self.parent().into())
                 );
             }
-            self.push(entry, judge);
+            self.push(entry, derivation);
         }
     }
 
@@ -714,7 +721,7 @@ impl ZoneChain {
     pub fn apply_conflict(
         &mut self,
         canonical: Vec<ChannelEntry>,
-        judge: Option<&dyn Judge>,
+        derivation: Option<&dyn Derivation>,
     ) -> Vec<ChannelEntry> {
         let mut seen = HashSet::new();
         let canonical: Vec<ChannelEntry> = canonical
@@ -727,7 +734,7 @@ impl ZoneChain {
             .filter(|held| !seen.contains(&held.msg))
             .cloned()
             .collect();
-        // The entries both views hold (the SDK's `common_prefix`) keep their folds: a `MsgId`
+        // The entries both views hold (the SDK's `common_prefix`) keep their replays: a `MsgId`
         // commits to its payload, so the same id carries the same batch.
         let common_prefix = self
             .view
@@ -736,36 +743,43 @@ impl ZoneChain {
             .take_while(|(held, entry)| held.msg == entry.msg)
             .count();
         self.view = canonical;
-        self.fold_from(common_prefix, judge);
+        self.replay_from(common_prefix, derivation);
         dropped
     }
 
-    /// Whether a batch of ours would apply on the head, before it is published: the fold's
+    /// Whether a batch of ours would apply on the head, before it is published: the replay's
     /// error otherwise.
     pub fn would_apply(
         &self,
         batch: &Batch,
-        judge: Option<&dyn Judge>,
+        derivation: Option<&dyn Derivation>,
     ) -> Result<(), BatchIngestError> {
-        let tip = self.head_tip();
+        let statement = self.head_statement();
         let base = self.base_for(batch, false);
-        apply_batch(self.first_lez_block_id, tip, batch, base.as_ref(), judge).map(|_| ())
+        apply_batch(
+            self.first_lez_block_id,
+            statement,
+            batch,
+            base.as_ref(),
+            derivation,
+        )
+        .map(|_| ())
     }
 
-    /// Records an inscription of ours, which chains on the pin it was built on.
+    /// Records an inscription of ours, which chains on the parent it was built on.
     pub fn record_publish(
         &mut self,
         entry: ChannelEntry,
-        judge: Option<&dyn Judge>,
+        derivation: Option<&dyn Derivation>,
     ) -> PublishRecord {
         if self.view.iter().any(|held| held.msg == entry.msg) {
             return PublishRecord::AlreadyInView;
         }
-        if entry.parent != self.pin() {
+        if entry.parent != self.parent() {
             return PublishRecord::Stale;
         }
-        self.push(entry, judge);
-        match &self.folds.last().expect("just pushed").outcome {
+        self.push(entry, derivation);
+        match &self.replayed.last().expect("just pushed").outcome {
             Ok(_) => PublishRecord::Extended,
             Err(_) => PublishRecord::Skipped,
         }
@@ -778,7 +792,7 @@ impl ZoneChain {
         &mut self,
         entry: ChannelEntry,
         l1_slot: u64,
-        judge: Option<&dyn Judge>,
+        derivation: Option<&dyn Derivation>,
     ) -> Option<AcceptOutcome> {
         if self
             .final_entries
@@ -796,7 +810,7 @@ impl ZoneChain {
             .find(|held| held.msg == entry.parent)
             .cloned()
         {
-            self.apply_finalized(ancestor, l1_slot, judge);
+            self.apply_finalized(ancestor, l1_slot, derivation);
         }
         if entry.parent != self.final_msg {
             warn!(
@@ -809,7 +823,7 @@ impl ZoneChain {
         let outcome = entry
             .batch
             .as_ref()
-            .map(|batch| self.apply_final_batch(batch, &entry, l1_slot, judge));
+            .map(|batch| self.apply_final_batch(batch, &entry, l1_slot, derivation));
         self.final_entries.push(FinalEntry {
             msg: entry.msg.into(),
             parent: entry.parent.into(),
@@ -822,63 +836,63 @@ impl ZoneChain {
                 _ => None,
             },
         });
-        self.advance_final_msg(entry.msg, judge);
+        self.advance_final_msg(entry.msg, derivation);
         outcome
     }
 
     /// Makes `msg` the final entry and keeps only the view entries chained on it.
-    fn advance_final_msg(&mut self, msg: MsgId, judge: Option<&dyn Judge>) {
+    fn advance_final_msg(&mut self, msg: MsgId, derivation: Option<&dyn Derivation>) {
         self.final_msg = msg;
         let mut lineage = HashSet::from([msg]);
         self.view
             .retain(|entry| lineage.contains(&entry.parent) && lineage.insert(entry.msg));
-        // The folds sit on the final tier, so none survives it moving.
-        self.fold_from(0, judge);
+        // The replays sit on the final tier, so none survives it moving.
+        self.replay_from(0, derivation);
     }
 
     /// Applies a finalized batch straight to the final tier: a failure parks it and every
-    /// later one (the tip is frozen); a retryable failure (the judge has not read LEZ that
-    /// far) leaves it and every later one waiting for `retry_folds`.
+    /// later one (the statement is frozen); a retryable failure (the derivation has not read
+    /// LEZ that far) leaves it and every later one waiting for `retry_replays`.
     fn apply_final_batch(
         &mut self,
         batch: &Batch,
         entry: &ChannelEntry,
         l1_slot: u64,
-        judge: Option<&dyn Judge>,
+        derivation: Option<&dyn Derivation>,
     ) -> AcceptOutcome {
         if self.final_entries.iter().any(FinalEntry::is_waiting) {
             return AcceptOutcome::RetryableFailure(BatchIngestError::LezNotRead {
                 to: batch.to_lez_block_id,
             });
         }
-        match self.apply_to_final(batch, entry.msg.into(), l1_slot, judge) {
+        match self.apply_to_final(batch, entry.msg.into(), l1_slot, derivation) {
             Ok(changes) => AcceptOutcome::Applied(changes),
             Err(error) if error.is_retryable() => AcceptOutcome::RetryableFailure(error),
             Err(error) => AcceptOutcome::Parked(error),
         }
     }
 
-    /// One batch onto the final tier. A failure that is not the judge's wait freezes the tip
-    /// (the stall, or one more batch parked after it); a batch that applies on a frozen tip is a
-    /// correction, and the stall is over.
+    /// One batch onto the final tier. A failure that is not the derivation's wait freezes the
+    /// statement (the stall, or one more batch parked after it); a batch that applies on a
+    /// frozen statement is a correction, and the stall is over.
     fn apply_to_final(
         &mut self,
         batch: &Batch,
         msg: [u8; 32],
         l1_slot: u64,
-        judge: Option<&dyn Judge>,
+        derivation: Option<&dyn Derivation>,
     ) -> Result<Vec<Change>, BatchIngestError> {
         let base = self.base_for(batch, true);
         match apply_batch(
             self.first_lez_block_id,
-            self.final_tip.as_ref(),
+            self.final_statement.as_ref(),
             batch,
             base.as_ref(),
-            judge,
+            derivation,
         ) {
             Ok(state) => {
                 self.final_state = state;
-                self.final_tip = Some(Tip::from(batch));
+                self.final_statement = Some(Statement::from(batch));
                 self.stall = None;
                 Ok(batch.changes.clone())
             }
@@ -900,9 +914,9 @@ impl ZoneChain {
         }
     }
 
-    /// The final tier's batches still waiting for the judge, in order; the first still
+    /// The final tier's batches still waiting for the derivation, in order; the first still
     /// undecided keeps the ones after it waiting. Returns how many got an outcome.
-    fn retry_final(&mut self, judge: Option<&dyn Judge>) -> usize {
+    fn retry_final(&mut self, derivation: Option<&dyn Derivation>) -> usize {
         let mut decided = 0;
         for i in 0..self.final_entries.len() {
             if !self.final_entries[i].is_waiting() {
@@ -912,7 +926,7 @@ impl ZoneChain {
                 continue;
             };
             let (msg, l1_slot) = (self.final_entries[i].msg, self.final_entries[i].l1_slot);
-            match self.apply_to_final(&batch, msg, l1_slot, judge) {
+            match self.apply_to_final(&batch, msg, l1_slot, derivation) {
                 Ok(_) => {
                     self.final_entries[i].error = None;
                     decided += 1;
@@ -928,32 +942,32 @@ impl ZoneChain {
         decided
     }
 
-    /// Appends `entry` to the view and folds it onto the head.
-    fn push(&mut self, entry: ChannelEntry, judge: Option<&dyn Judge>) {
+    /// Appends `entry` to the view and replays it onto the head.
+    fn push(&mut self, entry: ChannelEntry, derivation: Option<&dyn Derivation>) {
         let idx = self.view.len();
         self.view.push(entry);
-        self.fold_from(idx, judge);
+        self.replay_from(idx, derivation);
     }
 
-    /// Refolds the view from `idx` on, after it changed there.
-    fn fold_from(&mut self, idx: usize, judge: Option<&dyn Judge>) {
-        self.folds.truncate(idx);
-        while let Some(entry) = self.view.get(self.folds.len()) {
-            let fold = self.fold_next(entry, judge);
-            self.folds.push(fold);
+    /// Replays the view from `idx` on, after it changed there.
+    fn replay_from(&mut self, idx: usize, derivation: Option<&dyn Derivation>) {
+        self.replayed.truncate(idx);
+        while let Some(entry) = self.view.get(self.replayed.len()) {
+            let replayed = self.replay_next(entry, derivation);
+            self.replayed.push(replayed);
         }
     }
 
-    /// Judges again what the judge could not decide yet, once LEZ is read further: the final
-    /// tier's waiting batches first, then the view from its first undecided fold. Returns how
-    /// many entries got an outcome.
-    pub fn retry_folds(&mut self, judge: Option<&dyn Judge>) -> usize {
-        let final_decided = self.retry_final(judge);
+    /// Decides again what the derivation could not decide yet, once LEZ is read further: the
+    /// final tier's waiting batches first, then the view from its first undecided replay.
+    /// Returns how many entries got an outcome.
+    pub fn retry_replays(&mut self, derivation: Option<&dyn Derivation>) -> usize {
+        let final_decided = self.retry_final(derivation);
         let first = if final_decided > 0 {
             Some(0)
         } else {
-            self.folds.iter().position(|fold| {
-                fold.outcome
+            self.replayed.iter().position(|r| {
+                r.outcome
                     .as_ref()
                     .is_err_and(BatchIngestError::is_retryable)
             })
@@ -962,35 +976,35 @@ impl ZoneChain {
             return final_decided;
         };
         let undecided_before = self.undecided();
-        self.fold_from(first, judge);
+        self.replay_from(first, derivation);
         final_decided + undecided_before.saturating_sub(self.undecided())
     }
 
     fn undecided(&self) -> usize {
-        self.folds
+        self.replayed
             .iter()
-            .filter(|fold| {
-                fold.outcome
+            .filter(|r| {
+                r.outcome
                     .as_ref()
                     .is_err_and(BatchIngestError::is_retryable)
             })
             .count()
     }
 
-    /// The head after folding `entry` onto the current one.
-    fn fold_next(&self, entry: &ChannelEntry, judge: Option<&dyn Judge>) -> Fold {
-        let (state, tip) = self
-            .folds
+    /// The head after replaying `entry` onto the current one.
+    fn replay_next(&self, entry: &ChannelEntry, derivation: Option<&dyn Derivation>) -> Replayed {
+        let (state, statement) = self
+            .replayed
             .last()
-            .map_or((&self.final_state, self.final_tip.as_ref()), |fold| {
-                (&fold.state, fold.tip.as_ref())
+            .map_or((&self.final_state, self.final_statement.as_ref()), |r| {
+                (&r.state, r.statement.as_ref())
             });
-        // Behind an entry the judge has still to decide nothing can be judged: the tip it would
-        // chain on is not confirmed yet (a waiting final entry, as in `apply_final_batch`, or a
-        // waiting fold before it).
+        // Behind an entry the derivation has still to decide nothing can be decided: the
+        // statement it would chain on is not confirmed yet (a waiting final entry, as in
+        // `apply_final_batch`, or a waiting replay before it).
         let waiting = self.final_entries.iter().any(FinalEntry::is_waiting)
-            || self.folds.last().is_some_and(|fold| {
-                fold.outcome
+            || self.replayed.last().is_some_and(|r| {
+                r.outcome
                     .as_ref()
                     .is_err_and(BatchIngestError::is_retryable)
             });
@@ -1000,22 +1014,28 @@ impl ZoneChain {
             }),
             Some(batch) => {
                 let base = self.base_for(batch, false);
-                apply_batch(self.first_lez_block_id, tip, batch, base.as_ref(), judge)
-                    .map(|next| (next, Tip::from(batch), batch.changes.clone()))
+                apply_batch(
+                    self.first_lez_block_id,
+                    statement,
+                    batch,
+                    base.as_ref(),
+                    derivation,
+                )
+                .map(|next| (next, Statement::from(batch), batch.changes.clone()))
             }
             None => Err(BatchIngestError::Deserialize(
                 "the inscription is not a batch".into(),
             )),
         };
         match outcome {
-            Ok((next, tip, changes)) => Fold {
+            Ok((next, statement, changes)) => Replayed {
                 state: next,
-                tip: Some(tip),
+                statement: Some(statement),
                 outcome: Ok(changes),
             },
-            Err(error) => Fold {
+            Err(error) => Replayed {
                 state: state.clone(),
-                tip: tip.cloned(),
+                statement: statement.cloned(),
                 outcome: Err(error),
             },
         }
@@ -1025,7 +1045,7 @@ impl ZoneChain {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::reader::EMPTY_ROOT;
+    use crate::registry::EMPTY_ROOT;
 
     fn msg(n: u8) -> MsgId {
         MsgId::from([n; 32])
@@ -1061,14 +1081,14 @@ mod test {
         }
     }
 
-    /// A judge whose tree is the replay of the batches it was told, up to `read_to`.
+    /// A derivation whose tree is the replay of the batches it was told, up to `read_to`.
     struct Oracle {
         roots: Vec<(u64, [u8; 32])>,
         read_to: u64,
     }
 
-    impl Judge for Oracle {
-        fn root_at(&self, to: u64) -> Option<[u8; 32]> {
+    impl Derivation for Oracle {
+        fn derived_root_at(&self, to: u64) -> Option<[u8; 32]> {
             if to > self.read_to {
                 return None;
             }
@@ -1083,7 +1103,7 @@ mod test {
     }
 
     #[test]
-    fn test_view_folds_record_publish_and_finality_move_the_tiers() {
+    fn test_view_replays_record_publish_and_finality_move_the_tiers() {
         let mut chain = ZoneChain::new(1);
         let empty = ReplayTree::empty();
         let b1 = batch(1, 3, vec![Change::insert(0, leaf(1))], &empty);
@@ -1094,18 +1114,18 @@ mod test {
         };
         let b2 = batch(4, 5, vec![Change::insert(1, leaf(2))], &one);
 
-        // Our publish chains on the pin (root) and extends the head.
+        // Our publish chains on the parent (root) and extends the head.
         assert_eq!(
             chain.record_publish(entry(1, 0, Some(b1.clone())), None),
             PublishRecord::Extended
         );
-        assert_eq!(chain.pin(), msg(1));
-        assert_eq!(chain.head_tip().unwrap().to_lez_block_id, 3);
+        assert_eq!(chain.parent(), msg(1));
+        assert_eq!(chain.head_statement().unwrap().to_lez_block_id, 3);
         assert_eq!(
             chain.record_publish(entry(1, 0, Some(b1.clone())), None),
             PublishRecord::AlreadyInView
         );
-        // A publish built on an old pin is stale.
+        // A publish built on an old parent is stale.
         assert_eq!(
             chain.record_publish(entry(9, 0, Some(b2.clone())), None),
             PublishRecord::Stale
@@ -1113,14 +1133,14 @@ mod test {
         // The SDK reports the next one adopted.
         chain.apply_extension(vec![entry(2, 1, Some(b2.clone()))], None);
         assert_eq!(chain.view().len(), 2);
-        assert_eq!(chain.head_root(), Tip::from(&b2).root);
+        assert_eq!(chain.head_root(), Statement::from(&b2).root);
         assert!(chain.check_for_gaps_in_lineage().is_none());
 
         // Persist and restore the view.
         let bytes = chain.encode_view();
         let mut restored = ZoneChain::new(1);
         restored.restore_view(&bytes, None).unwrap();
-        assert_eq!(restored.pin(), msg(2));
+        assert_eq!(restored.parent(), msg(2));
         assert_eq!(restored.head_root(), chain.head_root());
 
         // Finality reaches entry 2: entry 1 finalizes first (prefix-monotone), the view empties,
@@ -1130,8 +1150,8 @@ mod test {
         assert_eq!(chain.final_msg(), msg(2));
         assert_eq!(chain.final_entries().len(), 2);
         assert!(chain.view().is_empty());
-        assert_eq!(chain.final_tip().unwrap().to_lez_block_id, 5);
-        assert_eq!(chain.head_root(), Tip::from(&b2).root);
+        assert_eq!(chain.final_statement().unwrap().to_lez_block_id, 5);
+        assert_eq!(chain.head_root(), Statement::from(&b2).root);
         // Re-delivered: already applied.
         assert_eq!(
             chain.apply_finalized(entry(2, 1, Some(b2)), 500, None),
@@ -1140,7 +1160,7 @@ mod test {
 
         // Restore from the final tier alone.
         let again = ZoneChain::restore(1, chain.final_entries().to_vec(), &[], None).unwrap();
-        assert_eq!(again.final_tip(), chain.final_tip());
+        assert_eq!(again.final_statement(), chain.final_statement());
         assert_eq!(again.head_root(), chain.head_root());
     }
 
@@ -1158,9 +1178,9 @@ mod test {
         let dropped = chain.apply_conflict(vec![entry(7, 0, Some(b1_again.clone()))], None);
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].msg, msg(1));
-        assert_eq!(chain.pin(), msg(7));
-        assert_eq!(chain.head_tip().unwrap().to_lez_block_id, 2);
-        // The dropped entry goes out again on the new pin.
+        assert_eq!(chain.parent(), msg(7));
+        assert_eq!(chain.head_statement().unwrap().to_lez_block_id, 2);
+        // The dropped entry goes out again on the new parent.
         let republished = ChannelEntry {
             msg: msg(8),
             parent: msg(7),
@@ -1178,17 +1198,17 @@ mod test {
     }
 
     #[test]
-    fn test_the_indexer_judges_parks_the_final_tier_and_retries_the_view() {
+    fn test_the_indexer_decides_parks_the_final_tier_and_retries_the_view() {
         let empty = ReplayTree::empty();
         let b1 = batch(1, 2, vec![Change::insert(0, leaf(1))], &empty);
-        let root_1 = Tip::from(&b1).root;
+        let root_1 = Statement::from(&b1).root;
         let one = {
             let mut t = empty.clone();
             t.apply(&b1.changes).unwrap();
             t
         };
         let b2 = batch(3, 4, vec![Change::insert(1, leaf(2))], &one);
-        let root_2 = Tip::from(&b2).root;
+        let root_2 = Statement::from(&b2).root;
         let mut oracle = Oracle {
             roots: vec![(2, root_1), (4, root_2)],
             read_to: 0,
@@ -1196,7 +1216,7 @@ mod test {
         let mut chain = ZoneChain::new(1);
 
         // LEZ not read at all: both entries wait, the second behind the first (it cannot park
-        // on a tip the judge has not confirmed), the head stays empty.
+        // on a statement the derivation has not confirmed), the head stays empty.
         chain.apply_extension(
             vec![entry(1, 0, Some(b1.clone())), entry(2, 1, Some(b2.clone()))],
             Some(&oracle),
@@ -1204,25 +1224,25 @@ mod test {
         let outcomes: Vec<_> = chain.view_outcomes().map(|(_, o)| o.clone()).collect();
         assert_eq!(outcomes[0], Err(BatchIngestError::LezNotRead { to: 2 }));
         assert_eq!(outcomes[1], Err(BatchIngestError::LezNotRead { to: 4 }));
-        assert_eq!(chain.head_tip(), None);
+        assert_eq!(chain.head_statement(), None);
         // LEZ read to 2: entry 1 applied. Entry 2 needs block 4: undecided, retried.
         oracle.read_to = 2;
-        assert_eq!(chain.retry_folds(Some(&oracle)), 1);
+        assert_eq!(chain.retry_replays(Some(&oracle)), 1);
         let outcomes: Vec<_> = chain.view_outcomes().map(|(_, o)| o.clone()).collect();
         assert!(outcomes[0].is_ok());
         assert_eq!(outcomes[1], Err(BatchIngestError::LezNotRead { to: 4 }));
-        assert_eq!(chain.head_tip().unwrap().to_lez_block_id, 2);
+        assert_eq!(chain.head_statement().unwrap().to_lez_block_id, 2);
         oracle.read_to = 4;
-        assert_eq!(chain.retry_folds(Some(&oracle)), 1);
-        assert_eq!(chain.head_tip().unwrap().to_lez_block_id, 4);
-        // A persisted view keeps an undecided entry's batch (it will be judged), not a parked
+        assert_eq!(chain.retry_replays(Some(&oracle)), 1);
+        assert_eq!(chain.head_statement().unwrap().to_lez_block_id, 4);
+        // A persisted view keeps an undecided entry's batch (it will be decided), not a parked
         // one's.
         let bytes = chain.encode_view();
         let mut restored = ZoneChain::new(1);
         restored.restore_view(&bytes, Some(&oracle)).unwrap();
         assert_eq!(restored.head_root(), root_2);
 
-        // A batch that claims a root LEZ does not give: parked in the view, and a gap after it.
+        // A batch that states a root LEZ does not give: parked in the view, and a gap after it.
         let mut wrong = batch(5, 5, vec![], &one);
         wrong.root_after = vec![9; 32];
         oracle.read_to = 6;
@@ -1232,10 +1252,10 @@ mod test {
             outcomes[2],
             Err(BatchIngestError::HashMismatch { .. })
         ));
-        assert_eq!(chain.head_tip().unwrap().to_lez_block_id, 4);
+        assert_eq!(chain.head_statement().unwrap().to_lez_block_id, 4);
 
         // Finality reaches entry 2 before the finalized LEZ blocks do: it waits (so does
-        // anything after it), then the judge decides it once LEZ is read.
+        // anything after it), then the derivation decides it once LEZ is read.
         oracle.read_to = 2;
         let waiting = chain.apply_finalized(entry(2, 1, Some(b2.clone())), 100, Some(&oracle));
         assert_eq!(
@@ -1244,18 +1264,18 @@ mod test {
                 BatchIngestError::LezNotRead { to: 4 }
             ))
         );
-        assert_eq!(chain.final_tip().unwrap().to_lez_block_id, 2);
+        assert_eq!(chain.final_statement().unwrap().to_lez_block_id, 2);
         assert!(chain.final_entries()[1].is_waiting());
         assert!(chain.stall().is_none());
-        // Behind a waiting final entry the view waits too: its tip is not confirmed.
+        // Behind a waiting final entry the view waits too: its statement is not confirmed.
         assert!(matches!(
             chain.view_outcomes().next().unwrap().1,
             Err(BatchIngestError::LezNotRead { .. })
         ));
         oracle.read_to = 6;
-        // The judge decides the final entry and, folding the view again, the wrong one.
-        assert_eq!(chain.retry_folds(Some(&oracle)), 2);
-        assert_eq!(chain.final_tip().unwrap().to_lez_block_id, 4);
+        // The derivation decides the final entry and, replaying the view again, the wrong one.
+        assert_eq!(chain.retry_replays(Some(&oracle)), 2);
+        assert_eq!(chain.final_statement().unwrap().to_lez_block_id, 4);
         assert!(!chain.final_entries()[1].is_waiting());
         assert!(matches!(
             chain.view_outcomes().next().unwrap().1,
@@ -1279,7 +1299,7 @@ mod test {
         let later = chain.apply_finalized(entry(4, 3, Some(b4)), 300, Some(&oracle));
         assert!(matches!(later, Some(AcceptOutcome::Parked(_))));
         assert_eq!(chain.stall().unwrap().orphans_since, 1);
-        assert_eq!(chain.final_tip().unwrap().to_lez_block_id, 4);
+        assert_eq!(chain.final_statement().unwrap().to_lez_block_id, 4);
         assert_eq!(chain.final_entries().len(), 4);
         assert!(chain.final_entries()[2].error.is_some());
 
@@ -1309,14 +1329,14 @@ mod test {
             None,
         );
         assert!(chain.view()[0].batch.is_none());
-        assert_eq!(chain.head_tip(), None);
-        // The next batch chains on the garbage entry's msg and applies on the empty tip.
+        assert_eq!(chain.head_statement(), None);
+        // The next batch chains on the garbage entry's msg and applies on the empty statement.
         chain.apply_extension(vec![entry(2, 1, Some(b1.clone()))], None);
-        assert_eq!(chain.head_tip().unwrap().to_lez_block_id, 1);
+        assert_eq!(chain.head_statement().unwrap().to_lez_block_id, 1);
         // An entry the SDK reports before its parent: a gap in the lineage, visible, held.
         chain.apply_extension(vec![entry(4, 3, None)], None);
         assert_eq!(chain.check_for_gaps_in_lineage().unwrap().msg, msg(4));
-        // A short leaf does not apply: the fold says so, nothing breaks.
+        // A short leaf does not apply: the replay says so, nothing breaks.
         let bad = Batch {
             from_lez_block_id: 2,
             to_lez_block_id: 2,
@@ -1337,12 +1357,12 @@ mod test {
 
     /// A correction (a batch starting inside the covered span) restates the tree from the
     /// first wrong batch on, replayed on the tree the channel states before it: on the final
-    /// tier of an indexer, whose tip the wrong batch never moved, it is the next batch (the
-    /// judge decides it as any batch); in the sequencer's view it supersedes the applied
-    /// batches whose span it re-covers, replaying on the tree before them wherever that tree
-    /// is: a fold, the final state, or inside the final tier.
+    /// tier of an indexer, whose statement the wrong batch never moved, it is the next batch
+    /// (the derivation decides it as any batch); in the sequencer's view it supersedes the
+    /// applied batches whose span it re-covers, replaying on the tree before them wherever that
+    /// tree is: a replay, the final state, or inside the final tier.
     #[test]
-    fn test_a_correction_moves_a_frozen_tip_and_supersedes_the_batches_it_re_covers() {
+    fn test_a_correction_moves_a_frozen_statement_and_supersedes_the_batches_it_re_covers() {
         let empty = ReplayTree::empty();
         let b1 = batch(1, 1, vec![Change::insert(0, leaf(1))], &empty);
         let mut one = empty.clone();
@@ -1374,19 +1394,19 @@ mod test {
             Some(AcceptOutcome::Parked(_))
         ));
         assert_eq!(chain.stall().unwrap().orphans_since, 1);
-        assert_eq!(chain.final_tip().unwrap().to_lez_block_id, 1);
+        assert_eq!(chain.final_statement().unwrap().to_lez_block_id, 1);
         // The correction: from the wrong batch's block to 3, on the tree the first batch
-        // left. For the indexer it is the next batch: its tip never moved past the first.
+        // left. For the indexer it is the next batch: its statement never moved past the first.
         let correction = batch(2, 3, vec![Change::insert(1, leaf(3))], &one);
         assert_eq!(correction.root_after, truth.root().to_vec());
-        assert!(!is_correction(chain.final_tip(), &correction));
+        assert!(!is_correction(chain.final_statement(), &correction));
         assert!(matches!(
             chain.apply_finalized(entry(4, 3, Some(correction.clone())), 40, Some(&oracle)),
             Some(AcceptOutcome::Applied(_))
         ));
         assert!(chain.stall().is_none());
-        assert_eq!(chain.final_tip().unwrap().to_lez_block_id, 3);
-        assert_eq!(chain.final_tip().unwrap().root, truth.root());
+        assert_eq!(chain.final_statement().unwrap().to_lez_block_id, 3);
+        assert_eq!(chain.final_statement().unwrap().root, truth.root());
         // The parked ones stay parked (never valid), the first batch stands; the tier
         // continues after the correction.
         assert!(chain.final_entries()[1].error.is_some());
@@ -1394,7 +1414,7 @@ mod test {
         assert_eq!(chain.superseded(), HashSet::new());
         let b4 = batch(4, 4, vec![Change::insert(2, leaf(4))], &truth);
         let mut oracle = oracle;
-        oracle.roots.push((4, Tip::from(&b4).root));
+        oracle.roots.push((4, Statement::from(&b4).root));
         assert!(matches!(
             chain.apply_finalized(entry(5, 4, Some(b4)), 50, Some(&oracle)),
             Some(AcceptOutcome::Applied(_))
@@ -1402,16 +1422,16 @@ mod test {
         // A correction that lies parks like any batch.
         let mut liar = correction.clone();
         liar.root_after = vec![7; 32];
-        let mut judged = ZoneChain::new(1);
-        judged.apply_finalized(entry(1, 0, Some(b1.clone())), 10, Some(&oracle));
+        let mut decided = ZoneChain::new(1);
+        decided.apply_finalized(entry(1, 0, Some(b1.clone())), 10, Some(&oracle));
         assert!(matches!(
-            judged.apply_finalized(entry(2, 1, Some(liar)), 20, Some(&oracle)),
+            decided.apply_finalized(entry(2, 1, Some(liar)), 20, Some(&oracle)),
             Some(AcceptOutcome::Parked(BatchIngestError::HashMismatch { .. }))
         ));
-        // The sequencer's own view (no judge): the wrong batch applied; the correction starts
-        // inside the covered span, replays on the tree after the first batch and supersedes
-        // the wrong one; the head is the restated tree. A correction may not end before the
-        // tip.
+        // The sequencer's own view (no derivation): the wrong batch applied; the correction
+        // starts inside the covered span, replays on the tree after the first batch and
+        // supersedes the wrong one; the head is the restated tree. A correction may not end
+        // before the statement.
         let mut view = ZoneChain::new(1);
         view.record_publish(entry(1, 0, Some(b1.clone())), None);
         assert_eq!(
@@ -1424,13 +1444,13 @@ mod test {
             view.record_publish(entry(3, 2, Some(short)), None),
             PublishRecord::Skipped
         );
-        assert!(is_correction(view.head_tip(), &correction));
+        assert!(is_correction(view.head_statement(), &correction));
         assert_eq!(
             view.record_publish(entry(4, 3, Some(correction)), None),
             PublishRecord::Extended
         );
         assert_eq!(view.head_root(), truth.root());
-        assert_eq!(view.head_tip().unwrap().to_lez_block_id, 3);
+        assert_eq!(view.head_statement().unwrap().to_lez_block_id, 3);
         assert_eq!(view.superseded(), HashSet::from([[2; 32]]));
         // A correction after no batch the channel stands by parks: the correction covers
         // block 2 now, so no applied batch ends there.
@@ -1464,7 +1484,8 @@ mod test {
         );
         // A correction whose boundary lies in the final tier (the sequencer's own view: the
         // wrong batch finalized before the contradiction showed) replays on the tier's tree
-        // before that batch; one whose boundary is the final tip replays on the final state.
+        // before that batch; one whose boundary is the final statement replays on the final
+        // state.
         let mut two = one.clone();
         two.apply(&wrong.changes).unwrap();
         let b3 = batch(3, 3, vec![Change::insert(2, leaf(4))], &two);
@@ -1475,7 +1496,7 @@ mod test {
                 Some(AcceptOutcome::Applied(_))
             ));
         }
-        assert_eq!(tier.final_tip().unwrap().to_lez_block_id, 3);
+        assert_eq!(tier.final_statement().unwrap().to_lez_block_id, 3);
         // Block 2 came back with leaf(3): the correction from 2 replays on the tree after the
         // first batch, inside the tier, and supersedes the second and third.
         let mut restated = one.clone();
@@ -1494,7 +1515,7 @@ mod test {
         );
         assert_eq!(tier.head_root(), restated.root());
         assert_eq!(tier.superseded(), HashSet::from([[2; 32], [3; 32]]));
-        // One from the final tip's block replays on the final state.
+        // One from the final statement's block replays on the final state.
         let mut other = ZoneChain::new(1);
         for (n, b) in [(1, &b1), (2, &wrong)] {
             other.apply_finalized(entry(n, n - 1, Some(b.clone())), 10 * n as u64, None);
@@ -1505,26 +1526,26 @@ mod test {
             PublishRecord::Extended
         );
         assert_eq!(other.superseded(), HashSet::from([[2; 32]]));
-        let from_tip = batch(
+        let from_statement = batch(
             3,
             3,
             vec![Change::insert(2, leaf(4))],
             &other.head_state().clone(),
         );
         assert_eq!(
-            other.record_publish(entry(4, 3, Some(from_tip)), None),
+            other.record_publish(entry(4, 3, Some(from_statement)), None),
             PublishRecord::Extended
         );
         let back = batch(3, 3, vec![], &other.head_state().clone());
         // A correction from 3 replays on the tree after `again`: an empty one restates the
-        // same root as `again`, so it does not reach the tip's root and parks.
+        // same root as `again`, so it does not reach the statement's root and parks.
         assert_eq!(
             other.record_publish(entry(5, 4, Some(back)), None),
             PublishRecord::Skipped
         );
     }
 
-    /// The root the wrong batch of the test above claims.
+    /// The root the wrong batch of the test above states.
     fn wrong_root(one: &ReplayTree) -> [u8; 32] {
         let mut tree = one.clone();
         tree.apply(&[Change::insert(1, leaf(2))]).unwrap();
@@ -1532,9 +1553,9 @@ mod test {
     }
 
     /// Corners of the view: a parked entry keeps its batch in the persisted view, so a restart
-    /// folds it to the same cause; a short `root_after` is a deserialization failure; an entry
-    /// the SDK reports again is held once; finalizing the third of three held entries
-    /// finalizes all three with that slot; a correction needs a tip.
+    /// replays it to the same cause; a short `root_after` is a deserialization failure; an
+    /// entry the SDK reports again is held once; finalizing the third of three held entries
+    /// finalizes all three with that slot; a correction needs a statement.
     #[test]
     fn test_view_corners() {
         let empty = ReplayTree::empty();
@@ -1572,7 +1593,7 @@ mod test {
         restored.restore_view(&chain.encode_view(), None).unwrap();
         assert_eq!(outcomes(&restored), before);
         assert!(restored.view()[1].batch.is_some());
-        assert_eq!(restored.head_tip(), chain.head_tip());
+        assert_eq!(restored.head_statement(), chain.head_statement());
         // A short root is a deserialization failure, not a hash mismatch.
         let mut short_root = batch(2, 2, vec![], &one);
         short_root.root_after = vec![1, 2, 3];
@@ -1608,19 +1629,19 @@ mod test {
         assert_eq!(held.final_entries().len(), 3);
         assert!(held.final_entries().iter().all(|f| f.l1_slot == 50));
         assert!(held.view().is_empty());
-        assert_eq!(held.final_tip().unwrap().to_lez_block_id, 3);
-        // No tip, no correction: the first batch is a first batch.
+        assert_eq!(held.final_statement().unwrap().to_lez_block_id, 3);
+        // No statement, no correction: the first batch is a first batch.
         assert!(!is_correction(None, &b1));
     }
 
-    /// A correction in the view behind a final tier the judge has still to decide waits with
-    /// it, and applies once the judge decides (counted with the final decision).
+    /// A correction in the view behind a final tier the derivation has still to decide waits
+    /// with it, and applies once the derivation decides (counted with the final decision).
     #[test]
     fn test_a_correction_waits_behind_a_waiting_final_tier() {
         let empty = ReplayTree::empty();
         let b1 = batch(1, 1, vec![Change::insert(0, leaf(1))], &empty);
         let mut oracle = Oracle {
-            roots: vec![(1, Tip::from(&b1).root)],
+            roots: vec![(1, Statement::from(&b1).root)],
             read_to: 0,
         };
         let mut chain = ZoneChain::new(1);
@@ -1634,14 +1655,14 @@ mod test {
             Err(BatchIngestError::LezNotRead { to: 1 })
         ));
         oracle.read_to = 1;
-        assert_eq!(chain.retry_folds(Some(&oracle)), 2);
+        assert_eq!(chain.retry_replays(Some(&oracle)), 2);
         assert!(chain.final_entries()[0].error.is_none());
         assert!(chain.view_outcomes().next().unwrap().1.is_ok());
         assert_eq!(chain.superseded(), HashSet::from([[1; 32]]));
     }
 
-    /// The first batch starts at the program's deployment block, not at LEZ block 1 (the
-    /// testnet program: 49431); one starting anywhere else parks.
+    /// The first batch starts at the registry's first LEZ block; one starting anywhere else
+    /// parks.
     #[test]
     fn test_the_first_batch_starts_at_the_first_lez_block() {
         let mut chain = ZoneChain::new(49_431);
@@ -1651,7 +1672,7 @@ mod test {
             chain.record_publish(entry(1, 0, Some(b1.clone())), None),
             PublishRecord::Extended
         );
-        assert_eq!(chain.head_tip().unwrap().to_lez_block_id, 49_500);
+        assert_eq!(chain.head_statement().unwrap().to_lez_block_id, 49_500);
         // The same batch again, chained on the first: a correction restating the same tree; it
         // applies and supersedes the first.
         assert_eq!(
@@ -1672,7 +1693,7 @@ mod test {
                 got: 49_502
             })
         ));
-        // A chain that expects block 1 parks the testnet's first batch.
+        // A chain that expects block 1 parks that first batch.
         let mut from_one = ZoneChain::new(1);
         assert_eq!(
             from_one.record_publish(entry(1, 0, Some(b1)), None),

@@ -20,7 +20,7 @@ pub struct Change {
     pub kind: Option<Kind>,
 }
 
-/// The two tree operations of lez-rln's Merkle program (`MerkleOpcode::Insert`, `Remove`).
+/// The two operations on the membership tree: a leaf set at an index, a leaf cleared.
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Kind {
     #[prost(message, tag = "1")]

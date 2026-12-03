@@ -1,2163 +1,2040 @@
-//! One node's state: the LEZ chain as the Zone SDK reports it (`LezChain`: the finalized tree
-//! on disk, the adopted blocks folded over it), the Zone channel as the SDK reports it
-//! (`ZoneChain`), the changes no batch carries yet, and the Zone SDK checkpoint on the Zone
-//! channel. It lives under the data dir in small pieces, each written only when it changed:
-//! the tree store (`tree/`, sled), the reader's state (`reader.json`), the Zone channel
-//! (`zone.json`, plus `final.jsonl`, one line per finalized entry, appended) and the adopted
-//! LEZ blocks (`lez_view.json`). The LEZ channel has no checkpoint on disk: a start computes
-//! one at the LIB, and the finalized tree is filled up to it from the LEZ Sequencer under the
-//! hash chain. The files are written in an order a crash between two writes cannot break: the
-//! final tier first (what the Zone SDK never reports again), then `zone.json`, then the LEZ
-//! view and the reader (what the LEZ channel reports again from the LIB).
+//! The registry as the zone mirrors it (RFC "Derivation Rules"): one `tree_id` of the
+//! registration program, its `ConfigState` as the program keeps it, its memberships and the
+//! program's own tree (`rln_layouts::TREE_DEPTH`, the leaf `poseidon(id_commitment, rate_limit)`
+//! at the index the program's `next_index` gave it). The zone sequencer mirrors it; so does
+//! every zone indexer, which is why they hold the same roots. The tree is in memory (512
+//! leaves) and is persisted with the rest of the mirror in `registry.json`, written when it
+//! changed, so a restart reads it back and continues.
+//!
+//! Rules, per LEZ block, over the registry's messages of its successful transactions:
+//! - `Initialize` sets the `ConfigState` (counters at zero); a second one is an inconsistency.
+//! - `Register` inserts `poseidon(id_commitment, rate_limit)` at `next_index` (the count of
+//!   successful registrations so far, as the program's tree does) with the membership the
+//!   program writes: the grace period starts `active_duration` after the submitter's `now_ms`.
+//! - `Extend` moves the grace period start by `grace + active`; the tree does not change, unless
+//!   the zone had already expired the leaf (the program accepts a `now_ms` a little behind the
+//!   block's clock), in which case the leaf goes back where it was.
+//! - `Slash` and `Erase` end the membership and remove its leaf if it is still in the tree; the
+//!   `leaf_index` they carry is a hint, checked against the zone's own index.
+//! - After a block's messages, every leaf whose grace period ended at the block's timestamp is
+//!   removed, in leaf order; the membership stays `expired` until an `Erase` ends it.
+//!
+//! An inconsistency (a successful message the rules cannot apply) is never fatal: it is said
+//! with the block and the transaction, counted, and skipped.
+//!
+//! The LEZ chain is kept as two tiers (`LezChain`): the final tier (the LEZ blocks whose
+//! inscription Bedrock finalized, persisted) and the head (the final tier replayed over the
+//! adopted blocks, the view), so the zone never commits on Bedrock to a LEZ block that is not
+//! on Bedrock and the indexer decides on finalized LEZ only.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs,
-    io::Write as _,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
-use anyhow::{Context as _, Result, bail};
-use lb_core::mantle::ops::channel::{MsgId, inscribe::MAX_BYTES as MAX_INSCRIPTION_BYTES};
-use prost::Message as _;
+use anyhow::{Context as _, Result, anyhow, bail};
+use common::HashType;
+use lee::AccountId;
+use rln::prelude::{
+    CanonicalDeserialize, CanonicalSerialize, Fr, Hasher, PoseidonHash, RLNMerkleProof,
+};
+use rln_layouts::{
+    ConfigState, MembershipState, Message, TREE_DEPTH, TREE_LEAVES, is_expired, owner_tree_id,
+    secs_to_millis,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tracing::{info, warn};
+use tracing::{error, warn};
+use zerokit_utils::merkle_tree::{OptimalMerkleConfig, OptimalMerkleTree, ZerokitMerkleTree};
 
 use crate::{
-    batch::{Batch, Change},
-    lez::{Block, ProgramEvent, RlnEvent, StoredBlock},
-    lez_chain::{Adopted, Finalized, LezChain},
-    reader::{BlockIngestError, EMPTY_ROOT, READER_FILE, Reader, TREE_DIR, parse_32, write_atomic},
-    zone_chain::{
-        AcceptOutcome, BatchIngestError, ChannelEntry, FinalEntry, Judge, PublishRecord, Tip,
-        ZoneChain,
-    },
+    batch::Change,
+    lez::{Block, RegistryMessage},
 };
 
-/// A state file past this size is warned about: the state is meant to stay small (bytes per
-/// member, per batch, per adopted block).
-const STATE_FILE_WARN_BYTES: usize = 1 << 20;
+/// Why a span of LEZ blocks does not continue the chain this mirror follows.
+#[derive(Debug, thiserror::Error)]
+pub enum BlockIngestError {
+    /// A block id out of sequence: a gap, or a block out of order.
+    #[error("Unexpected block id: expected {expected}, got {got}")]
+    UnexpectedBlockId { expected: u64, got: u64 },
+    /// The block does not chain on the block applied before it: another lineage.
+    #[error(
+        "Broken chain link at LEZ block {block_id}: expected prev {}, got prev {}",
+        short(expected_prev),
+        short(got_prev)
+    )]
+    BrokenChainLink {
+        block_id: u64,
+        expected_prev: [u8; 32],
+        got_prev: [u8; 32],
+    },
+}
 
-/// The indexer judges a batch against the tree of the finalized LEZ blocks only.
-impl Judge for LezChain {
-    fn root_at(&self, to_lez_block_id: u64) -> Option<[u8; 32]> {
-        self.final_reader().root_at(to_lez_block_id)
+/// The first four bytes of a hash in hex with `..`, for logs: `ab12cd34..`.
+pub fn short(bytes: &[u8; 32]) -> String {
+    format!("{}..", hex::encode(&bytes[..4]))
+}
+
+/// 32 bytes from hex (`0x` allowed); `what` names the value in the error.
+pub fn parse_32(hex_str: &str, what: &str) -> Result<[u8; 32]> {
+    let bytes = hex::decode(hex_str.trim().trim_start_matches("0x"))
+        .with_context(|| format!("{what} is not hex"))?;
+    <[u8; 32]>::try_from(bytes).map_err(|_| anyhow!("{what} must be 32 bytes"))
+}
+
+/// 32-byte little-endian representation of a field element (RLN-API Appendix B form).
+pub fn fr_to_bytes_le(fr: &Fr) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    fr.serialize_compressed(&mut out[..])
+        .expect("an Fr is 32 bytes");
+    out
+}
+
+/// The field element 32 little-endian bytes encode, if they are below the modulus.
+pub fn fr_from_bytes_le(bytes: &[u8; 32]) -> Result<Fr> {
+    Fr::deserialize_compressed(&bytes[..]).context("not a field element")
+}
+
+/// The program's tree, empty.
+pub fn empty_tree() -> OptimalMerkleTree<PoseidonHash> {
+    OptimalMerkleTree::<PoseidonHash>::new(
+        TREE_DEPTH,
+        Fr::default(),
+        OptimalMerkleConfig::default(),
+    )
+    .expect("an in-memory tree of the program's depth")
+}
+
+/// The root of the empty tree, what every registry starts from.
+pub static EMPTY_ROOT: LazyLock<[u8; 32]> = LazyLock::new(|| fr_to_bytes_le(&empty_tree().root()));
+
+/// The Merkle proof of the leaf at `leaf_index` in `tree`, if the leaf is set: the leaf and
+/// the path from it up.
+pub fn proof_at(
+    tree: &OptimalMerkleTree<PoseidonHash>,
+    leaf_index: u64,
+) -> Option<([u8; 32], RLNMerkleProof)> {
+    let index = usize::try_from(leaf_index).ok()?;
+    let leaf = tree.get(index).ok()?;
+    if leaf == Fr::default() {
+        return None;
     }
+    let proof = tree.proof(index).ok()?;
+    Some((fr_to_bytes_le(&leaf), RLNMerkleProof::from(&proof)))
 }
 
-/// Where the final tier was last read up to on Bedrock (LEZ `ZoneAnchorRecord`): the slot the
-/// finality scan continues after, and the final tip there (kept for inspection).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ZoneAnchorRecord {
-    pub slot: u64,
-    pub to_lez_block_id: u64,
-    #[serde(with = "hex::serde")]
-    pub root: [u8; 32],
+/// `poseidon(id_commitment, rate_limit)`, the leaf of a membership (the RLN `rate_commitment`).
+pub fn rate_commitment(id_commitment: &[u8; 32], rate_limit: u64) -> Result<Fr> {
+    let id_commitment = fr_from_bytes_le(id_commitment).context("id_commitment")?;
+    Ok(Hasher::<PoseidonHash>::hash_pair(
+        id_commitment,
+        Fr::from(rate_limit),
+    ))
 }
 
-/// Where a channel entry stands on Bedrock, the Zone SDK's word: `pending` (a publish of ours
-/// no Bedrock block holds yet), `adopted` (in a Bedrock block on the current branch: the view)
-/// or `finalized` (the final tier).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BedrockStatus {
-    Pending,
-    Adopted,
-    Finalized,
-}
-
-/// A batch on the channel whose root LEZ has since contradicted: the tree derived from LEZ
-/// says `derived` at its `to_lez_block_id`, the batch claims `claimed`.
+/// The registry named on the command line: `registry_id` (CAIP-10, `logos:<reference>:<64 hex
+/// of the config PDA>`) and the registration program the config belongs to.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Contradicted {
-    pub msg: [u8; 32],
-    pub from_lez_block_id: u64,
-    pub to_lez_block_id: u64,
-    pub claimed: [u8; 32],
-    pub derived: [u8; 32],
+pub struct RegistryId {
+    reference: String,
+    config: AccountId,
 }
 
-/// A pending change as `zone.json` keeps it: the LEZ block that made it and the change, prost
-/// in hex.
-#[derive(Serialize, Deserialize)]
-struct PendingChangeRecord {
-    block: u64,
-    change: String,
-}
-
-/// The Zone channel side of the state (`zone.json`): the view and what goes with it. Small,
-/// rewritten when it changed (the checkpoint moves with every Zone SDK event).
-#[derive(Serialize, Deserialize)]
-struct ZoneState {
-    first_lez_block_id: u64,
-    /// The view in its persisted form (`ZoneChain::encode_view`), hex.
-    view: String,
-    anchor: Option<ZoneAnchorRecord>,
-    /// Publishes of ours not seen in a Bedrock block yet, hex, in publish order.
-    own_pending: Vec<String>,
-    orphaned: u64,
-    pending_changes: Vec<PendingChangeRecord>,
-    /// Orphaned batches of ours whose publish again failed, prost in hex, in publish order: the
-    /// tick publishes them before any new batch.
-    #[serde(default)]
-    to_republish: Vec<String>,
-    /// The Zone SDK checkpoint on the Zone channel, its `channel_notes` emptied.
-    checkpoint: Option<Value>,
-}
-
-/// The Zone channel state file under a data dir.
-pub const ZONE_FILE: &str = "zone.json";
-/// The finalized entries of the Zone channel under a data dir: one JSON line each, appended.
-pub const FINAL_FILE: &str = "final.jsonl";
-/// The adopted LEZ blocks under a data dir.
-pub const LEZ_VIEW_FILE: &str = "lez_view.json";
-
-/// What a data dir held when the registry opened.
-struct StateFiles {
-    dir: Option<PathBuf>,
-    zone: Option<ZoneState>,
-    zone_bytes: Vec<u8>,
-    final_entries: Vec<FinalEntry>,
-    /// `final.jsonl` must be written whole at the next save: a torn line was dropped, or the
-    /// entries were changed on the way in.
-    final_rewrite: bool,
-    lez_view: Vec<StoredBlock>,
-    lez_view_bytes: Vec<u8>,
-}
-
-impl StateFiles {
-    #[cfg(test)]
-    fn none() -> Self {
-        Self {
-            dir: None,
-            zone: None,
-            zone_bytes: vec![],
-            final_entries: vec![],
-            final_rewrite: false,
-            lez_view: vec![],
-            lez_view_bytes: vec![],
+impl RegistryId {
+    /// Parse `logos:<reference>:<64 hex>` (`0x` allowed, the reference lower-cased).
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut parts = text.trim().splitn(3, ':');
+        let (namespace, reference, account) = (parts.next(), parts.next(), parts.next());
+        let (Some(namespace), Some(reference), Some(account)) = (namespace, reference, account)
+        else {
+            bail!("REGISTRY_ID must be logos:<reference>:<64 hex>");
+        };
+        if namespace != "logos" {
+            bail!("REGISTRY_ID namespace must be logos, not {namespace}");
         }
-    }
-
-    fn read(dir: &Path) -> Result<Self> {
-        let read = |name: &str| -> Result<Option<Vec<u8>>> {
-            let path = dir.join(name);
-            if !path.exists() {
-                return Ok(None);
-            }
-            fs::read(&path)
-                .map(Some)
-                .with_context(|| format!("read {}", path.display()))
-        };
-        let zone_bytes = read(ZONE_FILE)?.unwrap_or_default();
-        let zone = (!zone_bytes.is_empty())
-            .then(|| serde_json::from_slice(&zone_bytes).context(ZONE_FILE))
-            .transpose()?;
-        let lez_view_bytes = read(LEZ_VIEW_FILE)?.unwrap_or_default();
-        let lez_view = if lez_view_bytes.is_empty() {
-            vec![]
-        } else {
-            serde_json::from_slice(&lez_view_bytes).context(LEZ_VIEW_FILE)?
-        };
-        // One finalized entry per line; a torn last line (a crash while appending) is dropped
-        // with a warning and the file is written whole at the next save; the entry comes again
-        // from the finality scan (the files are written final tier first, so the anchor is
-        // still before it).
-        let mut final_entries = vec![];
-        let mut final_rewrite = false;
-        if let Some(bytes) = read(FINAL_FILE)? {
-            for (i, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<FinalEntry>(line) {
-                    Ok(entry) => final_entries.push(entry),
-                    Err(e) => {
-                        warn!(
-                            "{FINAL_FILE} line {}: {e}; the line and the rest are dropped",
-                            i + 1
-                        );
-                        final_rewrite = true;
-                        break;
-                    }
-                }
-            }
+        if reference.is_empty()
+            || reference.len() > 32
+            || !reference
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            bail!("REGISTRY_ID reference must be 1 to 32 of [-_a-zA-Z0-9]");
         }
         Ok(Self {
-            dir: Some(dir.to_path_buf()),
-            zone,
-            zone_bytes,
-            final_entries,
-            final_rewrite,
-            lez_view,
-            lez_view_bytes,
+            reference: reference.to_ascii_lowercase(),
+            config: AccountId::new(parse_32(account, "REGISTRY_ID account")?),
         })
+    }
+
+    /// The config PDA of the registry.
+    pub fn config(&self) -> AccountId {
+        self.config
+    }
+
+    /// The canonical `logos:<reference>:<hex>`.
+    pub fn canonical(&self) -> String {
+        format!(
+            "logos:{}:{}",
+            self.reference,
+            hex::encode(self.config.value())
+        )
     }
 }
 
-/// One node's state: the LEZ chain, the Zone channel, the changes no batch carries yet, the
-/// publishes in flight and the Zone SDK checkpoint, persisted under the data dir.
+/// The LEZ block and transaction a membership's registration or end came from.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Provenance {
+    pub lez_block_id: u64,
+    pub lez_tx_hash: HashType,
+}
+
+/// What ended a membership for good: a later `Register` of the same commitment is a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ended {
+    Slash,
+    Erase,
+}
+
+/// Where a membership stands on the LEZ clock.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Before its grace period starts.
+    Active,
+    /// In its grace period: still in the tree, extendable.
+    GracePeriod,
+    /// Its grace period is over: out of the tree, erasable.
+    Expired,
+}
+
+/// A membership as the zone tracks it: the program's own `MembershipState`, the leaf the tree
+/// gave it, whether the leaf is in the tree, and where it came from and ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Membership {
+    pub state: MembershipState,
+    pub leaf_index: u64,
+    /// The leaf value, `poseidon(id_commitment, rate_limit)`.
+    #[serde(with = "hex::serde")]
+    pub rate_commitment: [u8; 32],
+    /// Whether its leaf is in the tree (it proves while it is).
+    pub in_tree: bool,
+    /// The `Register` that made it.
+    pub registered: Provenance,
+    /// The `Slash` or `Erase` that ended it, once one did.
+    pub ended: Option<(Ended, Provenance)>,
+}
+
+impl Membership {
+    /// When the grace period ends: the membership is expired from then on.
+    pub fn expires_at_ms(&self) -> u64 {
+        self.state
+            .grace_period_start_timestamp_ms
+            .saturating_add(secs_to_millis(self.state.grace_period_duration_sec))
+    }
+
+    /// Where the membership stands at `now_ms` (the LEZ clock the tree is at).
+    pub fn status(&self, now_ms: u64) -> Status {
+        if is_expired(
+            self.state.grace_period_start_timestamp_ms,
+            secs_to_millis(self.state.grace_period_duration_sec),
+            now_ms,
+        ) {
+            Status::Expired
+        } else if now_ms >= self.state.grace_period_start_timestamp_ms {
+            Status::GracePeriod
+        } else {
+            Status::Active
+        }
+    }
+
+    /// Slashed or erased: over for good.
+    pub fn is_ended(&self) -> bool {
+        self.ended.is_some()
+    }
+}
+
+/// The registry's messages applied, by variant, and the inconsistencies met (the decoder's and
+/// the rules').
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Counts {
+    pub register: u64,
+    pub extend: u64,
+    pub slash: u64,
+    pub erase: u64,
+    pub inconsistencies: u64,
+}
+
+/// The mirror's state as `registry.json` keeps it: the registry, where it is, its config, every
+/// membership, the leaves, the root after every block that changed the tree. Small (bytes per
+/// membership and per block that changed the tree), rewritten when a block was applied.
+#[derive(Debug, Serialize, Deserialize)]
+struct RegistryState {
+    /// The registration program, base58.
+    registration: String,
+    /// The config PDA, base58.
+    config_account: String,
+    /// The `ConfigState`, borsh in hex; `None` until the `Initialize` was read.
+    config: Option<String>,
+    next_index: u64,
+    lez_block_id: u64,
+    /// Hash of the last LEZ block applied, hex; the next block must chain on it.
+    last_block_hash: Option<String>,
+    lez_timestamp_ms: u64,
+    counts: Counts,
+    /// By `id_commitment`, hex.
+    memberships: HashMap<String, Membership>,
+    /// The leaves in the tree, by index (as a string, JSON keys), hex.
+    leaves: BTreeMap<String, String>,
+    /// The root after every LEZ block that changed the tree, by block id (as a string, JSON
+    /// keys), root hex.
+    roots_by_block: BTreeMap<String, String>,
+}
+
+/// The mirror's state file under a data dir.
+pub const REGISTRY_FILE: &str = "registry.json";
+
+/// The registry as one tier mirrors it.
+#[derive(Clone)]
 pub struct Registry {
-    /// The LEZ chain: the finalized tree on disk, the adopted blocks folded over it.
-    pub lez: LezChain,
-    /// The channel: final tier and view.
-    pub zone: ZoneChain,
-    pub first_lez_block_id: u64,
-    /// Changes of the LEZ blocks after the head tip, in derivation-rule order, each with the
-    /// block that made it: the next batch's content for the sequencer, the head's lead over
-    /// the channel for the indexer; trimmed as the tip advances.
-    pub pending_changes: Vec<(u64, Change)>,
-    /// Our own publishes not seen in a Bedrock block yet, in publish order.
-    own_pending: Vec<[u8; 32]>,
-    /// Publishes of ours a Bedrock reorg orphaned (the SDK's word), published again.
-    orphaned: u64,
-    /// Orphaned batches whose publish again failed, in publish order: the tick publishes them
-    /// before any new batch, so their changes (trimmed from `pending_changes` when they were
-    /// first published) reach the channel.
-    to_republish: Vec<Batch>,
-    anchor: Option<ZoneAnchorRecord>,
-    /// The Zone SDK checkpoint on the Zone channel, as JSON, `channel_notes` emptied.
-    checkpoint: Option<Value>,
-    /// The indexer judges every batch against its tree; the sequencer trusts its own.
-    indexer: bool,
-    /// Where the state files live; `None` for a temporary registry, which persists nothing.
-    state_dir: Option<PathBuf>,
-    /// What `zone.json` and `lez_view.json` hold, so unchanged state is not written again.
-    written_zone: Vec<u8>,
-    written_lez_view: Vec<u8>,
-    /// How many final entries `final.jsonl` holds, and whether an entry it holds changed
-    /// (the judge decided one) so the file is written whole again.
-    final_written: usize,
-    final_rewrite: bool,
-    /// LEZ blocks the LEZ Sequencer produced beyond the head, not on Bedrock yet, ascending:
-    /// a preview for the API and the log, never batched, never persisted. Trimmed as the
-    /// head moves.
-    preview: Vec<Block>,
-    /// The newest block the LEZ Sequencer said it holds (`getLastBlockId`), when asked.
-    sequencer_block_id: Option<u64>,
+    registration: AccountId,
+    config_account: AccountId,
+    /// The program's config, from its `Initialize`; counters kept in step with the program.
+    config: Option<ConfigState>,
+    /// The program's tree cursor: successful registrations so far, the next leaf index.
+    next_index: u64,
+    tree: OptimalMerkleTree<PoseidonHash>,
+    /// Memberships by identity commitment, the latest per commitment.
+    memberships: HashMap<[u8; 32], Membership>,
+    pub counts: Counts,
+    /// Last LEZ `block_id` applied.
+    pub lez_block_id: u64,
+    /// Hash of the last block applied: the next block must chain on it. `None` before any.
+    last_block_hash: Option<[u8; 32]>,
+    /// `timestamp_ms` of the last LEZ block applied: the clock this mirror's tree is at.
+    pub lez_timestamp_ms: u64,
+    /// The root after every LEZ block that changed the tree: what the tree was at any block
+    /// (`root_at`), to check a batch's root against.
+    roots_by_block: BTreeMap<u64, [u8; 32]>,
+    /// `registry.json`; `None` for a mirror that persists nothing (the head, tests).
+    state_path: Option<PathBuf>,
+    /// The bytes `persist` wrote last, so an unchanged state is not written again.
+    written: Vec<u8>,
 }
 
 impl Registry {
-    /// Open the state under `data_dir` (created when missing); a fresh one starts at
-    /// `first_lez_block_id`. With `rebuild`, the tree, the reader's state and the adopted
-    /// LEZ blocks are dropped and read again from LEZ, while the Zone channel state is kept;
-    /// an indexer then judges again the finalized batches the old tree parked, once the new
-    /// tree reaches them. A parked batch that a later applied batch (a correction) already
-    /// answered stays parked: the chain moved past it, judging it again could only fail on
-    /// its range.
+    /// A fresh mirror of the registry whose config PDA is `config_account`, in memory.
+    pub fn new(registration: AccountId, config_account: AccountId) -> Self {
+        Self {
+            registration,
+            config_account,
+            config: None,
+            next_index: 0,
+            tree: empty_tree(),
+            memberships: HashMap::new(),
+            counts: Counts::default(),
+            lez_block_id: 0,
+            last_block_hash: None,
+            lez_timestamp_ms: 0,
+            roots_by_block: BTreeMap::new(),
+            state_path: None,
+            written: vec![],
+        }
+    }
+
+    /// Open the mirror's state `data_dir/registry.json` (fresh when missing). A file of another
+    /// registry is refused.
     pub fn open(
         data_dir: &Path,
-        tree_id: [u8; 32],
-        first_lez_block_id: u64,
-        rebuild: bool,
-        indexer: bool,
+        registration: AccountId,
+        config_account: AccountId,
     ) -> Result<Self> {
-        fs::create_dir_all(data_dir).with_context(|| format!("create {}", data_dir.display()))?;
-        if rebuild {
-            let tree = data_dir.join(TREE_DIR);
-            if tree.exists() {
-                fs::remove_dir_all(&tree).context("drop the tree store")?;
-            }
-            for name in [READER_FILE, LEZ_VIEW_FILE] {
-                let path = data_dir.join(name);
-                if path.exists() {
-                    fs::remove_file(&path).with_context(|| format!("drop {}", path.display()))?;
-                }
-            }
-            info!("tree store dropped; the tree is read again from LEZ");
+        let state_path = data_dir.join(REGISTRY_FILE);
+        let mut registry = Self::new(registration, config_account);
+        if state_path.exists() {
+            let bytes =
+                fs::read(&state_path).with_context(|| format!("read {}", state_path.display()))?;
+            registry.restore(&bytes, &state_path)?;
+            registry.written = bytes;
         }
-        let final_reader = Reader::open(data_dir, tree_id, first_lez_block_id.saturating_sub(1))?;
-        let mut files = StateFiles::read(data_dir)?;
-        if rebuild && indexer {
-            let answered = files
-                .final_entries
-                .iter()
-                .rposition(|entry| entry.error.is_none() && entry.batch.is_some())
-                .map_or(0, |last_applied| last_applied + 1);
-            for entry in files.final_entries.iter_mut().skip(answered) {
-                if let Some(error) = &entry.error
-                    && !error.is_retryable()
-                    && let Some(batch) = entry.batch()
-                {
-                    entry.error = Some(BatchIngestError::LezNotRead {
-                        to: batch.to_lez_block_id,
-                    });
-                    files.final_rewrite = true;
-                }
-            }
-        }
-        Self::from_parts(final_reader, files, first_lez_block_id, indexer)
-    }
-
-    /// A throwaway store, for tests: nothing is written.
-    #[cfg(test)]
-    pub fn open_temporary(first_lez_block_id: u64, indexer: bool) -> Result<Self> {
-        let final_reader = Reader::open_temporary([0; 32], first_lez_block_id.saturating_sub(1))?;
-        Self::from_parts(
-            final_reader,
-            StateFiles::none(),
-            first_lez_block_id,
-            indexer,
-        )
-    }
-
-    fn from_parts(
-        final_reader: Reader,
-        files: StateFiles,
-        first_lez_block_id: u64,
-        indexer: bool,
-    ) -> Result<Self> {
-        if let Some(zone) = &files.zone
-            && zone.first_lez_block_id != first_lez_block_id
-        {
-            bail!(
-                "{ZONE_FILE} starts at LEZ block {}, FIRST_LEZ_BLOCK_ID says {first_lez_block_id}: \
-                 another registry, or another data dir",
-                zone.first_lez_block_id
-            );
-        }
-        let mut lez = LezChain::new(final_reader)?;
-        // The adopted LEZ blocks of the last run: the LEZ reader starts at the LIB on every
-        // start, so the SDK reports them again, minutes later; the file brings them back at
-        // once, their changes pending again below.
-        let blocks = files
-            .lez_view
-            .iter()
-            .map(Block::from_stored)
-            .collect::<Result<Vec<_>>>()?;
-        let restored_view = lez.restore_view(&blocks)?;
-        let view = files
-            .zone
-            .as_ref()
-            .map(|z| hex::decode(&z.view).context("view in zone.json"))
-            .transpose()?
-            .unwrap_or_default();
-        let final_written = files.final_entries.len();
-        let judge = indexer.then_some(&lez as &dyn Judge);
-        let zone = ZoneChain::restore(first_lez_block_id, files.final_entries, &view, judge)?;
-        // A publish of ours is in flight only while the view holds it: `zone.json` may be
-        // behind the final tier by one write.
-        let held: HashSet<[u8; 32]> = zone.view().iter().map(|e| e.msg.into()).collect();
-        let own_pending = files.zone.as_ref().map_or(Ok(vec![]), |z| {
-            z.own_pending
-                .iter()
-                .map(|h| parse_32(h, "own_pending msg"))
-                .filter(|msg| msg.as_ref().is_ok_and(|m| held.contains(m)))
-                .collect::<Result<Vec<_>>>()
-        })?;
-        // The changes applied but not yet in a batch survive a restart with the tree they
-        // changed, as far as the final tier goes (the adopted blocks bring theirs again below).
-        let final_block_id = lez.final_reader().lez_block_id;
-        let pending_changes = files.zone.as_ref().map_or(Ok(vec![]), |z| {
-            z.pending_changes
-                .iter()
-                .filter(|record| record.block <= final_block_id)
-                .map(|record| {
-                    let bytes = hex::decode(&record.change).context("pending change is not hex")?;
-                    let change = Change::decode(bytes.as_slice()).context("pending change")?;
-                    Ok((record.block, change))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
-        let to_republish = files.zone.as_ref().map_or(Ok(vec![]), |z| {
-            z.to_republish
-                .iter()
-                .map(|h| {
-                    let bytes = hex::decode(h).context("batch to publish again is not hex")?;
-                    Batch::decode(bytes.as_slice()).context("batch to publish again")
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
-        let mut registry = Self {
-            lez,
-            zone,
-            first_lez_block_id,
-            pending_changes,
-            own_pending,
-            orphaned: files.zone.as_ref().map_or(0, |z| z.orphaned),
-            to_republish,
-            anchor: files.zone.as_ref().and_then(|z| z.anchor),
-            checkpoint: files.zone.as_ref().and_then(|z| z.checkpoint.clone()),
-            indexer,
-            state_dir: files.dir,
-            written_zone: files.zone_bytes,
-            written_lez_view: files.lez_view_bytes,
-            final_written,
-            final_rewrite: files.final_rewrite,
-            preview: vec![],
-            sequencer_block_id: None,
-        };
-        for (block_id, changes) in restored_view {
-            registry.add_pending(block_id, changes);
-        }
+        registry.state_path = Some(state_path);
         Ok(registry)
     }
 
-    /// Write what changed, in the order a crash between two writes leaves recoverable: the
-    /// finalized entries appended to `final.jsonl` (the Zone SDK never reports them again),
-    /// then `zone.json`, then `lez_view.json` and the reader's state (the LEZ channel reports
-    /// the adopted blocks again from the LIB, and `zone.json` keeps the pending changes of a
-    /// finalized block the reader has not saved yet). A temporary registry writes nothing.
-    pub fn save(&mut self) -> Result<()> {
-        let Some(dir) = self.state_dir.clone() else {
-            return Ok(());
-        };
-        self.save_final(&dir)?;
-        let zone = ZoneState {
-            first_lez_block_id: self.first_lez_block_id,
-            view: hex::encode(self.zone.encode_view()),
-            anchor: self.anchor,
-            own_pending: self.own_pending.iter().map(hex::encode).collect(),
-            orphaned: self.orphaned,
-            pending_changes: self
-                .pending_changes
-                .iter()
-                .map(|(block, change)| PendingChangeRecord {
-                    block: *block,
-                    change: hex::encode(change.encode_to_vec()),
-                })
-                .collect(),
-            to_republish: self
-                .to_republish
-                .iter()
-                .map(|batch| hex::encode(batch.encode_to_vec()))
-                .collect(),
-            checkpoint: self.checkpoint.clone(),
-        };
-        let bytes = serde_json::to_vec(&zone)?;
-        if bytes != self.written_zone {
-            write_sized(&dir.join(ZONE_FILE), &bytes)?;
-            self.written_zone = bytes;
+    /// The state `persist` wrote, read back.
+    fn restore(&mut self, bytes: &[u8], path: &Path) -> Result<()> {
+        let state: RegistryState =
+            serde_json::from_slice(bytes).with_context(|| format!("{}", path.display()))?;
+        if state.config_account != self.config_account.to_string()
+            || state.registration != self.registration.to_string()
+        {
+            bail!(
+                "{} mirrors registry {} of program {}, not {} of {}",
+                path.display(),
+                state.config_account,
+                state.registration,
+                self.config_account,
+                self.registration
+            );
         }
-        let stored: Vec<StoredBlock> = self.lez.view().iter().map(Block::to_stored).collect();
-        let bytes = serde_json::to_vec(&stored)?;
-        if bytes != self.written_lez_view {
-            write_sized(&dir.join(LEZ_VIEW_FILE), &bytes)?;
-            self.written_lez_view = bytes;
+        self.config = state
+            .config
+            .as_deref()
+            .map(|config| -> Result<ConfigState> {
+                let bytes = hex::decode(config).context("config is not hex")?;
+                borsh::from_slice(&bytes).context("config")
+            })
+            .transpose()?;
+        self.next_index = state.next_index;
+        for (id, membership) in state.memberships {
+            self.memberships
+                .insert(parse_32(&id, "membership id_commitment")?, membership);
         }
-        self.lez.persist()
-    }
-
-    /// `final.jsonl`: the new entries appended, or the file written whole when an entry it
-    /// holds changed (the judge decided one) or a torn line was dropped on the way in.
-    fn save_final(&mut self, dir: &Path) -> Result<()> {
-        let final_entries = self.zone.final_entries();
-        let path = dir.join(FINAL_FILE);
-        if self.final_rewrite || final_entries.len() < self.final_written {
-            let mut bytes = vec![];
-            for entry in final_entries {
-                serde_json::to_writer(&mut bytes, entry)?;
-                bytes.push(b'\n');
-            }
-            write_sized(&path, &bytes)?;
-            self.final_rewrite = false;
-        } else if final_entries.len() > self.final_written {
-            let mut file = fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(&path)
-                .with_context(|| format!("open {}", path.display()))?;
-            for entry in &final_entries[self.final_written..] {
-                let mut line = serde_json::to_vec(entry)?;
-                line.push(b'\n');
-                file.write_all(&line)
-                    .with_context(|| format!("append to {}", path.display()))?;
-            }
+        for (index, leaf) in &state.leaves {
+            let index: usize = index.parse().context("leaf index")?;
+            let leaf = fr_from_bytes_le(&parse_32(leaf, "leaf")?)?;
+            self.tree
+                .set(index, leaf)
+                .with_context(|| format!("set leaf {index}"))?;
         }
-        self.final_written = final_entries.len();
+        self.counts = state.counts;
+        self.lez_block_id = state.lez_block_id;
+        self.last_block_hash = state
+            .last_block_hash
+            .as_deref()
+            .map(|hash| parse_32(hash, "last_block_hash"))
+            .transpose()?;
+        self.lez_timestamp_ms = state.lez_timestamp_ms;
+        for (block_id, root) in &state.roots_by_block {
+            let block_id: u64 = block_id.parse().context("root history block id")?;
+            self.roots_by_block
+                .insert(block_id, parse_32(root, "root history root")?);
+        }
         Ok(())
     }
 
-    /// The size of every state file, for the start-up report.
-    pub fn state_sizes(&self) -> Vec<(&'static str, u64)> {
-        let Some(dir) = &self.state_dir else {
-            return vec![];
+    /// Write the mirror's state to its file, when it changed since the last write. A mirror
+    /// without a file writes nothing.
+    pub fn persist(&mut self) -> Result<()> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
         };
-        [READER_FILE, ZONE_FILE, FINAL_FILE, LEZ_VIEW_FILE]
-            .into_iter()
-            .map(|name| (name, fs::metadata(dir.join(name)).map_or(0, |m| m.len())))
+        let state = RegistryState {
+            registration: self.registration.to_string(),
+            config_account: self.config_account.to_string(),
+            config: self
+                .config
+                .as_ref()
+                .map(|config| hex::encode(borsh::to_vec(config).expect("a config serializes"))),
+            next_index: self.next_index,
+            lez_block_id: self.lez_block_id,
+            last_block_hash: self.last_block_hash.map(hex::encode),
+            lez_timestamp_ms: self.lez_timestamp_ms,
+            counts: self.counts,
+            memberships: self
+                .memberships
+                .iter()
+                .map(|(id, m)| (hex::encode(id), m.clone()))
+                .collect(),
+            leaves: self
+                .leaves()
+                .into_iter()
+                .map(|(index, leaf)| (index.to_string(), hex::encode(leaf)))
+                .collect(),
+            roots_by_block: self
+                .roots_by_block
+                .iter()
+                .map(|(block_id, root)| (block_id.to_string(), hex::encode(root)))
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&state)?;
+        if bytes != self.written {
+            write_atomic(path, &bytes)?;
+            self.written = bytes;
+        }
+        Ok(())
+    }
+
+    pub fn config_account(&self) -> AccountId {
+        self.config_account
+    }
+
+    /// The program's config as mirrored; `None` until its `Initialize` was read.
+    pub fn config(&self) -> Option<&ConfigState> {
+        self.config.as_ref()
+    }
+
+    /// The registry's `tree_id`, once its `Initialize` was read.
+    pub fn tree_id(&self) -> Option<[u8; 32]> {
+        self.config.as_ref().map(|c| c.tree_id)
+    }
+
+    /// The program's tree cursor: successful registrations so far, the next leaf index.
+    pub fn next_index(&self) -> u64 {
+        self.next_index
+    }
+
+    pub fn root(&self) -> [u8; 32] {
+        fr_to_bytes_le(&self.tree.root())
+    }
+
+    /// The leaves in the tree, by index.
+    pub fn leaves(&self) -> BTreeMap<u64, [u8; 32]> {
+        self.memberships
+            .values()
+            .filter(|m| m.in_tree)
+            .map(|m| (m.leaf_index, m.rate_commitment))
             .collect()
     }
 
-    pub fn close(&mut self) -> Result<()> {
-        self.lez.close()
+    /// Memberships whose leaf is in the tree, by `leaf_index`: `(id_commitment, membership)`.
+    pub fn live(&self) -> Vec<([u8; 32], &Membership)> {
+        self.select(|m| m.in_tree)
     }
 
-    pub fn checkpoint(&self) -> Option<&Value> {
-        self.checkpoint.as_ref()
+    /// Memberships whose leaf the expiry step removed and no `Erase` ended yet, by `leaf_index`.
+    pub fn expired(&self) -> Vec<([u8; 32], &Membership)> {
+        self.select(|m| !m.in_tree && !m.is_ended())
     }
 
-    /// The Zone SDK checkpoint on the Zone channel, kept without its `channel_notes`: the
-    /// notes the channel owns on the ledger, which only a withdraw spends and this node never
-    /// does; the SDK restores from a checkpoint without them (and the set can be large).
-    pub fn set_checkpoint(&mut self, mut checkpoint: Value) {
-        if let Some(fields) = checkpoint.as_object_mut() {
-            fields.insert("channel_notes".into(), json!([]));
-        }
-        self.checkpoint = Some(checkpoint);
+    /// Memberships a `Slash` or an `Erase` ended, by `leaf_index`.
+    pub fn ended(&self) -> Vec<([u8; 32], &Membership)> {
+        self.select(|m| m.is_ended())
     }
 
-    /// The tree at the newest adopted LEZ block: what the API serves and the sequencer batches.
-    pub fn head(&self) -> &Reader {
-        self.lez.head()
+    fn select(&self, keep: impl Fn(&Membership) -> bool) -> Vec<([u8; 32], &Membership)> {
+        let mut selected: Vec<_> = self
+            .memberships
+            .iter()
+            .filter(|(_, m)| keep(m))
+            .map(|(id, m)| (*id, m))
+            .collect();
+        selected.sort_by_key(|(_, m)| m.leaf_index);
+        selected
     }
 
-    pub fn anchor(&self) -> Option<ZoneAnchorRecord> {
-        self.anchor
-    }
-
-    /// The LEZ block the head tip covers to: the block before the first while no batch does.
-    pub fn covered_to(&self) -> u64 {
-        self.zone
-            .head_tip()
-            .map_or(self.first_lez_block_id.saturating_sub(1), |tip| {
-                tip.to_lez_block_id
-            })
-    }
-
-    fn add_pending(&mut self, block_id: u64, changes: Vec<Change>) {
-        if block_id > self.covered_to() {
-            self.pending_changes
-                .extend(changes.into_iter().map(|change| (block_id, change)));
-        }
-    }
-
-    /// A LEZ block adopted on Bedrock (the SDK's `Extension` on the LEZ channel): onto the
-    /// head; its changes after the head tip become pending. `Ok(Some(expected))` when blocks
-    /// are missing before it (`expected..block_id`), to be filled first; `Err` when it does
-    /// not chain for another reason.
-    pub fn apply_lez_adopted(&mut self, block: &Block) -> Result<Option<u64>> {
-        match self.lez.apply_adopted(block)? {
-            Adopted::Applied(changes) => {
-                self.add_pending(block.block_id(), changes);
-                Ok(None)
+    /// Check that `blocks` continue this mirror's chain: ids consecutive from the last block
+    /// applied and each `prev_block_hash` the hash of the block before. A fresh mirror takes its
+    /// first block on its id alone (the LEZ channel is read from `LEZ_FIRST_SLOT`, whatever LEZ
+    /// block that slot carries). A gap, a block out of order or another lineage fails here,
+    /// before anything is applied.
+    pub fn check_chain(&self, blocks: &[Block]) -> Result<(), BlockIngestError> {
+        let mut expected_prev = self.last_block_hash;
+        let mut expected = self.lez_block_id + 1;
+        for block in blocks {
+            if expected_prev.is_none() && block.block_id() > expected {
+                expected = block.block_id();
             }
-            Adopted::AlreadyApplied => Ok(None),
-            Adopted::DoesNotChain(BlockIngestError::UnexpectedBlockId { expected, got })
-                if got > expected =>
+            if block.block_id() != expected {
+                return Err(BlockIngestError::UnexpectedBlockId {
+                    expected,
+                    got: block.block_id(),
+                });
+            }
+            if let Some(prev) = expected_prev
+                && block.prev_block_hash() != prev
             {
-                Ok(Some(expected))
+                return Err(BlockIngestError::BrokenChainLink {
+                    block_id: block.block_id(),
+                    expected_prev: prev,
+                    got_prev: block.prev_block_hash(),
+                });
             }
-            Adopted::DoesNotChain(e) => Err(anyhow::anyhow!(
-                "adopted LEZ block {} does not chain on the head: {e}",
-                block.block_id()
-            )),
+            expected_prev = Some(block.hash());
+            expected += 1;
         }
+        Ok(())
     }
 
-    /// A Bedrock reorg on the LEZ channel (the SDK's `Conflict`): the head is the finalized
-    /// tree again, the pending changes of the adopted blocks go with it; the caller adopts the
-    /// canonical lineage again.
-    pub fn apply_lez_conflict(&mut self) -> Result<()> {
-        let final_block_id = self.lez.final_reader().lez_block_id;
-        self.pending_changes
-            .retain(|(block, _)| *block <= final_block_id);
-        self.lez.reset_to_final()
+    /// The hash of the last block applied, `None` before any.
+    pub fn last_block_hash(&self) -> Option<[u8; 32]> {
+        self.last_block_hash
     }
 
-    /// A LEZ block Bedrock finalized (the SDK's `finalized` on the LEZ channel, or the RPC
-    /// filling a gap under a finalized block): onto the finalized tree. `Ok(Some(expected))`
-    /// when blocks are missing before it (`expected..block_id`), to be filled first.
-    pub fn apply_lez_finalized(&mut self, block: &Block) -> Result<Option<u64>> {
-        match self.lez.apply_finalized(block)? {
-            Finalized::Applied {
-                changes,
-                new_to_head,
-                view_dropped,
-            } => {
-                if view_dropped {
-                    // The adopted blocks from this id on left the head: so do their changes.
-                    self.pending_changes
-                        .retain(|(held, _)| *held < block.block_id());
-                }
-                if new_to_head {
-                    self.add_pending(block.block_id(), changes);
-                }
-                Ok(None)
-            }
-            Finalized::AlreadyApplied => Ok(None),
-            Finalized::Gap { expected } => Ok(Some(expected)),
-        }
+    /// An inconsistency: said with the block and the transaction, counted, the message skipped.
+    fn inconsistent(&mut self, block_id: u64, tx_hash: &HashType, what: &str) {
+        self.counts.inconsistencies += 1;
+        error!("LEZ block {block_id} tx {tx_hash}: {what}; skipped");
     }
 
-    /// The applied batches whose root is not what the tree derived from LEZ says at their
-    /// `to_lez_block_id`: statements LEZ has since contradicted, not corrected yet (a parked or
-    /// superseded batch is judged already). An indexer parks on them once LEZ finality reaches
-    /// them; the sequencer answers with a correction.
-    pub fn contradicted(&self) -> Vec<Contradicted> {
-        let superseded = self.zone.superseded();
-        let final_batches = self
-            .zone
-            .final_entries()
-            .iter()
-            .filter(|f| f.error.is_none())
-            .filter_map(|f| Some((f.msg, f.batch()?)));
-        let view_batches = self
-            .zone
-            .view_outcomes()
-            .filter(|(_, outcome)| outcome.is_ok())
-            .filter_map(|(e, _)| Some((e.msg.into(), e.batch.clone()?)));
-        final_batches
-            .chain(view_batches)
-            .filter(|(msg, _)| !superseded.contains(msg))
-            .filter_map(|(msg, batch)| {
-                let claimed = Tip::from(&batch).root;
-                let derived = self.head().root_at(batch.to_lez_block_id)?;
-                (derived != claimed).then_some(Contradicted {
-                    msg,
-                    from_lez_block_id: batch.from_lez_block_id,
-                    to_lez_block_id: batch.to_lez_block_id,
-                    claimed,
-                    derived,
-                })
-            })
-            .collect()
-    }
-
-    /// The correction the channel needs, if any: the head tip's root is not the tree's root at
-    /// its block (a Bedrock reorg replaced a LEZ block a batch covered, or a key published a
-    /// wrong batch), so a batch from the first contradicted batch's block restates the tree
-    /// from there up to the head: its changes take the tree the channel states before that
-    /// batch to the head's tree. `None` while the channel's statements hold.
-    pub fn correction_batch(&self) -> Option<Batch> {
-        let tip = self.zone.head_tip()?;
-        if self.head().root_at(tip.to_lez_block_id)? == tip.root {
-            return None;
-        }
-        let from = self.contradicted().first()?.from_lez_block_id;
-        let before = self.zone.state_before(from, false)?;
-        let head = self.head();
-        let target: BTreeMap<u64, [u8; 32]> = head
-            .active_leaves()
-            .iter()
-            .map(|(_, m)| (m.leaf_index, m.rate_commitment))
-            .collect();
-        Some(Batch {
-            from_lez_block_id: from,
-            to_lez_block_id: head.lez_block_id,
-            changes: before.changes_to(&target),
-            root_after: head.root().to_vec(),
-        })
-    }
-
-    /// The next batch: every LEZ block after the head tip up to the head, with the pending
-    /// changes and the root after them; `None` when the head is already covered. When the
-    /// changes would not fit one inscription, the batch stops at the last LEZ block whose
-    /// changes still fit (whole blocks, at least one) and the next batch continues from there.
-    pub fn next_batch(&self) -> Option<Batch> {
-        self.next_batch_within(MAX_INSCRIPTION_BYTES)
-    }
-
-    /// `next_batch` with the inscription size given.
-    fn next_batch_within(&self, max_bytes: usize) -> Option<Batch> {
-        let covered_to = self.covered_to();
-        let head = self.head();
-        if head.lez_block_id <= covered_to {
-            return None;
-        }
-        let mut batch = Batch {
-            from_lez_block_id: covered_to + 1,
-            to_lez_block_id: head.lez_block_id,
-            changes: vec![],
-            root_after: head.root().to_vec(),
-        };
-        for block in self.pending_changes.chunk_by(|(a, _), (b, _)| a == b) {
-            let block_id = block[0].0;
-            let mut longer = batch.clone();
-            longer
-                .changes
-                .extend(block.iter().map(|(_, change)| change.clone()));
-            if longer.encoded_len() > max_bytes && !batch.changes.is_empty() {
-                // Stop before this block: the batch covers up to the block before it.
-                batch.to_lez_block_id = block_id - 1;
-                batch.root_after = head.root_at(block_id - 1).unwrap_or(*EMPTY_ROOT).to_vec();
-                return Some(batch);
-            }
-            batch = longer;
-        }
-        Some(batch)
-    }
-
-    /// Whether `batch` would apply on the head of the channel: checked before publishing, so
-    /// a batch this node would park never reaches Bedrock.
-    pub fn would_apply(&self, batch: &Batch) -> Result<(), BatchIngestError> {
-        let judge = self.indexer.then_some(&self.lez as &dyn Judge);
-        self.zone.would_apply(batch, judge)
-    }
-
-    /// A batch of ours handed to the SDK: into the view on the pin it was built on.
-    pub fn record_publish(&mut self, msg: MsgId, parent: MsgId, batch: &Batch) -> PublishRecord {
-        let entry = ChannelEntry {
-            msg,
-            parent,
-            batch: Some(batch.clone()),
-        };
-        let judge = self.indexer.then_some(&self.lez as &dyn Judge);
-        let record = self.zone.record_publish(entry, judge);
-        // A stale publish chained on a pin the view moved past: no Bedrock block will ever
-        // hold it, so nothing waits for it.
-        if matches!(record, PublishRecord::Extended | PublishRecord::Skipped) {
-            self.own_pending.push(msg.into());
-        }
-        self.trim_pending();
-        record
-    }
-
-    /// Drops the publishes of ours recorded in flight that the view does not hold (a stale
-    /// publish of an earlier run, which no Bedrock block will ever hold). Returns how many.
-    pub fn drop_pending_not_in_view(&mut self) -> usize {
-        let held: HashSet<[u8; 32]> = self.zone.view().iter().map(|e| e.msg.into()).collect();
-        let before = self.own_pending.len();
-        self.own_pending.retain(|m| held.contains(m));
-        before - self.own_pending.len()
-    }
-
-    /// Sets the Zone SDK checkpoint's `last_msg_id` to `tip`, the channel's tip on chain, when
-    /// it differs: the SDK restores the channel's tip from the checkpoint alone (and from the
-    /// pending publishes it holds), never from the node, so a checkpoint whose tip fell behind
-    /// would make it publish on a parent that is no longer the tip. The pending publishes the
-    /// checkpoint holds take precedence over its tip at restore, so with nothing of ours in
-    /// flight they are dropped too (a stale publish of an earlier run would stand as the tip).
-    /// Returns whether the tip changed and how many pending publishes were dropped.
-    pub fn align_checkpoint_tip(&mut self, tip: [u8; 32]) -> (bool, usize) {
-        let idle = self.own_pending.is_empty();
-        let Some(fields) = self.checkpoint.as_mut().and_then(Value::as_object_mut) else {
-            return (false, 0);
-        };
-        let wanted = serde_json::to_value(MsgId::from(tip)).expect("a message id serializes");
-        let tip_changed = fields.get("last_msg_id") != Some(&wanted);
-        if tip_changed {
-            fields.insert("last_msg_id".into(), wanted);
-        }
-        let pending = fields
-            .get("pending_txs")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        let dropped = if idle && pending > 0 {
-            fields.insert("pending_txs".into(), json!([]));
-            pending
-        } else {
-            0
-        };
-        (tip_changed, dropped)
-    }
-
-    /// Entries that entered the view (`ChannelUpdate::Extension`).
-    pub fn apply_zone_extension(&mut self, adopted: Vec<ChannelEntry>) {
-        let judge = self.indexer.then_some(&self.lez as &dyn Judge);
-        self.zone.apply_extension(adopted, judge);
-        self.trim_pending();
-    }
-
-    /// The channel's tip on chain is one of our entries and the view holds entries after it:
-    /// they are not on chain (a reorg while this node was down, which the Zone SDK never
-    /// reported). Treated as orphaned: out of the view, their batches queued to publish again
-    /// in order, the Zone SDK checkpoint moved back to the tip (it would chain on them
-    /// otherwise). Returns how many left the view.
-    pub fn reconcile_with_chain(&mut self, tip: [u8; 32]) -> usize {
-        let canonical: Vec<ChannelEntry> = match self
-            .zone
-            .view()
-            .iter()
-            .position(|e| <[u8; 32]>::from(e.msg) == tip)
+    /// Apply the derivation rules to the registry's messages of one LEZ block and return the
+    /// changes, in order.
+    pub fn apply_block(&mut self, block: &Block) -> Result<Vec<Change>> {
+        let mut changes = vec![];
+        let block_id = block.block_id();
+        self.counts.inconsistencies += block.inconsistencies;
+        for RegistryMessage {
+            tx_hash,
+            to,
+            message,
+        } in &block.messages
         {
-            Some(at) => self.zone.view()[..=at].to_vec(),
-            None => vec![],
-        };
-        self.mark_adopted_up_to(tip);
-        let orphaned = self.apply_zone_conflict(canonical);
-        self.to_republish
-            .extend(orphaned.iter().filter_map(|e| e.batch.clone()));
-        if let Some(fields) = self.checkpoint.as_mut().and_then(Value::as_object_mut) {
-            fields.insert(
-                "last_msg_id".into(),
-                serde_json::to_value(MsgId::from(tip)).expect("a message id serializes"),
-            );
-            fields.insert("pending_txs".into(), json!([]));
+            match message {
+                Message::Initialize {
+                    merkle_program_id,
+                    tree_label,
+                    price_per_unit,
+                    treasury_account_id,
+                    max_total_rate_limit,
+                    active_duration_for_new_memberships_sec,
+                    grace_period_duration_for_new_memberships_sec,
+                    min_rate_limit,
+                    max_rate_limit,
+                } => {
+                    if self.config.is_some() {
+                        self.inconsistent(block_id, tx_hash, "a second Initialize of the registry");
+                        continue;
+                    }
+                    // `Initialize` reaches the owner's own account: the tree id is the owner's
+                    // under the label, as the program computes it.
+                    self.config = Some(ConfigState {
+                        merkle_program_id: *merkle_program_id,
+                        tree_id: owner_tree_id(to.account_id.value(), tree_label),
+                        price_per_unit: *price_per_unit,
+                        treasury_account_id: *treasury_account_id,
+                        total_registrations: 0,
+                        max_total_rate_limit: *max_total_rate_limit,
+                        current_total_rate_limit: 0,
+                        active_duration_for_new_memberships_sec:
+                            *active_duration_for_new_memberships_sec,
+                        grace_period_duration_for_new_memberships_sec:
+                            *grace_period_duration_for_new_memberships_sec,
+                        min_rate_limit: *min_rate_limit,
+                        max_rate_limit: *max_rate_limit,
+                    });
+                }
+                Message::InitializeMerkleTree { .. } => {}
+                Message::Register {
+                    id_commitment,
+                    rate_limit,
+                    now_ms,
+                    ..
+                } => {
+                    let Some(config) = &self.config else {
+                        self.inconsistent(
+                            block_id,
+                            tx_hash,
+                            "Register before the registry's Initialize was read (start from an \
+                             earlier LEZ_FIRST_SLOT)",
+                        );
+                        continue;
+                    };
+                    if self
+                        .memberships
+                        .get(id_commitment)
+                        .is_some_and(|m| !m.is_ended())
+                    {
+                        self.inconsistent(
+                            block_id,
+                            tx_hash,
+                            &format!(
+                                "Register of {} while its membership is not over",
+                                short(id_commitment)
+                            ),
+                        );
+                        continue;
+                    }
+                    if self.next_index >= TREE_LEAVES {
+                        self.inconsistent(block_id, tx_hash, "Register with the tree full");
+                        continue;
+                    }
+                    let leaf = match rate_commitment(id_commitment, *rate_limit) {
+                        Ok(leaf) => leaf,
+                        Err(e) => {
+                            self.inconsistent(block_id, tx_hash, &format!("Register: {e:#}"));
+                            continue;
+                        }
+                    };
+                    let state = MembershipState {
+                        rate_limit: *rate_limit,
+                        id_commitment: *id_commitment,
+                        grace_period_start_timestamp_ms: now_ms.saturating_add(secs_to_millis(
+                            config.active_duration_for_new_memberships_sec,
+                        )),
+                        active_duration_sec: config.active_duration_for_new_memberships_sec,
+                        grace_period_duration_sec: config
+                            .grace_period_duration_for_new_memberships_sec,
+                    };
+                    let leaf_index = self.next_index;
+                    self.next_index += 1;
+                    self.counts.register += 1;
+                    let config = self.config.as_mut().expect("checked above");
+                    config.total_registrations = config.total_registrations.saturating_add(1);
+                    config.current_total_rate_limit =
+                        config.current_total_rate_limit.saturating_add(*rate_limit);
+                    self.tree
+                        .set(leaf_index as usize, leaf)
+                        .with_context(|| format!("set leaf {leaf_index}"))?;
+                    self.memberships.insert(
+                        *id_commitment,
+                        Membership {
+                            state,
+                            leaf_index,
+                            rate_commitment: fr_to_bytes_le(&leaf),
+                            in_tree: true,
+                            registered: Provenance {
+                                lez_block_id: block_id,
+                                lez_tx_hash: *tx_hash,
+                            },
+                            ended: None,
+                        },
+                    );
+                    changes.push(Change::insert(leaf_index, fr_to_bytes_le(&leaf).to_vec()));
+                }
+                Message::Extend { id_commitment, .. } => {
+                    let Some(membership) = self
+                        .memberships
+                        .get_mut(id_commitment)
+                        .filter(|m| !m.is_ended())
+                    else {
+                        self.inconsistent(
+                            block_id,
+                            tx_hash,
+                            &format!(
+                                "Extend of {} without a live membership",
+                                short(id_commitment)
+                            ),
+                        );
+                        continue;
+                    };
+                    self.counts.extend += 1;
+                    membership.state.grace_period_start_timestamp_ms = membership
+                        .state
+                        .grace_period_start_timestamp_ms
+                        .saturating_add(secs_to_millis(membership.state.grace_period_duration_sec))
+                        .saturating_add(secs_to_millis(membership.state.active_duration_sec));
+                    if !membership.in_tree {
+                        // Expired by this mirror, extended on chain: back where it was.
+                        let leaf =
+                            fr_from_bytes_le(&membership.rate_commitment).context("stored leaf")?;
+                        let leaf_index = membership.leaf_index;
+                        let rate_commitment = membership.rate_commitment;
+                        membership.in_tree = true;
+                        self.tree
+                            .set(leaf_index as usize, leaf)
+                            .with_context(|| format!("set leaf {leaf_index} again"))?;
+                        changes.push(Change::insert(leaf_index, rate_commitment.to_vec()));
+                    }
+                }
+                Message::Slash {
+                    id_commitment,
+                    identity_secret,
+                    leaf_index,
+                    ..
+                } => {
+                    let derived = fr_from_bytes_le(identity_secret)
+                        .ok()
+                        .map(|secret| fr_to_bytes_le(&Hasher::<PoseidonHash>::hash_single(secret)));
+                    if derived != Some(*id_commitment) {
+                        self.inconsistent(
+                            block_id,
+                            tx_hash,
+                            &format!(
+                                "Slash: poseidon(identity_secret) is not the id_commitment {}",
+                                short(id_commitment)
+                            ),
+                        );
+                        continue;
+                    }
+                    if let Some(change) =
+                        self.end(id_commitment, *leaf_index, Ended::Slash, block_id, tx_hash)?
+                    {
+                        self.counts.slash += 1;
+                        changes.extend(change);
+                    }
+                }
+                Message::Erase {
+                    id_commitment,
+                    leaf_index,
+                    ..
+                } => {
+                    if let Some(change) =
+                        self.end(id_commitment, *leaf_index, Ended::Erase, block_id, tx_hash)?
+                    {
+                        self.counts.erase += 1;
+                        changes.extend(change);
+                    }
+                }
+                Message::InitMembership { .. }
+                | Message::Release { .. }
+                | Message::ChargeRenewal { .. } => {
+                    self.inconsistent(
+                        block_id,
+                        tx_hash,
+                        "an internal message of the program submitted by a transaction",
+                    );
+                }
+            }
         }
-        orphaned.len()
-    }
-
-    /// The whole view at the new tip (`ChannelUpdate::Conflict`); returns the entries the reorg
-    /// orphaned: the sequencer's own, to publish again (an indexer publishes nothing and counts
-    /// nothing as orphaned).
-    pub fn apply_zone_conflict(&mut self, canonical: Vec<ChannelEntry>) -> Vec<ChannelEntry> {
-        let judge = self.indexer.then_some(&self.lez as &dyn Judge);
-        let orphaned = self.zone.apply_conflict(canonical, judge);
-        if !self.indexer {
-            self.orphaned += orphaned.len() as u64;
-        }
-        for entry in &orphaned {
-            let msg: [u8; 32] = entry.msg.into();
-            self.own_pending.retain(|m| *m != msg);
-        }
-        self.trim_pending();
-        orphaned
-    }
-
-    /// A finalized inscription of the channel (the SDK stream or the finality scan). A publish
-    /// of ours the finalized lineage does not hold leaves the view: Bedrock orphaned it without
-    /// a `Conflict`, so it is treated as one (counted, its batch queued to publish again) and
-    /// nothing waits for it any more.
-    pub fn apply_zone_finalized(
-        &mut self,
-        entry: ChannelEntry,
-        l1_slot: u64,
-    ) -> Option<AcceptOutcome> {
-        let judge = self.indexer.then_some(&self.lez as &dyn Judge);
-        let ours: Vec<(MsgId, Option<Batch>)> = self
-            .zone
-            .view()
+        // The expiry step: every leaf whose grace period ended at the block's timestamp, in
+        // leaf order.
+        let mut expired: Vec<_> = self
+            .memberships
             .iter()
-            .filter(|e| self.own_pending.contains(&<[u8; 32]>::from(e.msg)))
-            .map(|e| (e.msg, e.batch.clone()))
+            .filter(|(_, m)| m.in_tree && m.status(block.timestamp_ms()) == Status::Expired)
+            .map(|(id, m)| (m.leaf_index, *id))
             .collect();
-        let outcome = self.zone.apply_finalized(entry, l1_slot, judge);
-        let held: HashSet<[u8; 32]> = self.zone.view().iter().map(|e| e.msg.into()).collect();
-        for (msg, batch) in ours {
-            let msg: [u8; 32] = msg.into();
-            if held.contains(&msg) || self.zone.final_entries().iter().any(|f| f.msg == msg) {
-                continue;
-            }
-            self.orphaned += 1;
-            if let Some(batch) = batch {
-                self.to_republish.push(batch);
-            }
+        expired.sort();
+        for (leaf_index, id) in expired {
+            let membership = self.memberships.get_mut(&id).expect("listed above");
+            membership.in_tree = false;
+            self.tree
+                .delete(leaf_index as usize)
+                .with_context(|| format!("delete leaf {leaf_index}"))?;
+            changes.push(Change::remove(leaf_index));
         }
-        self.own_pending.retain(|m| held.contains(m));
-        let tip = self.zone.final_tip();
-        self.anchor = Some(ZoneAnchorRecord {
-            slot: l1_slot.max(self.anchor.map_or(0, |a| a.slot)),
-            to_lez_block_id: tip.map_or(self.first_lez_block_id.saturating_sub(1), |t| {
-                t.to_lez_block_id
-            }),
-            root: tip.map_or(*EMPTY_ROOT, |t| t.root),
-        });
-        self.trim_pending();
-        outcome
+        self.lez_block_id = block_id;
+        self.last_block_hash = Some(block.hash());
+        self.lez_timestamp_ms = block.timestamp_ms();
+        if !changes.is_empty() {
+            self.roots_by_block.insert(block_id, self.root());
+        }
+        Ok(changes)
     }
 
-    /// The channel tip is one of our batches: it and every pending publish before it are in a
-    /// Bedrock block. Returns the ones that just landed.
-    pub fn mark_adopted_up_to(&mut self, tip: [u8; 32]) -> Vec<[u8; 32]> {
-        let Some(at) = self.own_pending.iter().position(|m| *m == tip) else {
-            return vec![];
+    /// Slashed or erased: the membership is over; its leaf leaves the tree if still there. The
+    /// `leaf_index` the message carries is a hint: the zone's own index is used, a mismatch is
+    /// an inconsistency. `None` when the message was skipped (no live membership), else the
+    /// tree change it made, if any.
+    fn end(
+        &mut self,
+        id_commitment: &[u8; 32],
+        hint: u64,
+        cause: Ended,
+        block_id: u64,
+        tx_hash: &HashType,
+    ) -> Result<Option<Option<Change>>> {
+        let Some(membership) = self
+            .memberships
+            .get(id_commitment)
+            .filter(|m| !m.is_ended())
+            .cloned()
+        else {
+            self.inconsistent(
+                block_id,
+                tx_hash,
+                &format!(
+                    "{cause:?} of {} without a live membership",
+                    short(id_commitment)
+                ),
+            );
+            return Ok(None);
         };
-        self.own_pending.drain(..=at).collect()
-    }
-
-    /// Our newest publish not seen in a Bedrock block yet.
-    pub fn in_flight(&self) -> Option<[u8; 32]> {
-        self.own_pending.last().copied()
-    }
-
-    /// How many publishes of ours a Bedrock reorg orphaned (published again each time).
-    pub fn orphaned_count(&self) -> u64 {
-        self.orphaned
-    }
-
-    /// An orphaned batch whose publish again failed: the tick publishes it before any new
-    /// batch.
-    pub fn queue_republish(&mut self, batch: Batch) {
-        self.to_republish.push(batch);
-    }
-
-    /// The oldest orphaned batch still to publish again, if any.
-    pub fn next_republish(&self) -> Option<Batch> {
-        self.to_republish.first().cloned()
-    }
-
-    /// The oldest orphaned batch is published: out of the queue.
-    pub fn republished(&mut self) {
-        if !self.to_republish.is_empty() {
-            self.to_republish.remove(0);
+        if hint != membership.leaf_index {
+            self.inconsistent(
+                block_id,
+                tx_hash,
+                &format!(
+                    "{cause:?} of {} carries leaf_index {hint}, the zone holds it at {}",
+                    short(id_commitment),
+                    membership.leaf_index
+                ),
+            );
         }
-    }
-
-    /// Whether this node judges the batches instead of publishing them.
-    pub fn is_indexer(&self) -> bool {
-        self.indexer
-    }
-
-    /// The finality scan read the finalized L1 blocks up to `slot`: the anchor moves there,
-    /// so the next scan starts after it.
-    pub fn scanned_to(&mut self, slot: u64) {
-        if let Some(anchor) = &mut self.anchor {
-            anchor.slot = anchor.slot.max(slot);
+        if let Some(config) = self.config.as_mut() {
+            config.current_total_rate_limit = config
+                .current_total_rate_limit
+                .saturating_sub(membership.state.rate_limit);
+            config.total_registrations = config.total_registrations.saturating_sub(1);
         }
-    }
-
-    /// An anchor for a channel with no finalized entry yet, at the slot the Zone SDK starts
-    /// from: the finality scan covers everything after it.
-    pub fn seed_anchor(&mut self, slot: u64) {
-        if self.anchor.is_none() {
-            self.anchor = Some(ZoneAnchorRecord {
-                slot,
-                to_lez_block_id: self.first_lez_block_id.saturating_sub(1),
-                root: *EMPTY_ROOT,
-            });
+        let membership = self
+            .memberships
+            .get_mut(id_commitment)
+            .expect("found above");
+        let was_in_tree = membership.in_tree;
+        membership.in_tree = false;
+        membership.ended = Some((
+            cause,
+            Provenance {
+                lez_block_id: block_id,
+                lez_tx_hash: *tx_hash,
+            },
+        ));
+        if !was_in_tree {
+            return Ok(Some(None));
         }
+        let leaf_index = membership.leaf_index;
+        self.tree
+            .delete(leaf_index as usize)
+            .with_context(|| format!("delete leaf {leaf_index}"))?;
+        Ok(Some(Some(Change::remove(leaf_index))))
     }
 
-    /// The indexer folds again what the judge could not decide: LEZ read further. A decision
-    /// changes finalized entries already on disk, so `final.jsonl` is written whole again.
-    pub fn retry_folds(&mut self) -> usize {
-        let decided = self.zone.retry_folds(Some(&self.lez));
-        if decided > 0 {
-            self.final_rewrite = true;
+    /// The tree's root right after LEZ block `block_id`: the root after the last block up to it
+    /// that changed the tree, the empty tree's before any. `None` past the block applied last.
+    pub fn root_at(&self, block_id: u64) -> Option<[u8; 32]> {
+        if block_id > self.lez_block_id {
+            return None;
         }
-        self.trim_pending();
-        decided
-    }
-
-    fn trim_pending(&mut self) {
-        let to = self.covered_to();
-        self.pending_changes.retain(|(block, _)| *block > to);
-    }
-
-    /// Whether `msg` is a publish of ours no Bedrock block holds yet.
-    pub fn is_pending(&self, msg: &[u8; 32]) -> bool {
-        self.own_pending.contains(msg)
-    }
-
-    /// The newest block the LEZ Sequencer holds, as last asked; `None` before the first answer.
-    pub fn sequencer_block_id(&self) -> Option<u64> {
-        self.sequencer_block_id
-    }
-
-    /// The first LEZ block the preview lacks: after the newest held, else after the head.
-    pub fn preview_next(&self) -> u64 {
-        self.preview
-            .last()
-            .map_or(self.head().lez_block_id, Block::block_id)
-            + 1
-    }
-
-    /// Blocks the LEZ Sequencer produced beyond the head (ascending, continuing the preview),
-    /// and the newest block it holds. Blocks the head has reached are dropped.
-    pub fn extend_preview(&mut self, blocks: Vec<Block>, sequencer_block_id: u64) {
-        self.preview.extend(blocks);
-        self.sequencer_block_id = Some(sequencer_block_id);
-        self.trim_preview();
-    }
-
-    /// Drop the preview blocks the head has reached (adopted on Bedrock, or passed).
-    pub fn trim_preview(&mut self) {
-        let head = self.head().lez_block_id;
-        self.preview.retain(|block| block.block_id() > head);
-    }
-
-    /// The newest preview event about `id_commitment`: `(lez_block_id, event)`.
-    pub fn preview_for_id(&self, id_commitment: &[u8; 32]) -> Option<(u64, &ProgramEvent)> {
-        self.preview_find(|event| event_id_commitment(event) == id_commitment)
-    }
-
-    /// The newest preview `Registered` at `leaf_index`: `(lez_block_id, event)`.
-    pub fn preview_for_leaf(&self, leaf_index: u64) -> Option<(u64, &ProgramEvent)> {
-        self.preview_find(
-            |event| matches!(event, RlnEvent::Registered(r) if r.leaf_index == leaf_index),
+        Some(
+            self.roots_by_block
+                .range(..=block_id)
+                .next_back()
+                .map_or(*EMPTY_ROOT, |(_, root)| *root),
         )
     }
 
-    fn preview_find(&self, keep: impl Fn(&RlnEvent) -> bool) -> Option<(u64, &ProgramEvent)> {
-        self.preview.iter().rev().find_map(|block| {
-            block
-                .events
+    /// The Merkle proof of the leaf at `leaf_index` at this mirror's root, if the leaf is set.
+    /// The API serves proofs at the newest valid root instead (`ReplayTree::proof`).
+    #[cfg(test)]
+    pub fn proof(&self, leaf_index: u64) -> Option<([u8; 32], RLNMerkleProof)> {
+        proof_at(&self.tree, leaf_index)
+    }
+
+    /// The membership of an identity commitment, live or not.
+    pub fn membership(&self, id_commitment: &[u8; 32]) -> Option<&Membership> {
+        self.memberships.get(id_commitment)
+    }
+
+    /// The membership at a leaf index, live or not: `(id_commitment, membership)`.
+    pub fn membership_at(&self, leaf_index: u64) -> Option<([u8; 32], &Membership)> {
+        self.memberships
+            .iter()
+            .find(|(_, m)| m.leaf_index == leaf_index)
+            .map(|(id, m)| (*id, m))
+    }
+}
+
+/// Write `bytes` to `path` through a temporary file renamed over it, so a crash leaves either
+/// the old file or the new one, never a torn one.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("rename {} over {}", tmp.display(), path.display()))
+}
+
+/// What an adopted block did to the head.
+#[derive(Debug)]
+pub enum Adopted {
+    /// Chained on the head and applied; its changes, in derivation-rule order.
+    Applied(Vec<Change>),
+    /// The head already holds it (a re-delivery).
+    AlreadyApplied,
+    /// Did not chain on the head: a block the SDK reports out of order, or a lineage this head
+    /// does not follow (a `Conflict` is due).
+    DoesNotChain(BlockIngestError),
+}
+
+/// What a finalized block did to the final tier.
+#[derive(Debug)]
+pub enum Finalized {
+    /// Chained on the final block and applied; `new_to_head` when the head had not seen it as
+    /// an adopted block (the stream ran ahead of the view, or a restart), with its changes;
+    /// `view_dropped` when the view held another block at its id: the adopted blocks are gone
+    /// from the head, with everything derived from them.
+    Applied {
+        changes: Vec<Change>,
+        new_to_head: bool,
+        view_dropped: bool,
+    },
+    /// The final tier already holds it.
+    AlreadyApplied,
+    /// Blocks are missing before it (`expected..block_id`): the LEZ channel checkpoint ran
+    /// ahead of the final tier.
+    Gap { expected: u64 },
+}
+
+/// The LEZ chain as the zone keeps it: a final tier (the LEZ blocks whose inscription Bedrock
+/// finalized, persisted) and a view (the adopted ones, chained on the final block), the head
+/// being the final tier replayed over the view.
+pub struct LezChain {
+    /// Finalized LEZ blocks only; the mirror on disk.
+    final_registry: Registry,
+    /// Adopted blocks not finalized yet, chained on the final block, lineage order.
+    view: Vec<Block>,
+    /// The final tier replayed over the view: a copy of the final mirror, taken on start and on
+    /// every `Conflict`, the view applied over it.
+    head: Registry,
+}
+
+impl LezChain {
+    pub fn new(final_registry: Registry) -> Self {
+        let head = final_registry.clone();
+        Self {
+            final_registry,
+            view: vec![],
+            head,
+        }
+    }
+
+    pub fn final_registry(&self) -> &Registry {
+        &self.final_registry
+    }
+
+    pub fn head(&self) -> &Registry {
+        &self.head
+    }
+
+    pub fn view(&self) -> &[Block] {
+        &self.view
+    }
+
+    pub fn persist(&mut self) -> Result<()> {
+        self.final_registry.persist()
+    }
+
+    /// An adopted LEZ block (the SDK's `Extension`): onto the head and into the view.
+    pub fn apply_adopted(&mut self, block: &Block) -> Result<Adopted> {
+        if block.block_id() <= self.head.lez_block_id {
+            let known = self
+                .view
                 .iter()
-                .rev()
-                .find(|event| keep(&event.event))
-                .map(|event| (block.block_id(), event))
+                .any(|held| held.block_id() == block.block_id() && held.hash() == block.hash())
+                || (block.block_id() <= self.final_registry.lez_block_id
+                    && self.final_registry.last_block_hash().is_some_and(|h| {
+                        block.block_id() != self.final_registry.lez_block_id || h == block.hash()
+                    }));
+            return Ok(if known {
+                Adopted::AlreadyApplied
+            } else {
+                Adopted::DoesNotChain(BlockIngestError::UnexpectedBlockId {
+                    expected: self.head.lez_block_id + 1,
+                    got: block.block_id(),
+                })
+            });
+        }
+        if let Err(e) = self.head.check_chain(std::slice::from_ref(block)) {
+            return Ok(Adopted::DoesNotChain(e));
+        }
+        let changes = self.head.apply_block(block)?;
+        self.view.push(block.clone());
+        Ok(Adopted::Applied(changes))
+    }
+
+    /// Back to the final tier: the head is the final mirror again and the view is empty (a
+    /// Bedrock reorg, the SDK's `Conflict`; the caller adopts the canonical lineage again).
+    pub fn reset_to_final(&mut self) {
+        self.head = self.final_registry.clone();
+        self.view.clear();
+    }
+
+    /// The view persisted by the last run, adopted again onto a head at the final tier; the
+    /// changes of every block applied, in order. Stops at the first block that does not chain
+    /// (the SDK reports the rest again).
+    pub fn restore_view(&mut self, blocks: &[Block]) -> Result<Vec<(u64, Vec<Change>)>> {
+        let mut restored = vec![];
+        for block in blocks {
+            match self.apply_adopted(block)? {
+                Adopted::Applied(changes) => restored.push((block.block_id(), changes)),
+                Adopted::AlreadyApplied => {}
+                Adopted::DoesNotChain(e) => {
+                    warn!(
+                        "persisted LEZ block {} does not chain on the final tier: {e}; the view \
+                         restarts there",
+                        block.block_id()
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(restored)
+    }
+
+    /// A LEZ block Bedrock finalized (the SDK's `finalized`): onto the final mirror, out of
+    /// the view.
+    pub fn apply_finalized(&mut self, block: &Block) -> Result<Finalized> {
+        if block.block_id() <= self.final_registry.lez_block_id {
+            return Ok(Finalized::AlreadyApplied);
+        }
+        match self.final_registry.check_chain(std::slice::from_ref(block)) {
+            Ok(()) => {}
+            Err(BlockIngestError::UnexpectedBlockId { expected, .. }) => {
+                return Ok(Finalized::Gap { expected });
+            }
+            Err(e @ BlockIngestError::BrokenChainLink { .. }) => bail!(
+                "finalized LEZ block {} does not chain on the final tier ({e}): the final tier \
+                 holds a history Bedrock did not finalize; start once with REBUILD_TREE=true",
+                block.block_id()
+            ),
+        }
+        let changes = self.final_registry.apply_block(block)?;
+        let (new_to_head, view_dropped) = match self.view.first() {
+            Some(held) if held.hash() == block.hash() => {
+                self.view.remove(0);
+                (false, false)
+            }
+            Some(held) => {
+                // The view sits on a branch Bedrock did not finalize and no `Conflict` said
+                // so: the head follows the final tier again, the SDK reports the view again.
+                warn!(
+                    "LEZ block {} finalized with hash {}, the view held {}: {} adopted block(s) \
+                     dropped, the head is the final tier again",
+                    block.block_id(),
+                    short(&block.hash()),
+                    short(&held.hash()),
+                    self.view.len()
+                );
+                self.view.clear();
+                self.head = self.final_registry.clone();
+                (true, true)
+            }
+            None => {
+                // Nothing adopted ahead of the final tier: the head is at the final block and
+                // takes this one too.
+                self.head.apply_block(block)?;
+                (true, false)
+            }
+        };
+        Ok(Finalized::Applied {
+            changes,
+            new_to_head,
+            view_dropped,
         })
     }
-
-    /// Every entry of the channel in lineage order, final tier first then the view, with where
-    /// it stands on Bedrock.
-    pub fn lineage(&self) -> Vec<([u8; 32], BedrockStatus)> {
-        let final_entries = self
-            .zone
-            .final_entries()
-            .iter()
-            .map(|f| (f.msg, BedrockStatus::Finalized));
-        let view = self.zone.view().iter().map(|e| {
-            let msg: [u8; 32] = e.msg.into();
-            let status = if self.is_pending(&msg) {
-                BedrockStatus::Pending
-            } else {
-                BedrockStatus::Adopted
-            };
-            (msg, status)
-        });
-        final_entries.chain(view).collect()
-    }
-}
-
-/// The identity commitment an event is about.
-pub fn event_id_commitment(event: &RlnEvent) -> &[u8; 32] {
-    match event {
-        RlnEvent::Registered(e) => &e.id_commitment,
-        RlnEvent::Extended(e) => &e.id_commitment,
-        RlnEvent::Slashed(e) => &e.id_commitment,
-        RlnEvent::Erased(e) => &e.id_commitment,
-    }
-}
-
-/// `write_atomic`, and a warning (at every write) when one state file is past
-/// `STATE_FILE_WARN_BYTES`.
-fn write_sized(path: &Path, bytes: &[u8]) -> Result<()> {
-    if bytes.len() > STATE_FILE_WARN_BYTES {
-        warn!(
-            "{} is {} KB: the state should stay small, look at what grows",
-            path.display(),
-            bytes.len() / 1024
-        );
-    }
-    write_atomic(path, bytes)
 }
 
 #[cfg(test)]
 mod test {
-    use super::*;
-    use crate::{
-        lez::{ProgramEvent, Registered, RlnEvent},
-        zone_chain::ReplayTree,
+    use rln::prelude::{
+        IdentityKeys, RLNBuilder, RLNWitnessInput, default_graph_single, default_zkey_single,
+        hash_to_field_le,
     };
 
-    fn registered(n: u8, leaf_index: u64) -> ProgramEvent {
+    use super::*;
+    use crate::lez::test_blocks::{REGISTRATION, config_account, initialize, tree_id};
+
+    fn id(n: u8) -> [u8; 32] {
         let mut id_commitment = [0u8; 32];
         id_commitment[0] = n;
-        ProgramEvent::from(RlnEvent::Registered(Registered {
-            tree_id: [0; 32],
+        id_commitment
+    }
+
+    /// A `Register` of commitment `n` dated `now_ms` (active 2 s, grace 1 s from the config).
+    fn register(n: u8, now_ms: u64) -> RegistryMessage {
+        Message::Register {
+            tree_id: tree_id(),
+            id_commitment: id(n),
+            rate_limit: 100,
+            payer: [4; 32],
+            now_ms,
+        }
+        .into()
+    }
+
+    /// A `Register` of `id_commitment` at rate 100 dated 2_000 ms.
+    fn register_of(id_commitment: [u8; 32]) -> RegistryMessage {
+        Message::Register {
+            tree_id: tree_id(),
             id_commitment,
             rate_limit: 100,
-            expiry_timestamp_ms: 9_000,
-            leaf_index,
-        }))
+            payer: [4; 32],
+            now_ms: 2_000,
+        }
+        .into()
     }
 
-    fn block(block_id: u64, events: Vec<ProgramEvent>) -> Block {
+    fn block(block_id: u64, timestamp_ms: u64, messages: Vec<RegistryMessage>) -> Block {
         Block {
-            header: crate::lez::BlockHeader {
+            header: common::block::BlockHeader {
                 block_id,
-                prev_block_hash: common::HashType([0; 32]),
-                hash: common::HashType([0; 32]),
-                timestamp: 1_000,
+                prev_block_hash: HashType([0; 32]),
+                hash: HashType([0; 32]),
+                timestamp: timestamp_ms,
             },
-            events,
-            private_transaction_count: 0,
+            messages,
+            inconsistencies: 0,
         }
     }
 
-    fn msg(n: u8) -> MsgId {
-        MsgId::from([n; 32])
-    }
-
-    #[test]
-    fn test_sequencer_builds_publishes_and_sees_its_batches_land() {
-        let mut registry = Registry::open_temporary(1, false).unwrap();
+    /// A mirror whose `Initialize` was read in block 1 at 1_000 ms.
+    fn registry() -> Registry {
+        let mut registry = Registry::new(REGISTRATION, config_account());
         registry
-            .apply_lez_adopted(&block(1, vec![registered(1, 0)]))
+            .apply_block(&block(1, 1_000, vec![initialize().into()]))
             .unwrap();
-        registry.apply_lez_adopted(&block(2, vec![])).unwrap();
-        assert_eq!(registry.pending_changes.len(), 1);
-        let batch = registry.next_batch().unwrap();
-        assert_eq!((batch.from_lez_block_id, batch.to_lez_block_id), (1, 2));
-        assert_eq!(batch.changes.len(), 1);
-        assert_eq!(
-            registry.record_publish(msg(1), MsgId::root(), &batch),
-            PublishRecord::Extended
-        );
-        // Published: the changes are no longer pending, the head is covered, one in flight.
-        assert!(registry.pending_changes.is_empty());
-        assert_eq!(registry.covered_to(), 2);
-        assert_eq!(registry.next_batch(), None);
-        assert_eq!(registry.in_flight(), Some([1; 32]));
-        assert_eq!(registry.lineage(), vec![([1; 32], BedrockStatus::Pending)]);
-        // The channel tip is our batch: adopted.
-        assert_eq!(registry.mark_adopted_up_to([1; 32]), vec![[1; 32]]);
-        assert_eq!(registry.in_flight(), None);
-        assert_eq!(registry.lineage(), vec![([1; 32], BedrockStatus::Adopted)]);
-        // Finality: into the final tier, the anchor moves.
-        let entry = ChannelEntry {
-            msg: msg(1),
-            parent: MsgId::root(),
-            batch: Some(batch.clone()),
-        };
-        assert!(matches!(
-            registry.apply_zone_finalized(entry, 500),
-            Some(AcceptOutcome::Applied(_))
-        ));
-        assert_eq!(
-            registry.lineage(),
-            vec![([1; 32], BedrockStatus::Finalized)]
-        );
-        assert_eq!(registry.zone.final_entries()[0].l1_slot, 500);
-        assert_eq!(registry.anchor().unwrap().slot, 500);
-        assert_eq!(registry.anchor().unwrap().to_lez_block_id, 2);
-        // The finality scan moves the anchor's slot forward only.
-        registry.scanned_to(900);
-        assert_eq!(registry.anchor().unwrap().slot, 900);
-        registry.scanned_to(100);
-        assert_eq!(registry.anchor().unwrap().slot, 900);
-        assert_eq!(registry.anchor().unwrap().to_lez_block_id, 2);
-        // A heartbeat carries the root on.
-        registry.apply_lez_adopted(&block(3, vec![])).unwrap();
-        let heartbeat = registry.next_batch().unwrap();
-        assert!(heartbeat.changes.is_empty());
-        registry.record_publish(msg(2), msg(1), &heartbeat);
-        assert_eq!(registry.lineage().len(), 2);
-        // Nothing LEZ contradicts; a batch claiming another root at its block does not even
-        // apply (its changes replay to the tip's root): parked in the view, judged, so not
-        // among the contradicted (an applied batch LEZ contradicts is the correction's case).
-        assert!(registry.contradicted().is_empty());
-        let mut liar = heartbeat.clone();
-        liar.root_after = vec![9; 32];
-        registry.apply_lez_adopted(&block(4, vec![])).unwrap();
-        liar.from_lez_block_id = 4;
-        liar.to_lez_block_id = 4;
-        registry.apply_zone_extension(vec![ChannelEntry {
-            msg: msg(3),
-            parent: msg(2),
-            batch: Some(liar),
-        }]);
-        assert!(matches!(
-            registry.zone.view_outcomes().last().unwrap().1,
-            Err(BatchIngestError::HashMismatch { .. })
-        ));
-        assert!(registry.contradicted().is_empty());
-        assert_eq!(registry.covered_to(), 3);
+        registry
     }
 
     #[test]
-    fn test_reopen_keeps_the_channel_state_and_the_pending_changes() {
+    fn test_check_chain_refuses_gaps_disorder_and_a_changed_history() {
+        let mut registry = Registry::new(REGISTRATION, config_account());
+        let chained = |id: u64, prev: u8, hash: u8| {
+            let mut b = block(id, 1_000, vec![]);
+            b.header.prev_block_hash = HashType([prev; 32]);
+            b.header.hash = HashType([hash; 32]);
+            b
+        };
+        // Nothing applied yet: the first block is taken on its id alone, the next must chain.
+        let good = [chained(1, 0, 1), chained(2, 1, 2)];
+        registry.check_chain(&good).unwrap();
+        registry
+            .check_chain(&[chained(5, 4, 5), chained(6, 5, 6)])
+            .unwrap();
+        assert!(
+            registry
+                .check_chain(&[chained(2, 1, 2), chained(1, 0, 1)])
+                .is_err()
+        );
+        assert!(
+            registry
+                .check_chain(&[chained(1, 0, 1), chained(3, 1, 3)])
+                .is_err()
+        );
+        assert!(
+            registry
+                .check_chain(&[chained(1, 0, 1), chained(2, 9, 2)])
+                .is_err()
+        );
+        for b in &good {
+            registry.apply_block(b).unwrap();
+        }
+        // After block 2 (hash 2): block 3 must say so.
+        registry.check_chain(&[chained(3, 2, 3)]).unwrap();
+        assert!(matches!(
+            registry.check_chain(&[chained(3, 1, 3)]),
+            Err(BlockIngestError::BrokenChainLink { block_id: 3, .. })
+        ));
+        assert!(matches!(
+            registry.check_chain(&[chained(2, 1, 2)]),
+            Err(BlockIngestError::UnexpectedBlockId { got: 2, .. })
+        ));
+        assert!(matches!(
+            registry.check_chain(&[chained(4, 2, 4)]),
+            Err(BlockIngestError::UnexpectedBlockId {
+                expected: 3,
+                got: 4
+            })
+        ));
+        assert_eq!(registry.last_block_hash(), Some([2; 32]));
+    }
+
+    /// A cloned mirror is the same tree, memberships and history; applying to it leaves the
+    /// original alone.
+    #[test]
+    fn test_clone_matches_the_original() {
+        let mut registry = registry();
+        registry
+            .apply_block(&block(
+                2,
+                2_000,
+                vec![register(1, 2_000), register(2, 2_000)],
+            ))
+            .unwrap();
+        let mut clone = registry.clone();
+        assert_eq!(clone.root(), registry.root());
+        assert_eq!(clone.lez_block_id, 2);
+        assert_eq!(clone.live().len(), 2);
+        assert_eq!(clone.root_at(2), registry.root_at(2));
+        assert_eq!(clone.last_block_hash(), registry.last_block_hash());
+        assert_eq!(clone.config(), registry.config());
+        // Block 5 expires both leaves on the clone only (2_000 + 2 s active + 1 s grace).
+        clone.apply_block(&block(5, 5_000, vec![])).unwrap();
+        assert_eq!(clone.live().len(), 0);
+        assert_eq!(registry.live().len(), 2);
+        assert_ne!(clone.root(), registry.root());
+        assert!(registry.proof(1).is_some());
+    }
+
+    /// `Register` inserts at the program's next index, with the membership the program writes;
+    /// the leaf expires at the block whose timestamp reaches the end of the grace period; the
+    /// config's counters follow the program.
+    #[test]
+    fn test_register_expire_and_proof() {
+        let mut registry = registry();
+        let empty = registry.root();
+        assert_eq!(empty, *EMPTY_ROOT);
+        let changes = registry
+            .apply_block(&block(2, 2_000, vec![register(1, 2_000)]))
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_ne!(registry.root(), empty);
+        let membership = registry.membership(&id(1)).unwrap().clone();
+        assert_eq!(membership.leaf_index, 0);
+        assert_eq!(membership.state.grace_period_start_timestamp_ms, 4_000);
+        assert_eq!(membership.expires_at_ms(), 5_000);
+        assert_eq!(membership.status(3_999), Status::Active);
+        assert_eq!(membership.status(4_000), Status::GracePeriod);
+        assert_eq!(membership.status(5_000), Status::Expired);
+        assert_eq!(registry.next_index(), 1);
+        assert_eq!(registry.config().unwrap().total_registrations, 1);
+        assert_eq!(registry.config().unwrap().current_total_rate_limit, 100);
+        let (leaf, proof) = registry.proof(0).unwrap();
+        assert_eq!(leaf, membership.rate_commitment);
+        assert_eq!(proof.path_elements().len(), TREE_DEPTH);
+        assert_eq!(proof.identity_path_index().len(), TREE_DEPTH);
+        assert!(registry.proof(1).is_none());
+        // Expired at the block whose timestamp reaches the end of the grace period: removed,
+        // root back to empty, the membership is not over.
+        let changes = registry.apply_block(&block(3, 5_000, vec![])).unwrap();
+        assert_eq!(changes, vec![Change::remove(0)]);
+        assert_eq!(registry.root(), empty);
+        assert!(registry.proof(0).is_none());
+        let membership = registry.membership(&id(1)).unwrap();
+        assert!(!membership.in_tree && !membership.is_ended());
+        assert_eq!(registry.expired().len(), 1);
+        assert_eq!(registry.counts.register, 1);
+    }
+
+    /// An `Extend` the program accepted after the zone expired the leaf puts it back and moves
+    /// the grace period start by `grace + active`; `Slash` ends the membership for good and
+    /// uncounts it, a later `Extend` is an inconsistency.
+    #[test]
+    fn test_extend_after_expiry_puts_the_leaf_back_and_slash_ends_it() {
+        let keys =
+            IdentityKeys::generate::<PoseidonHash, rand::rngs::ThreadRng>(&mut rand::thread_rng());
+        let id_commitment = fr_to_bytes_le(&keys.id_commitment());
+        let register: RegistryMessage = Message::Register {
+            tree_id: tree_id(),
+            id_commitment,
+            rate_limit: 100,
+            payer: [4; 32],
+            now_ms: 2_000,
+        }
+        .into();
+        let extend: RegistryMessage = Message::Extend {
+            tree_id: tree_id(),
+            id_commitment,
+            payer: [4; 32],
+            now_ms: 4_500,
+        }
+        .into();
+        let mut registry = registry();
+        registry
+            .apply_block(&block(2, 2_000, vec![register]))
+            .unwrap();
+        let with_leaf = registry.root();
+        registry.apply_block(&block(3, 5_000, vec![])).unwrap();
+        // The extension dated inside the grace period lands late: the leaf comes back.
+        let changes = registry
+            .apply_block(&block(4, 5_500, vec![extend.clone()]))
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(registry.root(), with_leaf);
+        let membership = registry.membership(&id_commitment).unwrap();
+        assert_eq!(membership.state.grace_period_start_timestamp_ms, 7_000);
+        assert_eq!(registry.counts.extend, 1);
+        // Slashed: removed for good; a later Extend changes nothing and is an inconsistency.
+        let slash = RegistryMessage {
+            tx_hash: HashType([7; 32]),
+            ..RegistryMessage::from(Message::Slash {
+                tree_id: tree_id(),
+                id_commitment,
+                identity_secret: fr_to_bytes_le(&keys.identity_secret()),
+                leaf_index: 0,
+            })
+        };
+        let changes = registry
+            .apply_block(&block(5, 6_000, vec![slash, extend]))
+            .unwrap();
+        assert_eq!(changes, vec![Change::remove(0)]);
+        let membership = registry.membership(&id_commitment).unwrap();
+        assert_eq!(
+            membership.ended,
+            Some((
+                Ended::Slash,
+                Provenance {
+                    lez_block_id: 5,
+                    lez_tx_hash: HashType([7; 32]),
+                }
+            ))
+        );
+        assert_eq!(registry.live().len(), 0);
+        assert_eq!(registry.ended().len(), 1);
+        assert_eq!(registry.counts.inconsistencies, 1);
+        assert_eq!(registry.config().unwrap().total_registrations, 0);
+        assert_eq!(registry.config().unwrap().current_total_rate_limit, 0);
+        // The commitment registers again as a new membership at the next index.
+        let again: RegistryMessage = Message::Register {
+            tree_id: tree_id(),
+            id_commitment,
+            rate_limit: 100,
+            payer: [4; 32],
+            now_ms: 7_000,
+        }
+        .into();
+        registry.apply_block(&block(6, 7_000, vec![again])).unwrap();
+        assert_eq!(registry.membership(&id_commitment).unwrap().leaf_index, 1);
+        assert_eq!(registry.next_index(), 2);
+    }
+
+    #[test]
+    fn test_reopen_continues_from_the_file() {
         let dir = std::env::temp_dir().join(format!("zone-registry-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let batch;
-        {
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-            // Finalized blocks persist with the store; adopted ones persist as the view and
-            // are folded again on the next start (the SDK does not echo them).
-            assert_eq!(
-                registry
-                    .apply_lez_finalized(&block(1, vec![registered(1, 0)]))
-                    .unwrap(),
-                None
-            );
-            batch = registry.next_batch().unwrap();
-            registry.record_publish(msg(1), MsgId::root(), &batch);
-            assert_eq!(
-                registry
-                    .apply_lez_finalized(&block(2, vec![registered(2, 1)]))
-                    .unwrap(),
-                None
-            );
-            assert_eq!(registry.pending_changes.len(), 1);
-            assert_eq!(
-                registry
-                    .apply_lez_adopted(&block(3, vec![registered(3, 2)]))
-                    .unwrap(),
-                None
-            );
-            // Adopted block 5 with 4 missing: the caller fills the gap first.
-            assert_eq!(
-                registry.apply_lez_adopted(&block(5, vec![])).unwrap(),
-                Some(4)
-            );
-            assert_eq!(registry.head().lez_block_id, 3);
-            assert_eq!(registry.pending_changes.len(), 2);
-            registry.set_checkpoint(
-                json!({"lib": 7, "channel_notes": [{"note_id": "aa", "value": 5}]}),
-            );
-            registry.save().unwrap();
-            registry.close().unwrap();
-        }
-        {
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-            assert_eq!(registry.zone.view().len(), 1);
-            assert_eq!(registry.in_flight(), Some([1; 32]));
-            assert_eq!(registry.covered_to(), 1);
-            // The finalized tree and the adopted block 3 over it, with the changes of both.
-            assert_eq!(registry.lez.final_reader().lez_block_id, 2);
-            assert_eq!(registry.head().lez_block_id, 3);
-            assert_eq!(registry.lez.view().len(), 1);
-            assert_eq!(registry.pending_changes.len(), 2);
-            // The checkpoint comes back without the channel notes, which this node never spends.
-            assert_eq!(
-                registry.checkpoint(),
-                Some(&json!({"lib": 7, "channel_notes": []}))
-            );
-            // The next batch continues from the view's tip up to the head.
-            let next = registry.next_batch().unwrap();
-            assert_eq!((next.from_lez_block_id, next.to_lez_block_id), (2, 3));
-            // A Bedrock reorg on the LEZ channel: back to the finalized tree, the adopted
-            // block's changes leave the pending ones until it is adopted again.
-            registry.apply_lez_conflict().unwrap();
-            assert_eq!(registry.head().lez_block_id, 2);
-            assert_eq!(registry.pending_changes.len(), 1);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = {
+            let mut registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
             registry
-                .apply_lez_adopted(&block(3, vec![registered(3, 2)]))
+                .apply_block(&block(
+                    1,
+                    1_000,
+                    vec![initialize().into(), register(1, 1_000), register(2, 5_000)],
+                ))
                 .unwrap();
-            assert_eq!(registry.pending_changes.len(), 2);
-            // Finalize the first: reopen keeps the final tier.
-            registry.apply_zone_finalized(
-                ChannelEntry {
-                    msg: msg(1),
-                    parent: MsgId::root(),
-                    batch: Some(batch.clone()),
-                },
-                100,
-            );
-            registry.save().unwrap();
-            registry.close().unwrap();
-        }
+            registry.apply_block(&block(2, 4_000, vec![])).unwrap();
+            registry.persist().unwrap();
+            registry.root()
+        };
         {
-            let registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-            assert_eq!(registry.zone.final_entries().len(), 1);
-            assert_eq!(registry.zone.final_tip().unwrap().to_lez_block_id, 1);
-            assert_eq!(registry.anchor().unwrap().slot, 100);
-            assert!(registry.zone.view().is_empty());
-            // The state on disk: four small files, one line per finalized entry.
-            for name in [READER_FILE, ZONE_FILE, FINAL_FILE, LEZ_VIEW_FILE] {
-                assert!(dir.join(name).exists(), "{name}");
-            }
-            let lines = std::fs::read_to_string(dir.join(FINAL_FILE)).unwrap();
-            assert_eq!(lines.lines().count(), 1);
-            assert!(
-                registry
-                    .state_sizes()
-                    .iter()
-                    .all(|(_, size)| *size < 10_000)
-            );
+            let registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
+            assert_eq!(registry.root(), root);
+            assert_eq!(registry.lez_block_id, 2);
+            assert_eq!(registry.live().len(), 1);
+            assert_eq!(registry.expired().len(), 1);
+            assert_eq!(registry.next_index(), 2);
+            assert!(registry.proof(1).is_some());
+            assert_eq!(registry.tree_id(), Some(tree_id()));
+            assert_eq!(registry.config().unwrap().total_registrations, 2);
         }
+        // Another registry's mirror refuses the file.
+        assert!(Registry::open(&dir, REGISTRATION, AccountId::new([9; 32])).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The proof the mirror serves proves under Zerokit at the program's depth: the path, its
+    /// order and the little-endian form fit `RLNMerkleProof`, and the proof's root is the
+    /// mirror's.
     #[test]
-    fn test_indexer_judges_batches_against_its_own_tree() {
-        let mut registry = Registry::open_temporary(1, true).unwrap();
-        // The indexer judges over the finalized tree: the blocks arrive finalized here.
+    fn test_the_proof_proves_under_zerokit() {
+        let keys =
+            IdentityKeys::generate::<PoseidonHash, rand::rngs::ThreadRng>(&mut rand::thread_rng());
+        let id_commitment = fr_to_bytes_le(&keys.id_commitment());
+        let mut registry = registry();
         registry
-            .apply_lez_finalized(&block(1, vec![registered(1, 0), registered(2, 1)]))
+            .apply_block(&block(
+                2,
+                2_000,
+                vec![
+                    Message::Register {
+                        tree_id: tree_id(),
+                        id_commitment,
+                        rate_limit: 100,
+                        payer: [4; 32],
+                        now_ms: 2_000,
+                    }
+                    .into(),
+                ],
+            ))
             .unwrap();
-        let root_1 = registry.head().root();
-        let changes: Vec<Change> = registry
-            .pending_changes
-            .iter()
-            .map(|(_, c)| c.clone())
-            .collect();
-        let honest = Batch {
-            from_lez_block_id: 1,
-            to_lez_block_id: 1,
-            changes: changes.clone(),
-            root_after: root_1.to_vec(),
+        let (_, merkle_proof) = registry.proof(0).unwrap();
+        let x = hash_to_field_le(b"signal");
+        // Zerokit's default circuits are depth 20: the depth-9 proof is lifted with the zero
+        // ladder of the same hash, as the Delivery module lifts the program's root.
+        let zero_at = |depth: usize| {
+            let mut zero = Fr::default();
+            for _ in 0..depth {
+                zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
+            }
+            zero
         };
-        // Adopted on the channel: applied, the pending changes are the head's lead no more.
-        registry.apply_zone_extension(vec![ChannelEntry {
-            msg: msg(1),
-            parent: MsgId::root(),
-            batch: Some(honest.clone()),
-        }]);
-        assert!(registry.zone.view_outcomes().next().unwrap().1.is_ok());
-        assert_eq!(registry.lineage()[0].1, BedrockStatus::Adopted);
-        assert!(registry.pending_changes.is_empty());
-        // A batch for blocks the indexer has not read yet: it replays (a heartbeat keeps the
-        // root), so only the judge is missing; retryable, decided once LEZ is read.
-        let early = Batch {
-            from_lez_block_id: 2,
-            to_lez_block_id: 3,
-            changes: vec![],
-            root_after: root_1.to_vec(),
-        };
-        registry.apply_zone_extension(vec![ChannelEntry {
-            msg: msg(2),
-            parent: msg(1),
-            batch: Some(early),
-        }]);
-        let outcome =
-            |registry: &Registry, i: usize| registry.zone.view_outcomes().nth(i).unwrap().1.clone();
+        let mut elements = merkle_proof.path_elements().to_vec();
+        let mut index = merkle_proof.identity_path_index().to_vec();
+        for depth in TREE_DEPTH..rln::prelude::DEFAULT_TREE_DEPTH {
+            elements.push(zero_at(depth));
+            index.push(0);
+        }
+        let witness = RLNWitnessInput::new_single()
+            .identity_secret(keys.identity_secret())
+            .user_message_limit(Fr::from(100u64))
+            .merkle_proof(RLNMerkleProof::new(elements, index))
+            .x(x)
+            .external_nullifier(hash_to_field_le(b"epoch"))
+            .message_id(Fr::from(0u64))
+            .build()
+            .unwrap();
+        let rln = RLNBuilder::stateless()
+            .graph(default_graph_single().clone())
+            .zkey(default_zkey_single().clone())
+            .build();
+        let (proof, values) = rln.generate_proof(&witness).unwrap();
+        let mut lifted_root = fr_from_bytes_le(&registry.root()).unwrap();
+        for depth in TREE_DEPTH..rln::prelude::DEFAULT_TREE_DEPTH {
+            lifted_root = Hasher::<PoseidonHash>::hash_pair(lifted_root, zero_at(depth));
+        }
+        assert_eq!(values.root(), lifted_root);
         assert!(
-            outcome(&registry, 1)
-                .as_ref()
-                .is_err_and(BatchIngestError::is_retryable)
+            rln.verify_with_roots(&proof, &values, &x, &[values.root()])
+                .unwrap()
         );
-        // Adopted, not finalized: the judge waits.
-        registry.apply_lez_adopted(&block(2, vec![])).unwrap();
+    }
+
+    /// Corners of the rules: a `Register` before the `Initialize`, a second `Initialize`, a
+    /// `Register` of a live commitment, an `Erase` with a wrong leaf hint, and messages for an
+    /// unknown commitment are inconsistencies, counted and skipped; `Slash` on an expired leaf
+    /// records the cause without a change; two leaves expiring in one block go in leaf order;
+    /// `root_at` past the last block is `None`.
+    #[test]
+    fn test_registry_corners() {
+        let mut registry = Registry::new(REGISTRATION, config_account());
+        assert!(
+            registry
+                .apply_block(&block(1, 1_000, vec![register(1, 1_000)]))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(registry.counts.inconsistencies, 1);
+        assert!(registry.config().is_none());
         registry
-            .apply_lez_adopted(&block(3, vec![registered(3, 2)]))
+            .apply_block(&block(
+                2,
+                1_000,
+                vec![initialize().into(), initialize().into()],
+            ))
             .unwrap();
-        assert_eq!(registry.retry_folds(), 0);
-        registry.apply_lez_finalized(&block(2, vec![])).unwrap();
-        registry
-            .apply_lez_finalized(&block(3, vec![registered(3, 2)]))
+        assert_eq!(registry.counts.inconsistencies, 2);
+        let changes = registry
+            .apply_block(&block(
+                3,
+                2_000,
+                vec![register(1, 2_000), register(2, 2_000), register(1, 2_000)],
+            ))
             .unwrap();
-        assert_eq!(registry.retry_folds(), 1);
-        // Decided: block 3 registered someone, the tree derived from LEZ moved on.
-        assert!(matches!(
-            outcome(&registry, 1),
-            Err(BatchIngestError::DerivationMismatch { .. })
-        ));
-        // The head tip stays at the last applied batch.
-        assert_eq!(registry.covered_to(), 1);
-        // A conflict replaces the parked entry by an honest one for the same blocks.
-        let root_3 = registry.head().root();
-        let changes_3: Vec<Change> = registry
-            .pending_changes
-            .iter()
-            .map(|(_, c)| c.clone())
-            .collect();
-        let honest_3 = Batch {
-            from_lez_block_id: 2,
-            to_lez_block_id: 3,
-            changes: changes_3,
-            root_after: root_3.to_vec(),
+        assert_eq!(changes.len(), 2);
+        assert_eq!(registry.counts.inconsistencies, 3);
+        assert_eq!(registry.next_index(), 2);
+        let expired = registry.apply_block(&block(4, 5_000, vec![])).unwrap();
+        assert_eq!(expired, vec![Change::remove(0), Change::remove(1)]);
+        // Erase of leaf 0 with a wrong hint: applied at the zone's index, the hint counted.
+        let erase = RegistryMessage {
+            tx_hash: HashType([7; 32]),
+            ..RegistryMessage::from(Message::Erase {
+                tree_id: tree_id(),
+                id_commitment: id(1),
+                leaf_index: 5,
+                now_ms: 5_000,
+            })
         };
-        let dropped = registry.apply_zone_conflict(vec![
-            ChannelEntry {
-                msg: msg(1),
-                parent: MsgId::root(),
-                batch: Some(honest),
-            },
-            ChannelEntry {
-                msg: msg(3),
-                parent: msg(1),
-                batch: Some(honest_3),
-            },
-        ]);
-        assert_eq!(dropped.len(), 1);
-        // The dropped entry was the sequencer's: an indexer counts nothing as orphaned.
-        assert_eq!(registry.orphaned_count(), 0);
-        assert!(outcome(&registry, 1).is_ok());
-        assert_eq!(registry.covered_to(), 3);
-        assert_eq!(registry.zone.head_root(), root_3);
-        // A sequencer counts its own.
-        let mut sequencer = Registry::open_temporary(1, false).unwrap();
-        sequencer.apply_lez_adopted(&block(1, vec![])).unwrap();
-        let own = sequencer.next_batch().unwrap();
-        sequencer.record_publish(msg(1), MsgId::root(), &own);
-        assert_eq!(sequencer.apply_zone_conflict(vec![]).len(), 1);
-        assert_eq!(sequencer.orphaned_count(), 1);
+        let none = registry.apply_block(&block(5, 6_000, vec![erase])).unwrap();
+        assert!(none.is_empty());
+        let membership = registry.membership(&id(1)).unwrap();
+        assert_eq!(membership.ended.map(|(e, _)| e), Some(Ended::Erase));
+        assert_eq!(
+            membership.ended.map(|(_, p)| p.lez_tx_hash),
+            Some(HashType([7; 32]))
+        );
+        assert_eq!(registry.counts.inconsistencies, 4);
+        assert_eq!(registry.counts.erase, 1);
+        let unknown = vec![
+            Message::Extend {
+                tree_id: tree_id(),
+                id_commitment: id(9),
+                payer: [4; 32],
+                now_ms: 6_000,
+            }
+            .into(),
+            Message::Erase {
+                tree_id: tree_id(),
+                id_commitment: id(9),
+                leaf_index: 0,
+                now_ms: 6_000,
+            }
+            .into(),
+        ];
+        assert!(
+            registry
+                .apply_block(&block(6, 7_000, unknown))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(registry.counts.inconsistencies, 6);
+        assert!(registry.membership(&id(9)).is_none());
+        assert_eq!(registry.root_at(6), Some(*EMPTY_ROOT));
+        assert_eq!(
+            registry.root_at(3),
+            registry.roots_by_block.get(&3).copied()
+        );
+        assert!(registry.root_at(7).is_none());
+        // The config counters: two registered, one erased.
+        assert_eq!(registry.config().unwrap().total_registrations, 1);
+        assert_eq!(registry.config().unwrap().current_total_rate_limit, 100);
     }
 
     /// Block `block_id` with hash `hash` chaining on hash `prev`.
-    fn chained(block_id: u64, prev: u8, hash: u8, events: Vec<ProgramEvent>) -> Block {
-        let mut b = block(block_id, events);
-        b.header.prev_block_hash = common::HashType([prev; 32]);
-        b.header.hash = common::HashType([hash; 32]);
+    fn chained(block_id: u64, prev: u8, hash: u8, messages: Vec<RegistryMessage>) -> Block {
+        let mut b = block(block_id, 1_000 * block_id, messages);
+        b.header.prev_block_hash = HashType([prev; 32]);
+        b.header.hash = HashType([hash; 32]);
         b
     }
 
-    /// Bedrock finalizes a LEZ block with another hash than the adopted one at its id, with
-    /// no `Conflict` first: the view goes, and so do the pending changes derived from it; the
-    /// next batch carries the finalized block's changes only.
-    #[test]
-    fn test_finality_dropping_the_view_drops_its_pending_changes() {
-        let mut registry = Registry::open_temporary(1, false).unwrap();
-        let b1 = chained(1, 0, 1, vec![]);
-        registry.apply_lez_adopted(&b1).unwrap();
-        registry.apply_lez_finalized(&b1).unwrap();
-        let first = registry.next_batch().unwrap();
-        registry.record_publish(msg(1), MsgId::root(), &first);
-        // Adopted: block 2 registers leaf 0, block 3 registers leaf 1.
-        registry
-            .apply_lez_adopted(&chained(2, 1, 2, vec![registered(1, 0)]))
-            .unwrap();
-        registry
-            .apply_lez_adopted(&chained(3, 2, 3, vec![registered(2, 1)]))
-            .unwrap();
-        assert_eq!(registry.pending_changes.len(), 2);
-        // Finalized: another block 2, registering leaf 0 for someone else.
-        registry
-            .apply_lez_finalized(&chained(2, 1, 9, vec![registered(3, 0)]))
-            .unwrap();
-        assert_eq!(registry.head().lez_block_id, 2);
-        assert_eq!(registry.lez.view().len(), 0);
-        assert_eq!(registry.pending_changes.len(), 1);
-        assert_eq!(registry.pending_changes[0].0, 2);
-        let next = registry.next_batch().unwrap();
-        assert_eq!((next.from_lez_block_id, next.to_lez_block_id), (2, 2));
-        assert_eq!(next.changes.len(), 1);
-        registry.would_apply(&next).unwrap();
-        // Its changes are the finalized block's: the leaf is the third commitment's.
-        assert_eq!(registry.head().member_at(0).map(|(id, _)| id[0]), Some(3));
+    /// A `Register` that never expires within the tests' clock.
+    fn registered(n: u8) -> RegistryMessage {
+        register(n, u64::MAX / 2)
+    }
+
+    fn chain() -> LezChain {
+        LezChain::new(registry())
     }
 
     #[test]
-    fn test_a_store_of_another_first_block_is_refused() {
-        let dir = std::env::temp_dir().join(format!("zone-registry-first-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        {
-            let mut registry = Registry::open(&dir, [0; 32], 10, false, false).unwrap();
-            registry.save().unwrap();
-            registry.close().unwrap();
-        }
-        assert!(Registry::open(&dir, [0; 32], 11, false, false).is_err());
-        assert!(Registry::open(&dir, [0; 32], 10, false, false).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The preview holds the LEZ blocks produced beyond the head, answers by commitment and
-    /// by leaf, and lets go of a block once the head reaches it.
-    #[test]
-    fn test_the_preview_follows_the_head() {
-        let mut registry = Registry::open_temporary(1, false).unwrap();
-        registry.apply_lez_adopted(&block(1, vec![])).unwrap();
-        assert_eq!(registry.preview_next(), 2);
-        assert_eq!(registry.sequencer_block_id(), None);
-        let mut slashed = ProgramEvent::from(RlnEvent::Slashed(crate::lez::Slashed {
-            tree_id: [0; 32],
-            id_commitment: {
-                let mut id = [0u8; 32];
-                id[0] = 1;
-                id
-            },
-        }));
-        slashed.tx_hash = [9; 32];
-        registry.extend_preview(
-            vec![
-                block(2, vec![registered(1, 0)]),
-                block(3, vec![]),
-                block(4, vec![slashed]),
-            ],
-            5,
-        );
-        assert_eq!(registry.sequencer_block_id(), Some(5));
-        assert_eq!(registry.preview_next(), 5);
-        let (at, event) = registry.preview_for_leaf(0).unwrap();
-        assert_eq!(at, 2);
-        assert!(matches!(event.event, RlnEvent::Registered(_)));
-        // By commitment: the newest event wins.
-        let id = {
-            let mut id = [0u8; 32];
-            id[0] = 1;
-            id
-        };
-        let (at, event) = registry.preview_for_id(&id).unwrap();
-        assert_eq!((at, event.tx_hash), (4, [9; 32]));
-        assert!(registry.preview_for_leaf(3).is_none());
-        // The head reaches block 2: that block leaves the preview, the later ones stay.
-        registry
-            .apply_lez_adopted(&block(2, vec![registered(1, 0)]))
-            .unwrap();
-        registry.trim_preview();
-        assert_eq!(registry.preview_for_leaf(0), None);
-        assert_eq!(registry.preview_for_id(&id).map(|(at, _)| at), Some(4));
-        assert_eq!(registry.preview_next(), 5);
-    }
-
-    /// A reorg drops a published batch and publishing it again fails: its changes left
-    /// `pending_changes` when it was first published, so the batch waits in a queue the tick
-    /// drains before any new batch, across a restart.
-    #[test]
-    fn test_a_dropped_batch_whose_republish_failed_waits_for_the_tick() {
-        let dir = std::env::temp_dir().join(format!(
-            "zone-registry-republish-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let batch;
-        {
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-            registry
-                .apply_lez_finalized(&block(1, vec![registered(1, 0)]))
-                .unwrap();
-            batch = registry.next_batch().unwrap();
-            registry.record_publish(msg(1), MsgId::root(), &batch);
-            assert!(registry.pending_changes.is_empty());
-            // The reorg drops it; the view is empty again and no new batch carries leaf 0.
-            let dropped = registry.apply_zone_conflict(vec![]);
-            assert_eq!(dropped.len(), 1);
-            assert_eq!(registry.orphaned_count(), 1);
-            assert!(registry.in_flight().is_none());
-            assert!(registry.next_batch().unwrap().changes.is_empty());
-            registry.queue_republish(batch.clone());
-            registry.save().unwrap();
-            registry.close().unwrap();
-        }
-        let mut registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-        assert_eq!(registry.next_republish(), Some(batch.clone()));
-        // Published again: the same payload applies on the head, the queue is empty.
-        assert!(registry.would_apply(&batch).is_ok());
-        assert_eq!(
-            registry.record_publish(msg(2), MsgId::root(), &batch),
-            PublishRecord::Extended
-        );
-        registry.republished();
-        assert_eq!(registry.next_republish(), None);
-        assert_eq!(registry.covered_to(), 1);
-        registry.close().unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A Bedrock reorg on the LEZ channel replaces an adopted block the sequencer already
-    /// batched (the LEZ Sequencer produced it again with other contents): the batch on the
-    /// channel claims a root the canonical lineage contradicts. The sequencer reports it and
-    /// refuses to publish on top of it (`would_apply` fails on its own head), instead of
-    /// publishing a root the channel replay cannot reach; the correction is RFC "Failure
-    /// Handling": from the contradicted batch's block, on the tree the batch before it left.
-    #[test]
-    fn test_a_lez_reorg_contradicting_a_published_batch_is_reported_and_stops_the_batches() {
-        let mut registry = Registry::open_temporary(1, false).unwrap();
-        registry
-            .apply_lez_adopted(&block(1, vec![registered(1, 0)]))
-            .unwrap();
-        let first = registry.next_batch().unwrap();
-        assert_eq!(
-            registry.record_publish(msg(1), MsgId::root(), &first),
-            PublishRecord::Extended
-        );
-        registry
-            .apply_lez_adopted(&block(2, vec![registered(2, 1)]))
-            .unwrap();
-        let batch = registry.next_batch().unwrap();
-        assert_eq!((batch.from_lez_block_id, batch.to_lez_block_id), (2, 2));
-        assert_eq!(
-            registry.record_publish(msg(2), msg(1), &batch),
-            PublishRecord::Extended
-        );
-        assert!(registry.contradicted().is_empty());
-        // The reorg: block 1 stays, block 2 comes back with another registration.
-        registry.apply_lez_conflict().unwrap();
-        assert_eq!(registry.head().lez_block_id, 0);
-        assert!(registry.pending_changes.is_empty());
-        registry
-            .apply_lez_adopted(&block(1, vec![registered(1, 0)]))
-            .unwrap();
-        registry
-            .apply_lez_adopted(&block(2, vec![registered(3, 1)]))
-            .unwrap();
-        // Block 2 is covered by the second batch, so its changes are not pending again; that
-        // batch's root is not the tree's root at block 2 any more, the first batch stands.
-        assert!(registry.pending_changes.is_empty());
-        let contradicted = registry.contradicted();
-        assert_eq!(contradicted.len(), 1);
-        assert_eq!(contradicted[0].msg, [2; 32]);
-        assert_eq!(
-            (
-                contradicted[0].from_lez_block_id,
-                contradicted[0].to_lez_block_id
-            ),
-            (2, 2)
-        );
-        assert_eq!(contradicted[0].claimed, Tip::from(&batch).root);
-        assert_eq!(contradicted[0].derived, registry.head().root());
-        assert!(registry.next_batch().is_none());
-        // The next block: a batch from the replay's root cannot reach the tree's root.
-        registry
-            .apply_lez_adopted(&block(3, vec![registered(4, 2)]))
-            .unwrap();
-        let next = registry.next_batch().unwrap();
-        assert_eq!((next.from_lez_block_id, next.to_lez_block_id), (3, 3));
+    fn test_adopted_blocks_replay_on_the_head_and_finality_moves_them_to_the_final_tier() {
+        let mut chain = chain();
+        let b2 = chained(2, 0, 2, vec![registered(1)]);
+        let b3 = chained(3, 2, 3, vec![]);
+        assert!(matches!(chain.apply_adopted(&b2).unwrap(), Adopted::Applied(c) if c.len() == 1));
+        assert!(matches!(chain.apply_adopted(&b3).unwrap(), Adopted::Applied(c) if c.is_empty()));
         assert!(matches!(
-            registry.would_apply(&next),
-            Err(BatchIngestError::HashMismatch { .. })
+            chain.apply_adopted(&b2).unwrap(),
+            Adopted::AlreadyApplied
         ));
-        // The correction: from the contradicted batch's block to the head, on the tree the
-        // first batch left: leaf 1 as LEZ has it now, and leaf 2. It applies, supersedes the
-        // wrong batch alone, and the channel's statements hold again.
-        let correction = registry.correction_batch().unwrap();
-        assert_eq!(
-            (correction.from_lez_block_id, correction.to_lez_block_id),
-            (2, 3)
-        );
-        let leaf = |index: u64| registry.head().member_at(index).unwrap().1.rate_commitment;
-        assert_eq!(
-            correction.changes,
-            vec![
-                Change::insert(1, leaf(1).to_vec()),
-                Change::insert(2, leaf(2).to_vec()),
-            ]
-        );
-        assert_eq!(correction.root_after, registry.head().root().to_vec());
-        assert!(registry.would_apply(&correction).is_ok());
-        assert_eq!(
-            registry.record_publish(msg(3), msg(2), &correction),
-            PublishRecord::Extended
-        );
-        assert_eq!(
-            registry.zone.superseded(),
-            std::collections::HashSet::from([[2; 32]])
-        );
-        assert!(registry.contradicted().is_empty());
-        assert!(registry.correction_batch().is_none());
-        assert_eq!(registry.covered_to(), 3);
-        assert!(registry.pending_changes.is_empty());
-        assert!(registry.next_batch().is_none());
-        // Life goes on: the next block batches as usual.
-        registry
-            .apply_lez_adopted(&block(4, vec![registered(5, 3)]))
-            .unwrap();
-        let next = registry.next_batch().unwrap();
-        assert_eq!((next.from_lez_block_id, next.to_lez_block_id), (4, 4));
-        assert!(registry.would_apply(&next).is_ok());
-    }
-
-    /// A Bedrock reorg drops two published batches at once: they leave the view in order and
-    /// go back in order, each on the one before (`Stale` when not), and no new batch can stand
-    /// in for them, since their changes left `pending_changes` when they were first published.
-    #[test]
-    fn test_two_dropped_batches_go_back_in_order() {
-        let mut registry = Registry::open_temporary(1, false).unwrap();
-        registry
-            .apply_lez_adopted(&block(1, vec![registered(1, 0)]))
-            .unwrap();
-        let first = registry.next_batch().unwrap();
-        registry.record_publish(msg(1), MsgId::root(), &first);
-        registry
-            .apply_lez_adopted(&block(2, vec![registered(2, 1)]))
-            .unwrap();
-        let second = registry.next_batch().unwrap();
-        assert_eq!((second.from_lez_block_id, second.to_lez_block_id), (2, 2));
-        registry.record_publish(msg(2), msg(1), &second);
-        assert_eq!(registry.mark_adopted_up_to([2; 32]), vec![[1; 32], [2; 32]]);
-        assert_eq!(registry.covered_to(), 2);
-        // The reorg drops both.
-        let dropped = registry.apply_zone_conflict(vec![]);
-        assert_eq!(
-            dropped.iter().map(|e| e.msg).collect::<Vec<_>>(),
-            vec![msg(1), msg(2)]
-        );
-        assert_eq!(registry.orphaned_count(), 2);
-        assert_eq!(registry.covered_to(), 0);
-        assert!(registry.in_flight().is_none());
-        // A new batch over the same span would carry no changes: it cannot replace them.
-        let instead = registry.next_batch().unwrap();
-        assert_eq!((instead.from_lez_block_id, instead.to_lez_block_id), (1, 2));
-        assert!(instead.changes.is_empty());
+        assert_eq!(chain.head().lez_block_id, 3);
+        assert_eq!(chain.final_registry().lez_block_id, 1);
+        assert_eq!(chain.view().len(), 2);
+        assert_eq!(chain.head().live().len(), 1);
+        // A block that does not chain is refused, the head untouched.
         assert!(matches!(
-            registry.would_apply(&instead),
-            Err(BatchIngestError::HashMismatch { .. })
+            chain.apply_adopted(&chained(4, 9, 4, vec![])).unwrap(),
+            Adopted::DoesNotChain(BlockIngestError::BrokenChainLink { block_id: 4, .. })
         ));
-        // Published again in order, each on the one before.
-        assert!(registry.would_apply(&first).is_ok());
-        assert_eq!(
-            registry.record_publish(msg(3), MsgId::root(), &first),
-            PublishRecord::Extended
-        );
-        // The second on the root would be stale: the pin moved to the first.
-        assert_eq!(
-            registry.record_publish(msg(4), MsgId::root(), &second),
-            PublishRecord::Stale
-        );
-        assert!(registry.would_apply(&second).is_ok());
-        assert_eq!(
-            registry.record_publish(msg(5), msg(3), &second),
-            PublishRecord::Extended
-        );
-        assert_eq!(registry.covered_to(), 2);
-        assert_eq!(registry.in_flight(), Some([5; 32]));
-        assert_eq!(
-            registry.lineage(),
-            vec![
-                ([3; 32], BedrockStatus::Pending),
-                ([5; 32], BedrockStatus::Pending)
-            ]
-        );
-        assert!(registry.contradicted().is_empty());
+        // Finality reaches block 2: into the final tier, out of the view, nothing new to the
+        // head.
+        assert!(matches!(
+            chain.apply_finalized(&b2).unwrap(),
+            Finalized::Applied {
+                new_to_head: false,
+                ..
+            }
+        ));
+        assert_eq!(chain.final_registry().lez_block_id, 2);
+        assert_eq!(chain.view().len(), 1);
+        assert_eq!(chain.final_registry().root(), chain.head().root());
+        assert!(matches!(
+            chain.apply_finalized(&b2).unwrap(),
+            Finalized::AlreadyApplied
+        ));
+        // A gap: block 5 before block 3 and 4 are final.
+        assert!(matches!(
+            chain.apply_finalized(&chained(5, 4, 5, vec![])).unwrap(),
+            Finalized::Gap { expected: 3 }
+        ));
     }
 
-    /// A fresh data dir for a test, removed first.
-    fn dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("zone-registry-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
-    fn file(dir: &Path, name: &str) -> Vec<u8> {
-        fs::read(dir.join(name)).unwrap()
-    }
-
-    fn entry(n: u8, parent: Option<u8>, batch: &Batch) -> ChannelEntry {
-        ChannelEntry {
-            msg: msg(n),
-            parent: parent.map_or(MsgId::root(), msg),
-            batch: Some(batch.clone()),
-        }
-    }
-
-    /// `save` writes `zone.json` before `reader.json`: a crash between them leaves the reader
-    /// a block behind, with the pending changes of that block in `zone.json` filtered out on
-    /// the way in (`block > final`) and made again when the LIB fill finalizes the block.
     #[test]
-    fn test_the_pending_changes_of_a_finalized_block_survive_a_crash_before_the_reader_saved() {
-        let dir = dir("crash-reader");
-        {
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-            registry
-                .apply_lez_finalized(&block(1, vec![registered(1, 0)]))
-                .unwrap();
-            let first = registry.next_batch().unwrap();
-            registry.record_publish(msg(1), MsgId::root(), &first);
-            registry.save().unwrap();
-            let reader_before = file(&dir, READER_FILE);
-            registry
-                .apply_lez_finalized(&block(2, vec![registered(2, 1)]))
-                .unwrap();
-            assert_eq!(registry.pending_changes.len(), 1);
-            registry.save().unwrap();
-            registry.close().unwrap();
-            // The crash: zone.json is on disk, reader.json is the one from before.
-            fs::write(dir.join(READER_FILE), reader_before).unwrap();
-        }
-        let mut registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-        assert_eq!(registry.lez.final_reader().lez_block_id, 1);
-        assert!(registry.pending_changes.is_empty());
-        // The LIB fill finalizes block 2 again: its changes are pending again.
-        registry
-            .apply_lez_finalized(&block(2, vec![registered(2, 1)]))
+    fn test_a_conflict_rebuilds_the_head_from_the_final_tier() {
+        let mut chain = chain();
+        let b2 = chained(2, 0, 2, vec![registered(1)]);
+        chain.apply_adopted(&b2).unwrap();
+        chain.apply_finalized(&b2).unwrap();
+        let root_2 = chain.head().root();
+        // Adopted: block 3 registers leaf 1. A reorg replaces it by a block 3 without messages.
+        chain
+            .apply_adopted(&chained(3, 2, 3, vec![registered(2)]))
             .unwrap();
-        registry.apply_lez_adopted(&block(3, vec![])).unwrap();
-        let next = registry.next_batch().unwrap();
-        assert_eq!((next.from_lez_block_id, next.to_lez_block_id), (2, 3));
-        assert_eq!(next.changes.len(), 1);
-        assert!(registry.would_apply(&next).is_ok());
-        registry.close().unwrap();
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// `save` appends `final.jsonl` before writing `zone.json`: a crash between them leaves a
-    /// `zone.json` whose view and in-flight list still hold an entry the final tier has. The
-    /// final tier wins: the entry leaves the view and the in-flight list.
-    #[test]
-    fn test_a_zone_json_behind_the_final_tier_defers_to_it() {
-        let dir = dir("crash-zone");
-        {
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-            registry
-                .apply_lez_adopted(&block(1, vec![registered(1, 0)]))
-                .unwrap();
-            let first = registry.next_batch().unwrap();
-            registry.record_publish(msg(1), MsgId::root(), &first);
-            registry.apply_zone_finalized(entry(1, None, &first), 10);
-            registry
-                .apply_lez_adopted(&block(2, vec![registered(2, 1)]))
-                .unwrap();
-            let second = registry.next_batch().unwrap();
-            registry.record_publish(msg(2), msg(1), &second);
-            registry.save().unwrap();
-            let zone_before = file(&dir, ZONE_FILE);
-            registry.apply_zone_finalized(entry(2, Some(1), &second), 20);
-            registry.save().unwrap();
-            registry.close().unwrap();
-            // The crash: final.jsonl holds entry 2, zone.json is the one from before.
-            fs::write(dir.join(ZONE_FILE), zone_before).unwrap();
-        }
-        let registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-        assert_eq!(registry.zone.final_entries().len(), 2);
-        assert_eq!(registry.zone.final_msg(), msg(2));
-        assert!(registry.zone.view().is_empty());
-        assert_eq!(registry.covered_to(), 2);
-        assert!(registry.in_flight().is_none());
-        assert!(registry.next_batch().is_none());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A torn last line of `final.jsonl` (a crash while appending) is dropped on the way in and
-    /// the file is written whole at the next save, so nothing is appended onto the torn line.
-    #[test]
-    fn test_a_torn_final_jsonl_line_is_dropped_and_the_file_heals() {
-        let dir = dir("torn");
-        {
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-            registry
-                .apply_lez_adopted(&block(1, vec![registered(1, 0)]))
-                .unwrap();
-            let first = registry.next_batch().unwrap();
-            registry.record_publish(msg(1), MsgId::root(), &first);
-            registry.apply_zone_finalized(entry(1, None, &first), 10);
-            registry.save().unwrap();
-            registry.close().unwrap();
-        }
-        let mut torn = file(&dir, FINAL_FILE);
-        torn.extend_from_slice(b"{\"msg\":\"ab");
-        fs::write(dir.join(FINAL_FILE), torn).unwrap();
-        {
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-            assert_eq!(registry.zone.final_entries().len(), 1);
-            registry
-                .apply_lez_adopted(&block(2, vec![registered(2, 1)]))
-                .unwrap();
-            let second = registry.next_batch().unwrap();
-            registry.record_publish(msg(2), msg(1), &second);
-            registry.apply_zone_finalized(entry(2, Some(1), &second), 20);
-            registry.save().unwrap();
-            registry.close().unwrap();
-        }
-        let registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-        assert_eq!(registry.zone.final_entries().len(), 2);
-        let lines = String::from_utf8(file(&dir, FINAL_FILE)).unwrap();
-        assert_eq!(lines.lines().count(), 2);
-        assert!(
-            lines
-                .lines()
-                .all(|l| l.starts_with('{') && l.ends_with('}'))
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// The indexer's verdict on a finalized batch it had to wait for reaches the disk: the
-    /// entry is written again without its error, so a restart replays it.
-    #[test]
-    fn test_a_judged_final_entry_is_written_again_on_disk() {
-        let dir = dir("judged");
-        {
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, true).unwrap();
-            registry
-                .apply_lez_finalized(&block(1, vec![registered(1, 0)]))
-                .unwrap();
-            let first = registry.next_batch().unwrap();
-            assert!(matches!(
-                registry.apply_zone_finalized(entry(1, None, &first), 10),
-                Some(AcceptOutcome::Applied(_))
-            ));
-            let heartbeat = Batch {
-                from_lez_block_id: 2,
-                to_lez_block_id: 3,
-                changes: vec![],
-                root_after: registry.head().root().to_vec(),
-            };
-            assert!(matches!(
-                registry.apply_zone_finalized(entry(2, Some(1), &heartbeat), 20),
-                Some(AcceptOutcome::RetryableFailure(_))
-            ));
-            registry.save().unwrap();
-            registry.apply_lez_finalized(&block(2, vec![])).unwrap();
-            registry.apply_lez_finalized(&block(3, vec![])).unwrap();
-            assert_eq!(registry.retry_folds(), 1);
-            registry.save().unwrap();
-            registry.close().unwrap();
-        }
-        let registry = Registry::open(&dir, [0; 32], 1, false, true).unwrap();
-        assert!(registry.zone.final_entries()[1].error.is_none());
-        assert_eq!(registry.zone.final_tip().unwrap().to_lez_block_id, 3);
-        assert!(registry.zone.stall().is_none());
+        assert_eq!(chain.head().live().len(), 2);
+        let other_3 = chained(3, 2, 7, vec![]);
+        let other_4 = chained(4, 7, 8, vec![registered(3)]);
+        chain.reset_to_final();
+        assert_eq!(chain.head().lez_block_id, 2);
         assert_eq!(
-            String::from_utf8(file(&dir, FINAL_FILE))
+            chain
+                .restore_view(&[b2.clone(), other_3, other_4])
                 .unwrap()
-                .lines()
-                .count(),
+                .len(),
             2
         );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A frozen final tier (a parked batch, one parked after it) and the correction that ends
-    /// the stall come back the same from disk: the stall is derived from the entries, the
-    /// correction (one from the registry's first block, replayed on the empty tree) supersedes
-    /// the first batch, the roots exclude the parked and the superseded.
-    #[test]
-    fn test_reopen_restores_a_frozen_final_tier_and_its_correction() {
-        let dir = dir("frozen");
-        let (truth, correction) = {
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, true).unwrap();
-            registry
-                .apply_lez_finalized(&block(1, vec![registered(1, 0)]))
-                .unwrap();
-            registry
-                .apply_lez_finalized(&block(2, vec![registered(2, 1)]))
-                .unwrap();
-            let leaf_0 = registry.head().member_at(0).unwrap().1.rate_commitment;
-            let honest = Batch {
-                from_lez_block_id: 1,
-                to_lez_block_id: 1,
-                changes: vec![Change::insert(0, leaf_0.to_vec())],
-                root_after: registry.head().root_at(1).unwrap().to_vec(),
-            };
-            assert!(matches!(
-                registry.apply_zone_finalized(entry(1, None, &honest), 10),
-                Some(AcceptOutcome::Applied(_))
-            ));
-            // A batch claiming another leaf 1 than LEZ gave: parked; the heartbeat after it too.
-            let mut wrong_tree = ReplayTree::empty();
-            wrong_tree.apply(&honest.changes).unwrap();
-            wrong_tree.apply(&[Change::insert(1, vec![9; 32])]).unwrap();
-            let wrong = Batch {
-                from_lez_block_id: 2,
-                to_lez_block_id: 2,
-                changes: vec![Change::insert(1, vec![9; 32])],
-                root_after: wrong_tree.root().to_vec(),
-            };
-            assert!(matches!(
-                registry.apply_zone_finalized(entry(2, Some(1), &wrong), 20),
-                Some(AcceptOutcome::Parked(
-                    BatchIngestError::DerivationMismatch { .. }
-                ))
-            ));
-            let heartbeat = Batch {
-                from_lez_block_id: 3,
-                to_lez_block_id: 3,
-                changes: vec![],
-                root_after: wrong_tree.root().to_vec(),
-            };
-            assert!(matches!(
-                registry.apply_zone_finalized(entry(3, Some(2), &heartbeat), 30),
-                Some(AcceptOutcome::Parked(_))
-            ));
-            registry.save().unwrap();
-            let truth = registry.head().root();
-            let correction = Batch {
-                from_lez_block_id: 1,
-                to_lez_block_id: 2,
-                changes: registry
-                    .head()
-                    .active_leaves()
-                    .iter()
-                    .map(|(_, m)| Change::insert(m.leaf_index, m.rate_commitment.to_vec()))
-                    .collect(),
-                root_after: truth.to_vec(),
-            };
-            registry.close().unwrap();
-            (truth, correction)
-        };
-        {
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, true).unwrap();
-            let stall = registry.zone.stall().unwrap();
-            assert_eq!(
-                (stall.msg, stall.l1_slot, stall.orphans_since),
-                ([2; 32], 20, 1)
-            );
-            assert_eq!(registry.zone.final_tip().unwrap().to_lez_block_id, 1);
-            assert_eq!(crate::http::roots_of(&registry, 5).len(), 1);
-            assert!(matches!(
-                registry.apply_zone_finalized(entry(4, Some(3), &correction), 40),
-                Some(AcceptOutcome::Applied(_))
-            ));
-            assert!(registry.zone.stall().is_none());
-            registry.save().unwrap();
-            registry.close().unwrap();
-        }
-        let registry = Registry::open(&dir, [0; 32], 1, false, true).unwrap();
-        assert!(registry.zone.stall().is_none());
-        assert_eq!(registry.zone.final_entries().len(), 4);
-        assert_eq!(registry.zone.final_tip().unwrap().root, truth);
-        assert_eq!(registry.zone.superseded(), HashSet::from([[1; 32]]));
-        let roots = crate::http::roots_of(&registry, 5);
-        assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].produced_by().msg_id, hex::encode([4; 32]));
-        assert!(registry.contradicted().is_empty());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// `REBUILD_TREE` drops the tree, the reader's state and the adopted LEZ blocks, keeps the
-    /// Zone channel state and its checkpoint, and derives the pending changes again from LEZ for
-    /// the blocks the channel does not cover.
-    #[test]
-    fn test_rebuild_tree_keeps_the_channel_and_derives_the_tree_again() {
-        let dir = dir("rebuild");
-        let root_before = {
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, false).unwrap();
-            registry
-                .apply_lez_finalized(&block(1, vec![registered(1, 0)]))
-                .unwrap();
-            registry
-                .apply_lez_finalized(&block(2, vec![registered(2, 1)]))
-                .unwrap();
-            let first = registry.next_batch().unwrap();
-            registry.record_publish(msg(1), MsgId::root(), &first);
-            registry.apply_zone_finalized(entry(1, None, &first), 10);
-            registry
-                .apply_lez_adopted(&block(3, vec![registered(3, 2)]))
-                .unwrap();
-            registry.set_checkpoint(json!({"lib": 7}));
-            registry.save().unwrap();
-            let root = registry.head().root();
-            registry.close().unwrap();
-            root
-        };
-        let mut registry = Registry::open(&dir, [0; 32], 1, true, false).unwrap();
-        assert_eq!(registry.head().lez_block_id, 0);
-        assert!(!dir.join(LEZ_VIEW_FILE).exists());
-        assert_eq!(registry.zone.final_entries().len(), 1);
-        assert_eq!(registry.covered_to(), 2);
-        assert!(registry.checkpoint().is_some());
-        assert!(registry.pending_changes.is_empty());
-        // LEZ again: the covered blocks add nothing pending, the adopted one does.
-        registry
-            .apply_lez_finalized(&block(1, vec![registered(1, 0)]))
-            .unwrap();
-        registry
-            .apply_lez_finalized(&block(2, vec![registered(2, 1)]))
-            .unwrap();
-        assert!(registry.pending_changes.is_empty());
-        registry
-            .apply_lez_adopted(&block(3, vec![registered(3, 2)]))
-            .unwrap();
-        assert_eq!(registry.pending_changes.len(), 1);
-        assert_eq!(registry.head().root(), root_before);
-        let next = registry.next_batch().unwrap();
-        assert_eq!((next.from_lez_block_id, next.to_lez_block_id), (3, 3));
-        assert!(registry.would_apply(&next).is_ok());
-        registry.close().unwrap();
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// An indexer whose old tree parked a batch (a decoder that skipped a transaction, say)
-    /// judges it again after `REBUILD_TREE`: the verdict becomes a wait, the new tree decides.
-    #[test]
-    fn test_rebuild_tree_on_an_indexer_judges_the_parked_batches_again() {
-        let dir = dir("rejudge");
-        let honest = {
-            let mut sequencer = Registry::open_temporary(1, false).unwrap();
-            sequencer
-                .apply_lez_adopted(&block(1, vec![registered(1, 0)]))
-                .unwrap();
-            sequencer.next_batch().unwrap()
-        };
-        {
-            // The old tree read block 1 wrong (another registration): the honest batch parks.
-            let mut registry = Registry::open(&dir, [0; 32], 1, false, true).unwrap();
-            registry
-                .apply_lez_finalized(&block(1, vec![registered(9, 0)]))
-                .unwrap();
-            assert!(matches!(
-                registry.apply_zone_finalized(entry(1, None, &honest), 10),
-                Some(AcceptOutcome::Parked(
-                    BatchIngestError::DerivationMismatch { .. }
-                ))
-            ));
-            registry.save().unwrap();
-            registry.close().unwrap();
-        }
-        {
-            let mut registry = Registry::open(&dir, [0; 32], 1, true, true).unwrap();
-            assert!(registry.zone.final_entries()[0].is_waiting());
-            assert!(registry.zone.stall().is_none());
-            registry
-                .apply_lez_finalized(&block(1, vec![registered(1, 0)]))
-                .unwrap();
-            assert_eq!(registry.retry_folds(), 1);
-            assert!(registry.zone.final_entries()[0].error.is_none());
-            assert_eq!(registry.zone.final_tip().unwrap().to_lez_block_id, 1);
-            registry.save().unwrap();
-            registry.close().unwrap();
-        }
-        // The store's lock is held until the registry is dropped (sled retries for hours).
-        let registry = Registry::open(&dir, [0; 32], 1, false, true).unwrap();
-        assert!(registry.zone.final_entries()[0].error.is_none());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Finality on a lineage that does not hold our publishes (no `Conflict` came): they leave
-    /// the view, nothing waits for them, and their batches are queued to publish again like
-    /// orphaned ones.
-    #[test]
-    fn test_finality_on_another_lineage_orphans_the_publishes_in_flight() {
-        let mut registry = Registry::open_temporary(1, false).unwrap();
-        registry
-            .apply_lez_adopted(&block(1, vec![registered(1, 0)]))
-            .unwrap();
-        let first = registry.next_batch().unwrap();
-        registry.record_publish(msg(1), MsgId::root(), &first);
-        registry
-            .apply_lez_adopted(&block(2, vec![registered(2, 1)]))
-            .unwrap();
-        let second = registry.next_batch().unwrap();
-        registry.record_publish(msg(2), msg(1), &second);
-        assert_eq!(registry.in_flight(), Some([2; 32]));
-        // Entry 7 on the root carries the first batch and finalizes: our entries are gone.
+        assert_eq!(chain.view().len(), 2);
+        assert_eq!(chain.head().lez_block_id, 4);
+        assert_eq!(chain.head().live().len(), 2);
+        assert_ne!(chain.head().root(), root_2);
+        assert_eq!(chain.head().root_at(2), Some(root_2));
+        // Finality on another hash than the view's first: the view is dropped, the head is
+        // the final tier again, and the block counts as new to the head.
+        let finalized_3 = chained(3, 2, 9, vec![]);
         assert!(matches!(
-            registry.apply_zone_finalized(entry(7, None, &first), 10),
-            Some(AcceptOutcome::Applied(_))
+            chain.apply_finalized(&finalized_3).unwrap(),
+            Finalized::Applied {
+                new_to_head: true,
+                ..
+            }
         ));
-        assert!(registry.zone.view().is_empty());
-        assert_eq!(registry.zone.final_msg(), msg(7));
-        assert!(registry.in_flight().is_none());
-        assert_eq!(registry.orphaned_count(), 2);
-        assert_eq!(registry.covered_to(), 1);
-        // Both go back to the queue in order; the first is covered by entry 7 already and
-        // fails to apply (the tick drops it as any orphaned batch that no longer applies).
-        assert_eq!(registry.next_republish(), Some(first.clone()));
-        registry.republished();
-        assert_eq!(registry.next_republish(), Some(second.clone()));
-        assert!(registry.would_apply(&second).is_ok());
+        assert!(chain.view().is_empty());
+        assert_eq!(chain.head().lez_block_id, 3);
+        assert_eq!(chain.head().root(), root_2);
+        // A finalized block that does not chain on the final tier is fatal.
+        assert!(chain.apply_finalized(&chained(4, 5, 6, vec![])).is_err());
     }
 
-    /// The anchor: seeded once at the slot the SDK starts from, moved forward only, untouched
-    /// by an entry delivered again (the stream, then the finality scan).
+    /// The outcome says when the view was dropped by finality, so the owner can drop what it
+    /// derived from the adopted blocks.
     #[test]
-    fn test_the_anchor_is_seeded_once_and_moves_forward_only() {
-        let mut registry = Registry::open_temporary(1, false).unwrap();
-        registry.scanned_to(5);
-        assert!(registry.anchor().is_none());
-        registry.seed_anchor(100);
-        registry.seed_anchor(200);
-        let seeded = registry.anchor().unwrap();
-        assert_eq!(
-            (seeded.slot, seeded.to_lez_block_id, seeded.root),
-            (100, 0, *EMPTY_ROOT)
-        );
-        registry
-            .apply_lez_adopted(&block(1, vec![registered(1, 0)]))
+    fn test_finality_on_another_hash_reports_the_view_dropped() {
+        let mut chain = chain();
+        let b2 = chained(2, 0, 2, vec![]);
+        chain.apply_adopted(&b2).unwrap();
+        assert!(matches!(
+            chain.apply_finalized(&b2).unwrap(),
+            Finalized::Applied {
+                new_to_head: false,
+                view_dropped: false,
+                ..
+            }
+        ));
+        chain
+            .apply_adopted(&chained(3, 2, 3, vec![registered(2)]))
             .unwrap();
-        let first = registry.next_batch().unwrap();
-        registry.record_publish(msg(1), MsgId::root(), &first);
-        registry.apply_zone_finalized(entry(1, None, &first), 150);
-        let moved = registry.anchor().unwrap();
-        assert_eq!((moved.slot, moved.to_lez_block_id), (150, 1));
-        assert_eq!(moved.root, Tip::from(&first).root);
-        assert_eq!(
-            registry.apply_zone_finalized(entry(1, None, &first), 150),
-            Some(AcceptOutcome::AlreadyApplied)
-        );
-        assert_eq!(registry.anchor(), Some(moved));
-        registry.scanned_to(120);
-        assert_eq!(registry.anchor().unwrap().slot, 150);
-        registry.scanned_to(300);
-        assert_eq!(registry.anchor().unwrap().slot, 300);
-        // A batchless entry has no outcome, twice.
-        let bare = ChannelEntry::new(msg(2), msg(1), &[]);
-        assert_eq!(registry.apply_zone_finalized(bare.clone(), 310), None);
-        assert_eq!(registry.apply_zone_finalized(bare, 310), None);
+        assert!(matches!(
+            chain.apply_finalized(&chained(3, 2, 9, vec![])).unwrap(),
+            Finalized::Applied {
+                new_to_head: true,
+                view_dropped: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            chain.apply_finalized(&chained(4, 9, 4, vec![])).unwrap(),
+            Finalized::Applied {
+                new_to_head: true,
+                view_dropped: false,
+                ..
+            }
+        ));
     }
 
-    /// Corners: a channel tip that is not ours lands nothing; a checkpoint that is not an object
-    /// is kept as it is; a canonical lineage listing an entry twice holds it once; the next
-    /// batch stops where its changes stop fitting one inscription.
+    /// A persisted view whose first block does not chain on the final tier (another lineage,
+    /// or a view older than the tier) restarts empty; one that chains partly stops at the first
+    /// block that does not.
     #[test]
-    fn test_registry_corners() {
-        let mut registry = Registry::open_temporary(1, false).unwrap();
-        registry
-            .apply_lez_adopted(&block(1, vec![registered(1, 0)]))
+    fn test_a_persisted_view_that_does_not_chain_restarts_where_it_breaks() {
+        let mut chain = chain();
+        chain.apply_finalized(&chained(2, 0, 2, vec![])).unwrap();
+        let foreign = chain
+            .restore_view(&[chained(3, 7, 8, vec![]), chained(4, 8, 9, vec![])])
             .unwrap();
-        let first = registry.next_batch().unwrap();
-        registry.record_publish(msg(1), MsgId::root(), &first);
-        assert!(registry.mark_adopted_up_to([9; 32]).is_empty());
-        assert_eq!(registry.in_flight(), Some([1; 32]));
-        registry.set_checkpoint(json!(5));
-        assert_eq!(registry.checkpoint(), Some(&json!(5)));
-        let twice = vec![entry(1, None, &first), entry(1, None, &first)];
-        assert!(registry.apply_zone_conflict(twice).is_empty());
-        assert_eq!(registry.zone.view().len(), 1);
-        // Three registrations in block 2, one in block 3, an inscription that holds two
-        // changes: the batch covers block 2 whole (at least one block, over the size), the next
-        // one block 3; a real inscription holds both.
+        assert!(foreign.is_empty());
+        assert!(chain.view().is_empty());
+        assert_eq!(chain.head().lez_block_id, 2);
+        let partly = chain
+            .restore_view(&[
+                chained(3, 2, 3, vec![registered(1)]),
+                chained(4, 9, 4, vec![]),
+            ])
+            .unwrap();
+        assert_eq!(partly.len(), 1);
+        assert_eq!((partly[0].0, partly[0].1.len()), (3, 1));
+        assert_eq!(chain.view().len(), 1);
+        assert_eq!(chain.head().lez_block_id, 3);
+    }
+
+    /// An adopted block at or below the final block is known through its hash: the final
+    /// block itself must match, an older id is taken on its word, and a fresh chain (no block
+    /// yet) takes its first block whatever its id, then refuses an id below it.
+    #[test]
+    fn test_an_adopted_block_below_the_final_tier_is_known_by_its_hash() {
+        let mut fresh = LezChain::new(Registry::new(REGISTRATION, config_account()));
+        assert!(matches!(
+            fresh.apply_adopted(&chained(11, 0, 11, vec![])).unwrap(),
+            Adopted::Applied(_)
+        ));
+        assert!(matches!(
+            fresh.apply_adopted(&chained(5, 4, 5, vec![])).unwrap(),
+            Adopted::DoesNotChain(BlockIngestError::UnexpectedBlockId {
+                expected: 12,
+                got: 5
+            })
+        ));
+        fresh.apply_finalized(&chained(11, 0, 11, vec![])).unwrap();
+        assert!(matches!(
+            fresh.apply_adopted(&chained(5, 4, 5, vec![])).unwrap(),
+            Adopted::AlreadyApplied
+        ));
+        assert!(matches!(
+            fresh.apply_adopted(&chained(11, 0, 11, vec![])).unwrap(),
+            Adopted::AlreadyApplied
+        ));
+        assert!(matches!(
+            fresh.apply_adopted(&chained(11, 0, 99, vec![])).unwrap(),
+            Adopted::DoesNotChain(_)
+        ));
+    }
+
+    /// The config's counters follow the program: `Register` adds one and the rate limit,
+    /// `Extend` changes neither, `Slash` and `Erase` take both back (the program's `Release`).
+    #[test]
+    fn test_the_config_counters_follow_register_extend_slash_and_erase() {
+        let keys =
+            IdentityKeys::generate::<PoseidonHash, rand::rngs::ThreadRng>(&mut rand::thread_rng());
+        let slashed = fr_to_bytes_le(&keys.id_commitment());
+        let erased = id(2);
+        let mut registry = registry();
+        let counters = |registry: &Registry| {
+            let c = registry.config().unwrap();
+            (c.total_registrations, c.current_total_rate_limit)
+        };
+        assert_eq!(counters(&registry), (0, 0));
+        let register = |id_commitment: [u8; 32], rate_limit: u64| -> RegistryMessage {
+            Message::Register {
+                tree_id: tree_id(),
+                id_commitment,
+                rate_limit,
+                payer: [4; 32],
+                now_ms: 2_000,
+            }
+            .into()
+        };
         registry
-            .apply_lez_adopted(&block(
+            .apply_block(&block(
                 2,
-                vec![registered(2, 1), registered(3, 2), registered(4, 3)],
+                2_000,
+                vec![register(slashed, 100), register(erased, 200)],
             ))
             .unwrap();
-        registry
-            .apply_lez_adopted(&block(3, vec![registered(5, 4)]))
-            .unwrap();
-        let two_changes = Batch {
-            from_lez_block_id: 2,
-            to_lez_block_id: 3,
-            changes: vec![
-                Change::insert(1, vec![0; 32]),
-                Change::insert(2, vec![0; 32]),
-            ],
-            root_after: vec![0; 32],
+        assert_eq!(counters(&registry), (2, 300));
+        let extend: RegistryMessage = Message::Extend {
+            tree_id: tree_id(),
+            id_commitment: slashed,
+            payer: [4; 32],
+            now_ms: 4_500,
         }
-        .encoded_len();
-        let cut = registry.next_batch_within(two_changes).unwrap();
-        assert_eq!((cut.from_lez_block_id, cut.to_lez_block_id), (2, 2));
-        assert_eq!(cut.changes.len(), 3);
-        assert_eq!(cut.root_after, registry.head().root_at(2).unwrap().to_vec());
-        assert!(registry.would_apply(&cut).is_ok());
-        let whole = registry.next_batch().unwrap();
-        assert_eq!((whole.from_lez_block_id, whole.to_lez_block_id), (2, 3));
-        assert_eq!(whole.changes.len(), 4);
-        assert!(whole.encoded_len() <= MAX_INSCRIPTION_BYTES);
-        assert!(registry.would_apply(&whole).is_ok());
+        .into();
+        registry
+            .apply_block(&block(3, 4_500, vec![extend]))
+            .unwrap();
+        assert_eq!(counters(&registry), (2, 300));
+        let slash: RegistryMessage = Message::Slash {
+            tree_id: tree_id(),
+            id_commitment: slashed,
+            identity_secret: fr_to_bytes_le(&keys.identity_secret()),
+            leaf_index: 0,
+        }
+        .into();
+        registry.apply_block(&block(4, 4_600, vec![slash])).unwrap();
+        assert_eq!(counters(&registry), (1, 200));
+        // Leaf 1 expires at 5_000; the Erase lands after.
+        let erase: RegistryMessage = Message::Erase {
+            tree_id: tree_id(),
+            id_commitment: erased,
+            leaf_index: 1,
+            now_ms: 5_000,
+        }
+        .into();
+        let changes = registry.apply_block(&block(5, 5_500, vec![erase])).unwrap();
+        assert_eq!(changes, vec![Change::remove(1)]);
+        assert_eq!(counters(&registry), (0, 0));
+        assert_eq!(registry.counts.inconsistencies, 0);
+    }
+
+    /// A `Slash` whose `leaf_index` hint is not the zone's removes the leaf at the zone's
+    /// index all the same, and the hint is counted as an inconsistency.
+    #[test]
+    fn test_a_slash_with_a_wrong_leaf_hint_removes_by_the_zones_index() {
+        let keys =
+            IdentityKeys::generate::<PoseidonHash, rand::rngs::ThreadRng>(&mut rand::thread_rng());
+        let id_commitment = fr_to_bytes_le(&keys.id_commitment());
+        let mut registry = registry();
+        registry
+            .apply_block(&block(
+                2,
+                2_000,
+                vec![registered(1), register_of(id_commitment)],
+            ))
+            .unwrap();
+        let slash: RegistryMessage = Message::Slash {
+            tree_id: tree_id(),
+            id_commitment,
+            identity_secret: fr_to_bytes_le(&keys.identity_secret()),
+            leaf_index: 7,
+        }
+        .into();
+        let changes = registry.apply_block(&block(3, 3_000, vec![slash])).unwrap();
+        assert_eq!(changes, vec![Change::remove(1)]);
+        assert_eq!(registry.counts.inconsistencies, 1);
+        assert_eq!(registry.counts.slash, 1);
+        let membership = registry.membership(&id_commitment).unwrap();
+        assert_eq!(membership.ended.map(|(e, _)| e), Some(Ended::Slash));
+        assert!(!membership.in_tree);
+        assert!(registry.membership(&id(1)).unwrap().in_tree);
+    }
+
+    /// The expiry step removes a leaf at the first block whose timestamp reaches
+    /// `grace_period_start + grace_period`, not before, and in leaf order when several expire
+    /// at once; the membership is expired, not over, and the config counters stand.
+    #[test]
+    fn test_the_expiry_step_removes_the_leaf_at_the_first_block_reaching_the_grace_end() {
+        let mut registry = registry();
+        // Dated 2_000 and 2_500: grace starts at 4_000 / 4_500, ends at 5_000 / 5_500.
+        registry
+            .apply_block(&block(
+                2,
+                2_500,
+                vec![register(1, 2_000), register(2, 2_500)],
+            ))
+            .unwrap();
+        let both = registry.root();
+        assert!(
+            registry
+                .apply_block(&block(3, 4_999, vec![]))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(registry.root(), both);
+        assert_eq!(
+            registry.membership(&id(1)).unwrap().status(4_999),
+            Status::GracePeriod
+        );
+        let changes = registry.apply_block(&block(4, 5_000, vec![])).unwrap();
+        assert_eq!(changes, vec![Change::remove(0)]);
+        assert_eq!(registry.root_at(4), Some(registry.root()));
+        let first = registry.membership(&id(1)).unwrap();
+        assert!(!first.in_tree && !first.is_ended());
+        assert_eq!(first.status(5_000), Status::Expired);
+        assert!(registry.membership(&id(2)).unwrap().in_tree);
+        assert_eq!(registry.expired().len(), 1);
+        assert_eq!(registry.live().len(), 1);
+        // The second follows at its own grace end; the root is the empty tree again.
+        let changes = registry.apply_block(&block(5, 5_500, vec![])).unwrap();
+        assert_eq!(changes, vec![Change::remove(1)]);
+        assert_eq!(registry.root(), *EMPTY_ROOT);
+        assert_eq!(registry.expired().len(), 2);
+        assert_eq!(registry.config().unwrap().total_registrations, 2);
+        assert_eq!(registry.config().unwrap().current_total_rate_limit, 200);
+        assert_eq!(registry.counts.inconsistencies, 0);
+    }
+
+    /// `registry.json` round-trips the mirror: opened after `persist`, it has the same root,
+    /// `next_index`, memberships (live, expired and ended) and `ConfigState` counters.
+    #[test]
+    fn test_registry_json_round_trips_the_mirror() {
+        let dir =
+            std::env::temp_dir().join(format!("zone-registry-roundtrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys =
+            IdentityKeys::generate::<PoseidonHash, rand::rngs::ThreadRng>(&mut rand::thread_rng());
+        let slashed = fr_to_bytes_le(&keys.id_commitment());
+        let (root, memberships, config, counts) = {
+            let mut registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
+            registry
+                .apply_block(&block(
+                    1,
+                    1_000,
+                    vec![
+                        initialize().into(),
+                        register(1, 1_000),
+                        register(2, 9_000),
+                        register_of(slashed),
+                    ],
+                ))
+                .unwrap();
+            let slash: RegistryMessage = Message::Slash {
+                tree_id: tree_id(),
+                id_commitment: slashed,
+                identity_secret: fr_to_bytes_le(&keys.identity_secret()),
+                leaf_index: 2,
+            }
+            .into();
+            // Block 2 at 4_000 expires leaf 0 and slashes leaf 2; leaf 1 stays live.
+            registry.apply_block(&block(2, 4_000, vec![slash])).unwrap();
+            registry.persist().unwrap();
+            let memberships: Vec<_> = [id(1), id(2), slashed]
+                .iter()
+                .map(|id| registry.membership(id).cloned())
+                .collect();
+            (
+                registry.root(),
+                memberships,
+                registry.config().cloned(),
+                registry.counts,
+            )
+        };
+        let registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
+        assert_eq!(registry.root(), root);
+        assert_eq!(registry.next_index(), 3);
+        assert_eq!(registry.lez_block_id, 2);
+        assert_eq!(registry.lez_timestamp_ms, 4_000);
+        assert_eq!(
+            [id(1), id(2), slashed]
+                .iter()
+                .map(|id| registry.membership(id).cloned())
+                .collect::<Vec<_>>(),
+            memberships
+        );
+        assert_eq!(registry.config().cloned(), config);
+        assert_eq!(registry.counts, counts);
+        assert_eq!(registry.live().len(), 1);
+        assert_eq!(registry.expired().len(), 1);
+        assert_eq!(registry.ended().len(), 1);
+        assert_eq!(
+            registry.leaves().keys().copied().collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            registry.root_at(1),
+            registry.roots_by_block.get(&1).copied()
+        );
+        assert!(registry.proof(1).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `Slash` whose identity secret does not hash to the commitment is an inconsistency:
+    /// nothing changes, the leaf stays, the membership is not over.
+    #[test]
+    fn test_a_slash_with_a_wrong_identity_secret_is_an_inconsistency() {
+        let keys =
+            IdentityKeys::generate::<PoseidonHash, rand::rngs::ThreadRng>(&mut rand::thread_rng());
+        let id_commitment = fr_to_bytes_le(&keys.id_commitment());
+        let mut registry = registry();
+        registry
+            .apply_block(&block(2, 2_000, vec![register_of(id_commitment)]))
+            .unwrap();
+        let root = registry.root();
+        let wrong: RegistryMessage = Message::Slash {
+            tree_id: tree_id(),
+            id_commitment,
+            identity_secret: fr_to_bytes_le(&Fr::from(3u64)),
+            leaf_index: 0,
+        }
+        .into();
+        let changes = registry.apply_block(&block(3, 3_000, vec![wrong])).unwrap();
+        assert!(changes.is_empty());
+        assert_eq!(registry.root(), root);
+        assert_eq!(registry.counts.inconsistencies, 1);
+        assert_eq!(registry.counts.slash, 0);
+        let membership = registry.membership(&id_commitment).unwrap();
+        assert!(membership.in_tree && !membership.is_ended());
+        assert_eq!(registry.config().unwrap().total_registrations, 1);
+    }
+
+    /// `REGISTRY_ID` is CAIP-10 `logos:<reference>:<64 hex>`: the reference is lower-cased,
+    /// `0x` is accepted, the canonical form re-emits lowercase hex; another namespace, a
+    /// missing part or a bad reference is refused.
+    #[test]
+    fn test_registry_id_parses_its_canonical_form() {
+        let hex_id = "E72240617CDEFC92C4F7EC302BBC0127E74EA426EC5680FCEA4BA3058071C834";
+        let parsed = RegistryId::parse(&format!(" logos:Testnet:0x{hex_id} ")).unwrap();
+        assert_eq!(
+            parsed.canonical(),
+            format!("logos:testnet:{}", hex_id.to_ascii_lowercase())
+        );
+        assert_eq!(
+            parsed.config(),
+            AccountId::new(parse_32(hex_id, "x").unwrap())
+        );
+        assert_eq!(
+            RegistryId::parse(&parsed.canonical()).unwrap().config(),
+            parsed.config()
+        );
+        assert!(RegistryId::parse(&format!("eip155:testnet:{hex_id}")).is_err());
+        assert!(RegistryId::parse("logos:testnet").is_err());
+        assert!(RegistryId::parse(&format!("logos::{hex_id}")).is_err());
+        assert!(RegistryId::parse(&format!("logos:a.b:{hex_id}")).is_err());
+        assert!(RegistryId::parse(&format!("logos:testnet:{}", &hex_id[..62])).is_err());
+    }
+
+    /// The program's tree holds `TREE_LEAVES` lifetime registrations: the one past that is an
+    /// inconsistency (the program refuses it), the leaf set and `next_index` do not move.
+    #[test]
+    fn test_a_register_past_the_trees_capacity_is_an_inconsistency() {
+        let mut registry = registry();
+        let full: Vec<RegistryMessage> = (1..=TREE_LEAVES)
+            .map(|n| register_of(fr_to_bytes_le(&Fr::from(n))))
+            .collect();
+        let changes = registry.apply_block(&block(2, 2_000, full)).unwrap();
+        assert_eq!(changes.len() as u64, TREE_LEAVES);
+        assert_eq!(registry.next_index(), TREE_LEAVES);
+        assert_eq!(registry.live().len() as u64, TREE_LEAVES);
+        let root = registry.root();
+        let one_more = register_of(fr_to_bytes_le(&Fr::from(TREE_LEAVES + 1)));
+        let changes = registry
+            .apply_block(&block(3, 2_500, vec![one_more]))
+            .unwrap();
+        assert!(changes.is_empty());
+        assert_eq!(registry.root(), root);
+        assert_eq!(registry.next_index(), TREE_LEAVES);
+        assert_eq!(registry.counts.inconsistencies, 1);
+        assert_eq!(registry.config().unwrap().total_registrations, TREE_LEAVES);
     }
 }

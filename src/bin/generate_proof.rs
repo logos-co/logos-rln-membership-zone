@@ -15,8 +15,9 @@ use std::{fs, path::PathBuf};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Parser;
 use rln::prelude::{
-    CanonicalDeserialize, CanonicalSerialize, Fr, Hasher, PoseidonHash, RLNBuilder, RLNMerkleProof,
-    RLNWitnessInput, SecretFr, default_graph_single, default_zkey_single, hash_to_field_le,
+    CanonicalDeserialize, CanonicalSerialize, DEFAULT_TREE_DEPTH, Fr, Hasher, PoseidonHash,
+    RLNBuilder, RLNMerkleProof, RLNWitnessInput, SecretFr, default_graph_single,
+    default_zkey_single, hash_to_field_le,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,15 +62,17 @@ struct Args {
 /// The Zone's `/merkle_proof/{id}` answer, the fields the proof needs.
 #[derive(Deserialize)]
 struct Membership {
-    /// `null` for a membership only the LEZ Sequencer's preview knows.
-    leaf_index: Option<u64>,
-    active: bool,
-    proof: Option<ProofPath>,
+    leaf_index: u64,
+    /// Whether the leaf is in the tree at the LEZ head (it proves while it is).
+    in_tree: bool,
+    proof: Option<MerkleProof>,
 }
 
-/// The path at the newest valid root: the root of the newest applied batch and its LEZ block.
+/// The proof at the newest valid root: the root of the newest applied batch and its LEZ block,
+/// at the program's tree depth.
 #[derive(Deserialize)]
-struct ProofPath {
+struct MerkleProof {
+    depth: usize,
     rate_commitment: String,
     path_elements: Vec<String>,
     identity_path_index: Vec<u8>,
@@ -88,8 +91,10 @@ struct ProofFile {
     user_message_limit: u64,
     id_commitment: String,
     leaf_index: u64,
-    /// The Zone's root the path was taken at, and the LEZ block.
+    /// The Zone's root the proof was taken at (the program's depth), its depth, and the LEZ
+    /// block.
     zone_root: String,
+    zone_depth: usize,
     zone_lez_block_id: u64,
     proof: String,
     proof_values: String,
@@ -109,6 +114,22 @@ fn fr_to_hex(fr: &Fr) -> String {
     fr.serialize_compressed(&mut out[..])
         .expect("an Fr is 32 bytes");
     hex::encode(out)
+}
+
+/// The root of the depth-`DEFAULT_TREE_DEPTH` tree whose only non-empty subtree at `depth` has
+/// root `root`: `poseidon(root, Z_depth)`, then up with the zero ladder `Z_{h+1} =
+/// poseidon(Z_h, Z_h)`.
+pub fn lift_root(root: Fr, depth: usize) -> Fr {
+    let mut zero = Fr::default();
+    for _ in 0..depth {
+        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
+    }
+    let mut lifted = root;
+    for _ in depth..DEFAULT_TREE_DEPTH {
+        lifted = Hasher::<PoseidonHash>::hash_pair(lifted, zero);
+        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
+    }
+    lifted
 }
 
 #[tokio::main]
@@ -145,16 +166,12 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("{url}: unexpected answer"))?
         }
     };
-    let Some(leaf_index) = membership.leaf_index else {
-        bail!(
-            "the membership is not on Bedrock yet (the LEZ Sequencer's preview knows it), nothing to prove"
-        );
-    };
-    if !membership.active {
-        bail!("leaf {leaf_index} is not active, nothing to prove");
+    let leaf_index = membership.leaf_index;
+    if !membership.in_tree {
+        bail!("leaf {leaf_index} is not in the tree, nothing to prove");
     }
     let path = membership.proof.ok_or_else(|| {
-        anyhow!("leaf {leaf_index} is active but no batch carries it yet: no valid root to prove against, try again in a minute")
+        anyhow!("leaf {leaf_index} is in the tree but no batch carries it yet: no valid root to prove against, try again in a minute")
     })?;
 
     let user_message_limit = Fr::from(args.user_message_limit);
@@ -165,12 +182,32 @@ async fn main() -> Result<()> {
             args.user_message_limit
         );
     }
-    let path_elements = path
+    let mut path_elements = path
         .path_elements
         .iter()
         .map(|e| fr_from_hex(e, "path element"))
         .collect::<Result<Vec<_>>>()?;
-    let merkle_proof = RLNMerkleProof::new(path_elements, path.identity_path_index);
+    let mut identity_path_index = path.identity_path_index.clone();
+    if path_elements.len() != path.depth || identity_path_index.len() != path.depth {
+        bail!(
+            "the Zone's proof has {} elements for depth {}",
+            path_elements.len(),
+            path.depth
+        );
+    }
+    // Zerokit's default circuit is depth 20 and the program's tree is shallower: the proof is
+    // lifted with the zero ladder of the same hash, as a Module lifts the program's root
+    // (the root of a tree whose only non-empty subtree is this one).
+    let mut zero = Fr::default();
+    for _ in 0..path.depth {
+        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
+    }
+    for _ in path.depth..DEFAULT_TREE_DEPTH {
+        path_elements.push(zero);
+        identity_path_index.push(0);
+        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
+    }
+    let merkle_proof = RLNMerkleProof::new(path_elements, identity_path_index);
 
     let x = hash_to_field_le(args.signal.as_bytes());
     let external_nullifier = Hasher::<PoseidonHash>::hash_pair(
@@ -192,9 +229,11 @@ async fn main() -> Result<()> {
         .zkey(default_zkey_single().clone())
         .build();
     let (proof, values) = rln.generate_proof(&witness).context("generate the proof")?;
-    if fr_to_hex(&values.root()) != path.root {
+    let lifted = lift_root(fr_from_hex(&path.root, "root")?, path.depth);
+    if values.root() != lifted {
         bail!(
-            "the proof's root {} is not the Zone's root {}: the path does not match the tree",
+            "the proof's root {} is not the Zone's root {} lifted to depth {DEFAULT_TREE_DEPTH}: \
+             the path does not match the tree",
             fr_to_hex(&values.root()),
             path.root
         );
@@ -217,6 +256,7 @@ async fn main() -> Result<()> {
         id_commitment: args.id_commitment,
         leaf_index,
         zone_root: path.root,
+        zone_depth: path.depth,
         zone_lez_block_id: path.to_lez_block_id,
         proof: hex::encode(proof_bytes),
         proof_values: hex::encode(values_bytes),
@@ -242,33 +282,37 @@ async fn main() -> Result<()> {
 mod test {
     use super::*;
 
-    /// The Zone's `/merkle_proof` answers as read here: a member a batch carries, with its
-    /// path at the newest valid root; an active member no batch carries yet (no path); and a
-    /// membership only the LEZ Sequencer's preview knows (no leaf index).
+    /// The Zone's `/merkle_proof` answers as read here: a membership a batch carries, with its
+    /// proof at the newest valid root; one in the tree no batch carries yet (no proof); and the
+    /// lift of a root to Zerokit's depth is the root of the tree with that subtree alone.
     #[test]
-    fn test_membership_parses_every_answer() {
+    fn test_membership_parses_every_answer_and_a_root_lifts() {
         let carried: Membership = serde_json::from_str(
-            r#"{"id_commitment": "aa", "leaf_index": 3, "rate_limit": 100, "active": true,
-                "removed": null, "expiry_timestamp_ms": 5, "head": {"lez_block_id": 9},
-                "proof": {"rate_commitment": "bb", "path_elements": ["cc", "dd"],
-                          "identity_path_index": [0, 1], "root": "ee", "to_lez_block_id": 8},
-                "lez_preview": null}"#,
+            r#"{"id_commitment": "aa", "leaf_index": 3, "rate_limit": 100, "in_tree": true,
+                "status": "active", "ended": null, "expires_at_ms": 5, "head": {"lez_block_id": 9},
+                "proof": {"depth": 2, "rate_commitment": "bb", "path_elements": ["cc", "dd"],
+                          "identity_path_index": [0, 1], "root": "ee", "to_lez_block_id": 8}}"#,
         )
         .unwrap();
-        assert_eq!(carried.leaf_index, Some(3));
-        assert!(carried.active);
+        assert_eq!(carried.leaf_index, 3);
+        assert!(carried.in_tree);
         let path = carried.proof.unwrap();
         assert_eq!((path.root.as_str(), path.to_lez_block_id), ("ee", 8));
-        assert_eq!(path.identity_path_index, vec![0, 1]);
+        assert_eq!((path.depth, path.identity_path_index), (2, vec![0, 1]));
         let waiting: Membership =
-            serde_json::from_str(r#"{"leaf_index": 4, "active": true, "proof": null}"#).unwrap();
-        assert!(waiting.active && waiting.proof.is_none());
-        let previewed: Membership = serde_json::from_str(
-            r#"{"leaf_index": null, "active": false, "proof": null,
-                "lez_preview": {"lez_block_id": 12, "event": "x", "tx_hash": "ff"}}"#,
-        )
-        .unwrap();
-        assert_eq!(previewed.leaf_index, None);
-        assert!(!previewed.active);
+            serde_json::from_str(r#"{"leaf_index": 4, "in_tree": true, "proof": null}"#).unwrap();
+        assert!(waiting.in_tree && waiting.proof.is_none());
+        // A depth-20 root lifts to itself; a depth-19 root is hashed once with the empty
+        // depth-19 subtree.
+        let root = Fr::from(7u64);
+        assert_eq!(lift_root(root, DEFAULT_TREE_DEPTH), root);
+        let mut zero = Fr::default();
+        for _ in 0..DEFAULT_TREE_DEPTH - 1 {
+            zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
+        }
+        assert_eq!(
+            lift_root(root, DEFAULT_TREE_DEPTH - 1),
+            Hasher::<PoseidonHash>::hash_pair(root, zero)
+        );
     }
 }

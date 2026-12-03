@@ -1,165 +1,118 @@
-//! What the Zone reads from LEZ (RFC "Derivation Rules"): LEZ blocks, each with its timestamp
-//! and the program's events. A block is LEZ's own borsh `Block` (its `common` crate), whether
-//! it comes as the payload of a LEZ channel inscription (the Zone SDK, the source of truth) or
-//! from a LEZ Sequencer's JSON-RPC (finalized history, pinned by hash to an inscription). LEZ
-//! serves no events, so they are derived from the program's transactions in each block, into
-//! the program's own `rln_layouts::events` types.
+//! The LEZ channel adapter: the zone reads LEZ blocks from LEZ's own channel on Bedrock through
+//! the Zone SDK and nothing else. An inscription's payload is LEZ's borsh `Block` (its `common`
+//! crate), checked against its header hash. The registration program's messages are read from
+//! two places of every successful transaction: the root call (`LeeTransaction::public_call` for
+//! a public one, `ProvenExecution.public_root` for a private one) and every
+//! `BoundaryStep::PrivateToPublic` delivery of a private one. A reverted transaction
+//! (`BlockBody::is_reverted`, receipt `success == false`) changed nothing and is skipped. The
+//! registry is told apart by its config PDA: a message is ours when the config PDA of its
+//! `tree_id` is the configured one.
 
-use anyhow::{Context as _, Result, anyhow, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-pub use common::block::BlockHeader;
-use common::{block::Block as LezBlock, transaction::LeeTransaction};
-use lee::AccountId;
-use rln::prelude::{Hasher, PoseidonHash};
-pub use rln_layouts::events::{Erased, Extended, Registered, RlnEvent, Slashed};
-use rln_layouts::{Instruction, expiry_ms, secs_to_millis};
+use anyhow::{Context as _, Result, bail};
+use common::{
+    HashType,
+    block::{Block as LezBlock, BlockHeader},
+    transaction::LeeTransaction,
+};
+use lb_core::mantle::ops::channel::ChannelId;
+use lb_zone_sdk::sequencer::{
+    ChannelUpdate, FinalizedOp, FinalizedTx, InscriptionInfo, SequencerCheckpoint,
+};
+use lee::{AccountId, Actor, BoundaryStep};
+use lee_core::program::PdaSeed;
+use rln_layouts::{Message, config_seed, membership_seed, owner_tree_id};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tracing::warn;
+use tracing::{error, info, warn};
 
-use crate::reader::{fr_from_bytes_le, fr_to_bytes_le, parse_32, short};
+use crate::{http::Shared, publish::inscriptions_of, registry::short};
 
-/// `MAX_BLOCK_RANGE_LEN` of the LEZ Sequencer: the most blocks one `getBlockRange` returns.
-pub const MAX_BLOCK_RANGE_LEN: u64 = 1024;
-
-/// The program's own name of an event (`SELECTOR_NAME`, what its selector hashes).
-pub fn selector_name(event: &RlnEvent) -> &'static str {
-    match event {
-        RlnEvent::Registered(_) => Registered::SELECTOR_NAME,
-        RlnEvent::Extended(_) => Extended::SELECTOR_NAME,
-        RlnEvent::Slashed(_) => Slashed::SELECTOR_NAME,
-        RlnEvent::Erased(_) => Erased::SELECTOR_NAME,
-    }
+/// One message of the registration program with the LEZ transaction that carried it and the
+/// actor it was sent to (`RootCall.to`, `MessageEnvelope.to`: the registry owner's account for
+/// an `Initialize`, whose tree id is the owner's under the label; the config or a membership
+/// PDA otherwise).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegistryMessage {
+    pub tx_hash: HashType,
+    pub to: Actor,
+    pub message: Message,
 }
 
-/// One event of the registration program with the LEZ transaction that emitted it (its hash,
-/// what the LEZ Sequencer's `getTransaction` takes).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProgramEvent {
-    pub tx_hash: [u8; 32],
-    pub event: RlnEvent,
-}
-
-impl ProgramEvent {
-    /// For logs: `Registered(tx ab12cd34..)`.
+impl RegistryMessage {
+    /// For logs: `Register(id ab12cd34.., tx 0123abcd..)`.
     pub fn describe(&self) -> String {
         format!(
-            "{}(tx {})",
-            selector_name(&self.event),
-            short(&self.tx_hash)
+            "{}({}tx {})",
+            variant_name(&self.message),
+            id_commitment_of(&self.message)
+                .map(|id| format!("id {}, ", short(id)))
+                .unwrap_or_default(),
+            short(&self.tx_hash.0)
         )
     }
 }
 
-/// An event without its transaction (tests): the hash is zero.
-impl From<RlnEvent> for ProgramEvent {
-    fn from(event: RlnEvent) -> Self {
+/// A message of the tests' registry without its transaction: the hash is zero, the receiver
+/// the actor the program expects.
+#[cfg(test)]
+impl From<Message> for RegistryMessage {
+    fn from(message: Message) -> Self {
         Self {
-            tx_hash: [0; 32],
-            event,
+            tx_hash: HashType([0; 32]),
+            to: test_blocks::receiver(&message),
+            message,
         }
     }
 }
 
-/// The events of a block for one log line: `Registered(tx ab12cd34..), Slashed(tx ..)`.
-pub fn describe_events(events: &[ProgramEvent]) -> String {
-    events
+/// The program's own name of a message.
+pub fn variant_name(message: &Message) -> &'static str {
+    match message {
+        Message::Initialize { .. } => "Initialize",
+        Message::InitializeMerkleTree { .. } => "InitializeMerkleTree",
+        Message::Register { .. } => "Register",
+        Message::Slash { .. } => "Slash",
+        Message::Extend { .. } => "Extend",
+        Message::Erase { .. } => "Erase",
+        Message::InitMembership { .. } => "InitMembership",
+        Message::Release { .. } => "Release",
+        Message::ChargeRenewal { .. } => "ChargeRenewal",
+    }
+}
+
+/// The identity commitment a message is about, when it is about one.
+pub fn id_commitment_of(message: &Message) -> Option<&[u8; 32]> {
+    match message {
+        Message::Register { id_commitment, .. }
+        | Message::Slash { id_commitment, .. }
+        | Message::Extend { id_commitment, .. }
+        | Message::Erase { id_commitment, .. }
+        | Message::Release { id_commitment, .. }
+        | Message::ChargeRenewal { id_commitment, .. } => Some(id_commitment),
+        Message::InitMembership { state, .. } => Some(&state.id_commitment),
+        Message::Initialize { .. } | Message::InitializeMerkleTree { .. } => None,
+    }
+}
+
+/// The messages of a block for one log line.
+pub fn describe_messages(messages: &[RegistryMessage]) -> String {
+    messages
         .iter()
-        .map(ProgramEvent::describe)
+        .map(RegistryMessage::describe)
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// A LEZ block as a reader sees it: LEZ's own header (id, hashes, the LEZ clock in ms), with
-/// the registration program's events (its `rln_layouts::events` types, RFC "LEZ Requirements /
-/// Events") in transaction order, each with the transaction that emitted it; the events of any
-/// other `tree_id` the program serves are dropped.
+/// A LEZ block as the zone keeps it: LEZ's own header (id, hashes, the LEZ clock in ms), the
+/// registry's messages of its successful transactions in transaction order, and how many
+/// inconsistencies the decoder met in it (counted, never fatal).
 #[derive(Debug, Clone)]
 pub struct Block {
     pub header: BlockHeader,
-    pub events: Vec<ProgramEvent>,
-    /// Privacy-preserving transactions with a public effect under the registration program.
-    /// They carry no instruction and emit no event, so each changed the registry without this
-    /// reader seeing what; the ones under other programs are not counted.
-    pub private_transaction_count: u32,
-}
-
-/// A block as `lez_view.json` keeps the adopted ones: the header fields and the events in the
-/// program's own wire form (`selector`, `data`) with their transaction hash, hex.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StoredBlock {
-    block_id: u64,
-    prev_block_hash: String,
-    hash: String,
-    timestamp: u64,
-    events: Vec<StoredEvent>,
-    private_transaction_count: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StoredEvent {
-    tx_hash: String,
-    selector: String,
-    data: String,
+    pub messages: Vec<RegistryMessage>,
+    pub inconsistencies: u64,
 }
 
 impl Block {
-    pub fn to_stored(&self) -> StoredBlock {
-        StoredBlock {
-            block_id: self.block_id(),
-            prev_block_hash: hex::encode(self.prev_block_hash()),
-            hash: hex::encode(self.hash()),
-            timestamp: self.timestamp_ms(),
-            events: self
-                .events
-                .iter()
-                .map(|event| {
-                    let (selector, data) = event.event.encode();
-                    StoredEvent {
-                        tx_hash: hex::encode(event.tx_hash),
-                        selector: hex::encode(selector),
-                        data: hex::encode(data),
-                    }
-                })
-                .collect(),
-            private_transaction_count: self.private_transaction_count,
-        }
-    }
-
-    pub fn from_stored(stored: &StoredBlock) -> Result<Self> {
-        let events = stored
-            .events
-            .iter()
-            .map(|stored| {
-                let selector: [u8; 8] = hex::decode(&stored.selector)
-                    .ok()
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or_else(|| anyhow!("stored event selector"))?;
-                let data = hex::decode(&stored.data).context("stored event data")?;
-                let event = RlnEvent::decode(selector, &data)
-                    .ok_or_else(|| anyhow!("stored event with an unknown selector"))?
-                    .context("stored event")?;
-                Ok(ProgramEvent {
-                    tx_hash: parse_32(&stored.tx_hash, "stored event tx_hash")?,
-                    event,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            header: BlockHeader {
-                block_id: stored.block_id,
-                prev_block_hash: common::HashType(parse_32(
-                    &stored.prev_block_hash,
-                    "stored block prev_block_hash",
-                )?),
-                hash: common::HashType(parse_32(&stored.hash, "stored block hash")?),
-                timestamp: stored.timestamp,
-            },
-            events,
-            private_transaction_count: stored.private_transaction_count,
-        })
-    }
-
     pub fn block_id(&self) -> u64 {
         self.header.block_id
     }
@@ -175,627 +128,717 @@ impl Block {
     pub fn timestamp_ms(&self) -> u64 {
         self.header.timestamp
     }
-}
 
-/// The LEZ Sequencer's JSON-RPC (`getBlockRange`, at most 1024 blocks per call) and the
-/// decoder of LEZ blocks wherever they come from. The RPC serves no events, so the events are
-/// derived from the program's transactions instead: a block holds the transactions it
-/// executed, so every `Register` to the program is a `Registered`, every `Slash` a `Slashed`
-/// of `poseidon(identity_secret)`, and so on.
-pub struct LezSequencer {
-    client: reqwest::Client,
-    url: String,
-    program: AccountId,
-    /// The registry followed; the program's transactions for another `tree_id` are dropped.
-    tree_id: [u8; 32],
-}
+    pub fn to_stored(&self) -> StoredBlock {
+        StoredBlock {
+            block_id: self.block_id(),
+            prev_block_hash: self.header.prev_block_hash,
+            hash: self.header.hash,
+            timestamp: self.timestamp_ms(),
+            messages: self.messages.clone(),
+            inconsistencies: self.inconsistencies,
+        }
+    }
 
-impl LezSequencer {
-    pub fn new(url: String, program_account_id: [u8; 32], tree_id: [u8; 32]) -> Self {
+    pub fn from_stored(stored: &StoredBlock) -> Self {
         Self {
-            client: reqwest::Client::new(),
-            url,
-            program: AccountId::new(program_account_id),
+            header: BlockHeader {
+                block_id: stored.block_id,
+                prev_block_hash: stored.prev_block_hash,
+                hash: stored.hash,
+                timestamp: stored.timestamp,
+            },
+            messages: stored.messages.clone(),
+            inconsistencies: stored.inconsistencies,
+        }
+    }
+}
+
+/// A block as `lez.json` keeps the adopted ones: the header fields and the registry's messages
+/// in the program's own layout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredBlock {
+    block_id: u64,
+    prev_block_hash: HashType,
+    hash: HashType,
+    timestamp: u64,
+    messages: Vec<RegistryMessage>,
+    #[serde(default)]
+    inconsistencies: u64,
+}
+
+/// The account id of a public PDA of `program` under `seed`.
+pub fn pda(program: &AccountId, seed: [u8; 32]) -> AccountId {
+    AccountId::for_public_pda(program, &PdaSeed::new(seed))
+}
+
+/// LEZ's borsh `Block`, its header hash checked against its contents (the receipts included).
+pub fn decode_block(payload: &[u8]) -> Result<LezBlock> {
+    let block: LezBlock = borsh::from_slice(payload).context("not a LEZ block")?;
+    if block.recompute_hash() != block.header.hash {
+        bail!(
+            "LEZ block {}: the header hash is not the hash of its contents",
+            block.header.block_id
+        );
+    }
+    Ok(block)
+}
+
+/// The root call and the private-to-public deliveries of a transaction: every message a
+/// transaction submits to a public actor.
+fn calls(tx: &LeeTransaction) -> Vec<(Actor, &[u8])> {
+    match tx {
+        LeeTransaction::Public(_) => tx.public_call().into_iter().collect(),
+        LeeTransaction::PrivacyPreserving(tx) => {
+            let execution = &tx.message().execution;
+            execution
+                .public_root
+                .iter()
+                .map(|root| (root.to, root.message.as_slice()))
+                .chain(execution.boundary.iter().filter_map(|step| match step {
+                    BoundaryStep::PrivateToPublic(delivery) => {
+                        Some((delivery.envelope.to, delivery.envelope.message.as_slice()))
+                    }
+                    _ => None,
+                }))
+                .collect()
+        }
+    }
+}
+
+/// Whether the transaction declares an actor of `program`.
+fn names_program(tx: &LeeTransaction, program: &AccountId) -> bool {
+    let actors = match tx {
+        LeeTransaction::Public(tx) => &tx.message().public_context.actors,
+        LeeTransaction::PrivacyPreserving(tx) => &tx.message().public_context.actors,
+    };
+    actors
+        .keys()
+        .any(|actor| actor.program_account_id == *program)
+}
+
+/// What one call to the registration program is.
+enum Call {
+    /// A message of the mirrored registry.
+    Ours(Message),
+    /// A message of another registry the program serves.
+    Other,
+    /// A successful call the program could not have accepted as it reads here.
+    Inconsistent(String),
+}
+
+/// Classify a call to `registration`: decode the message, find the registry it is for by the
+/// config PDA of its `tree_id` (the owner and the label for an `Initialize`), and check the
+/// receiver is the actor the program expects for it.
+fn classify(to: &Actor, bytes: &[u8], registration: &AccountId, config: &AccountId) -> Call {
+    let message: Message = match borsh::from_slice(bytes) {
+        Ok(message) => message,
+        Err(e) => {
+            return Call::Inconsistent(format!(
+                "not a message of the registration program ({} bytes): {e}",
+                bytes.len()
+            ));
+        }
+    };
+    let ours = |tree_id: &[u8; 32]| pda(registration, config_seed(tree_id)) == *config;
+    match &message {
+        Message::Initialize { tree_label, .. } => {
+            let tree_id = owner_tree_id(to.account_id.value(), tree_label);
+            if ours(&tree_id) {
+                Call::Ours(message)
+            } else {
+                Call::Other
+            }
+        }
+        Message::InitializeMerkleTree { tree_id } | Message::Register { tree_id, .. } => {
+            match (ours(tree_id), to.account_id == *config) {
+                (true, true) => Call::Ours(message),
+                (false, false) => Call::Other,
+                (true, false) => Call::Inconsistent(format!(
+                    "{} for the registry sent to {}, not to its config {config}",
+                    variant_name(&message),
+                    to.account_id
+                )),
+                (false, true) => Call::Inconsistent(format!(
+                    "{} to the config carries another tree_id {}",
+                    variant_name(&message),
+                    hex::encode(tree_id)
+                )),
+            }
+        }
+        Message::Slash {
             tree_id,
+            id_commitment,
+            ..
         }
-    }
-
-    async fn rpc<T: for<'de> Deserialize<'de>>(&self, method: &str, params: Value) -> Result<T> {
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let response: Value = self
-            .client
-            .post(&self.url)
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("{method}: request to {}", self.url))?
-            .json()
-            .await
-            .with_context(|| format!("{method}: response is not JSON"))?;
-        if let Some(error) = response.get("error") {
-            bail!("{method}: {error}");
+        | Message::Extend {
+            tree_id,
+            id_commitment,
+            ..
         }
-        let result = response
-            .get("result")
-            .cloned()
-            .ok_or_else(|| anyhow!("{method}: no result"))?;
-        serde_json::from_value(result).with_context(|| format!("{method}: unexpected result"))
-    }
-
-    /// Short name for logs.
-    pub fn describe(&self) -> String {
-        format!(
-            "LEZ Sequencer {} (events derived from the program's transactions), program {}",
-            self.url,
-            hex::encode(borsh::to_vec(&self.program).expect("an account id serializes"))
-        )
-    }
-
-    /// The newest block the LEZ Sequencer holds (`getLastBlockId`): produced, on Bedrock or
-    /// not.
-    pub async fn last_block_id(&self) -> Result<u64> {
-        self.rpc("getLastBlockId", json!([])).await
-    }
-
-    /// The blocks `from..=to`, in order, with the program's events of each.
-    ///
-    /// A call asks for up to `MAX_BLOCK_RANGE_LEN` blocks; when the sequencer refuses the answer
-    /// as too big (its 10 MiB response cap, code `-32008`, blocks with many transactions)
-    /// the range is halved and asked again, down to one block.
-    pub async fn blocks(&self, from: u64, to: u64) -> Result<Vec<Block>> {
-        let mut blocks = vec![];
-        let mut start = from;
-        let mut range = MAX_BLOCK_RANGE_LEN;
-        while start <= to {
-            let end = to.min(start + range - 1);
-            let encoded: Vec<String> = match self.rpc("getBlockRange", json!([start, end])).await {
-                Ok(encoded) => encoded,
-                Err(e) if end > start && e.to_string().contains("\"code\":-32008") => {
-                    // Halve what was asked, not the cap: a short tail is not asked again whole.
-                    range = (end - start).div_ceil(2);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            if encoded.len() as u64 != end - start + 1 {
-                bail!(
-                    "getBlockRange {start}..{end} returned {} blocks",
-                    encoded.len()
-                );
+        | Message::Erase {
+            tree_id,
+            id_commitment,
+            ..
+        } => {
+            if !ours(tree_id) {
+                return Call::Other;
             }
-            for text in &encoded {
-                let bytes = BASE64.decode(text).context("block is not base64")?;
-                blocks.push(self.decode_block(&bytes)?);
+            let expected = pda(registration, membership_seed(tree_id, id_commitment));
+            if to.account_id == expected {
+                Call::Ours(message)
+            } else {
+                Call::Inconsistent(format!(
+                    "{} for id {} sent to {}, not to its membership {expected}",
+                    variant_name(&message),
+                    short(id_commitment),
+                    to.account_id
+                ))
             }
-            start = end + 1;
         }
-        Ok(blocks)
+        Message::InitMembership { tree_id, .. }
+        | Message::Release { tree_id, .. }
+        | Message::ChargeRenewal { tree_id, .. } => {
+            if ours(tree_id) {
+                Call::Inconsistent(format!(
+                    "internal message {} submitted by a transaction",
+                    variant_name(&message)
+                ))
+            } else {
+                Call::Other
+            }
+        }
     }
+}
 
-    /// LEZ's borsh `Block`, its hash checked, with the program's events of its transactions.
-    pub fn decode_block(&self, bytes: &[u8]) -> Result<Block> {
-        let block: LezBlock = borsh::from_slice(bytes).context("not a LEZ block")?;
-        let block_id = block.header.block_id;
-        if block.recompute_hash() != block.header.hash {
-            bail!("LEZ block {block_id}: the header hash is not the hash of its contents");
+/// The registry's messages of a block's successful transactions, in transaction order, and how
+/// many inconsistencies the block holds: a successful call the program could not have accepted
+/// (`error!`, counted, skipped) or a successful transaction naming an actor of the program that
+/// yields no decodable message. A reverted transaction is skipped and said with its gas.
+pub fn registry_messages(
+    block: &LezBlock,
+    registration: &AccountId,
+    config: &AccountId,
+) -> (Vec<RegistryMessage>, u64) {
+    let block_id = block.header.block_id;
+    let mut messages = vec![];
+    let mut inconsistencies = 0;
+    for (position, tx) in block.body.transactions.iter().enumerate() {
+        let calls: Vec<_> = calls(tx)
+            .into_iter()
+            .filter(|(to, _)| to.program_account_id == *registration)
+            .collect();
+        let names = names_program(tx, registration);
+        if calls.is_empty() && !names {
+            continue;
         }
-        let mut events = vec![];
-        let mut private_transaction_count = 0;
-        for (tx_index, tx) in block.body.transactions.iter().enumerate() {
-            match tx {
-                LeeTransaction::Public(tx) => {
-                    if tx.message.program_account_id != self.program {
-                        continue;
-                    }
-                    match self.decode_instruction(&tx.message.instruction_data) {
-                        Ok(Some(event)) => events.push(ProgramEvent {
-                            tx_hash: tx.hash(),
-                            event,
-                        }),
-                        Ok(None) => {}
-                        // The tree is then wrong until a restart with `--rebuild-tree`.
-                        Err(e) => warn!(
-                            "LEZ block {block_id} tx {tx_index}: transaction to the program \
-                             skipped ({} bytes): {e}; instruction {}",
-                            tx.message.instruction_data.len(),
-                            hex::encode(&tx.message.instruction_data)
-                        ),
-                    }
+        let tx_hash = tx.hash();
+        if block.body.is_reverted(position) {
+            let gas_exec = block
+                .body
+                .receipts
+                .get(position)
+                .map_or(0, |receipt| receipt.fee.gas_exec);
+            info!(
+                "LEZ block {block_id} tx {tx_hash}: reverted by the program (gas_exec \
+                 {gas_exec}); nothing applied"
+            );
+            continue;
+        }
+        let mut decoded = 0;
+        let mut inconsistent_here = false;
+        for (to, bytes) in calls {
+            match classify(&to, bytes, registration, config) {
+                Call::Ours(message) => {
+                    decoded += 1;
+                    messages.push(RegistryMessage {
+                        tx_hash,
+                        to,
+                        message,
+                    });
                 }
-                LeeTransaction::PrivacyPreserving(tx) => {
-                    let touches_program = tx
-                        .message
-                        .public_actions
-                        .iter()
-                        .flat_map(|action| &action.effects)
-                        .any(|effect| effect.program_account_id == self.program);
-                    private_transaction_count += u32::from(touches_program);
+                Call::Other => decoded += 1,
+                Call::Inconsistent(why) => {
+                    inconsistencies += 1;
+                    inconsistent_here = true;
+                    error!("LEZ block {block_id} tx {tx_hash}: {why}; skipped");
                 }
             }
         }
-        Ok(Block {
-            header: block.header,
-            events,
-            private_transaction_count,
-        })
-    }
-
-    /// Decode the program's `Instruction` with the program's own layouts crate and build
-    /// the event the program emits for it, in its `events` module's types (`RlnEvent`):
-    /// `Registered` with the expiry at the end of the grace period (`now + active + grace`),
-    /// `Extended` with the expiry the instruction claims, `Slashed` (`poseidon(identity_secret)`
-    /// must be the `id_commitment`), `Erased`; `Initialize` emits none. Every value a handler needs
-    /// travels in the instruction as a claim the chain asserts. An instruction for another
-    /// registry (`tree_id`) is dropped.
-    fn decode_instruction(&self, data: &[u8]) -> Result<Option<RlnEvent>> {
-        let instruction: Instruction =
-            borsh::from_slice(data).context("not an instruction of the program")?;
-        let tree_id = match &instruction {
-            Instruction::Initialize { tree_id, .. }
-            | Instruction::Register { tree_id, .. }
-            | Instruction::Slash { tree_id, .. }
-            | Instruction::Extend { tree_id, .. }
-            | Instruction::Erase { tree_id, .. } => *tree_id,
-        };
-        if tree_id != self.tree_id {
-            return Ok(None);
+        if decoded == 0 && names && !inconsistent_here {
+            inconsistencies += 1;
+            error!(
+                "LEZ block {block_id} tx {tx_hash}: names an actor of the registration program \
+                 but carries no message to it; skipped"
+            );
         }
-        Ok(Some(match instruction {
-            Instruction::Initialize { .. } => return Ok(None),
-            Instruction::Register {
-                id_commitment,
-                rate_limit,
-                now_ms,
-                active_duration_sec,
-                grace_period_duration_sec,
-                leaf_index,
-                ..
-            } => {
-                let grace_start_ms = now_ms.saturating_add(secs_to_millis(active_duration_sec));
-                RlnEvent::Registered(Registered {
-                    tree_id,
-                    id_commitment,
-                    rate_limit,
-                    expiry_timestamp_ms: expiry_ms(
-                        grace_start_ms,
-                        secs_to_millis(grace_period_duration_sec),
-                    ),
-                    leaf_index,
-                })
-            }
-            Instruction::Slash {
-                id_commitment,
-                identity_secret,
-                ..
-            } => {
-                let secret = fr_from_bytes_le(&identity_secret).context("identity_secret")?;
-                let derived = fr_to_bytes_le(&Hasher::<PoseidonHash>::hash_single(secret));
-                if derived != id_commitment {
-                    bail!(
-                        "Slash: poseidon(identity_secret) {} is not the id_commitment {}",
-                        hex::encode(derived),
-                        hex::encode(id_commitment)
+    }
+    (messages, inconsistencies)
+}
+
+/// A LEZ channel payload as the zone keeps it: decoded, hash-checked, the registry's messages
+/// read.
+pub fn read_block(payload: &[u8], registration: &AccountId, config: &AccountId) -> Result<Block> {
+    let block = decode_block(payload)?;
+    let (messages, inconsistencies) = registry_messages(&block, registration, config);
+    Ok(Block {
+        header: block.header,
+        messages,
+        inconsistencies,
+    })
+}
+
+/// One `BlocksProcessed` block of the Zone SDK on the LEZ channel: adopted LEZ blocks onto
+/// the head, a Bedrock reorg replays the head over the canonical lineage, finalized LEZ blocks
+/// onto the final tier, then the SDK checkpoint is kept and the state saved. The checkpoint is
+/// taken last, so a block the final tier refuses (fatal) never leaves a checkpoint ahead of the
+/// tier on disk. The messages of an adopted block are logged whenever the SDK reports it, those
+/// of a finalized block when the final tier first sees it. Every entry of the channel update is
+/// read, a LEZ block bundled in a config or custom transaction (LEZ's genesis) included.
+pub fn on_lez_blocks_processed(
+    state: &Shared,
+    lez_channel_id: ChannelId,
+    registration: &AccountId,
+    config: &AccountId,
+    checkpoint: &SequencerCheckpoint,
+    channel_update: &ChannelUpdate,
+    finalized: &[FinalizedTx],
+) -> Result<()> {
+    let decode = |info: &InscriptionInfo| match read_block(&info.payload, registration, config) {
+        Ok(block) => Some(block),
+        Err(e) => {
+            warn!(
+                "LEZ channel entry msg {} is not a LEZ block: {e}",
+                short(&info.this_msg.into())
+            );
+            None
+        }
+    };
+    let mut state = state.write().expect("state lock");
+    match channel_update {
+        ChannelUpdate::Extension { adopted } => {
+            for block in adopted
+                .iter()
+                .flat_map(|tx| inscriptions_of(tx, lez_channel_id))
+                .filter_map(|info| decode(&info))
+            {
+                if !block.messages.is_empty() {
+                    info!(
+                        "LEZ block {} adopted on Bedrock: {}",
+                        block.block_id(),
+                        describe_messages(&block.messages)
                     );
                 }
-                RlnEvent::Slashed(Slashed {
-                    tree_id,
-                    id_commitment,
-                })
+                if let Err(e) = state.apply_lez_adopted(&block) {
+                    warn!("{e}");
+                }
             }
-            Instruction::Extend {
-                id_commitment,
-                expiry_timestamp_ms,
-                ..
-            } => RlnEvent::Extended(Extended {
-                tree_id,
-                id_commitment,
-                expiry_timestamp_ms,
-            }),
-            Instruction::Erase { id_commitment, .. } => RlnEvent::Erased(Erased {
-                tree_id,
-                id_commitment,
-            }),
-        }))
+        }
+        ChannelUpdate::Conflict { .. } => {
+            let canonical: Vec<Block> = channel_update
+                .canonical_chain()
+                .into_iter()
+                .flatten()
+                .flat_map(|tx| inscriptions_of(tx, lez_channel_id))
+                .filter_map(|info| decode(&info))
+                .collect();
+            state.apply_lez_conflict();
+            for block in &canonical {
+                if let Err(e) = state.apply_lez_adopted(block) {
+                    warn!("{e}");
+                    break;
+                }
+            }
+            info!(
+                "LEZ channel reorg on Bedrock: the head is the final tier replayed over the \
+                 canonical lineage again, at LEZ block {}",
+                state.head().lez_block_id
+            );
+        }
     }
+    for tx in finalized {
+        for op in &tx.ops {
+            let FinalizedOp::Inscription(info) = op else {
+                continue;
+            };
+            let Some(block) = decode(info) else { continue };
+            if !block.messages.is_empty()
+                && state.lez.final_registry().lez_block_id < block.block_id()
+            {
+                info!(
+                    "LEZ block {} finalized on Bedrock: {}",
+                    block.block_id(),
+                    describe_messages(&block.messages)
+                );
+            }
+            state.apply_lez_finalized(&block)?;
+        }
+    }
+    state.set_lez_checkpoint(serde_json::to_value(checkpoint)?);
+    state.save()
 }
 
-/// LEZ blocks for the tests of other modules: a chain of empty blocks in LEZ's own borsh.
+/// LEZ blocks for the tests of other modules, built with LEZ's own types.
 #[cfg(test)]
 pub(crate) mod test_blocks {
+    use std::collections::BTreeMap;
+
     use common::{
         HashType,
-        block::{BedrockStatus, Block as LezBlock, BlockBody, BlockHeader, HashableBlockData},
+        block::{Block as LezBlock, HashableBlockData, TransactionReceipt},
+        transaction::LeeTransaction,
     };
+    use lee::{AccountId, Actor, Authority, PublicTransaction, public_transaction::WitnessSet};
+    use rln_layouts::{Message, label_seed, owner_tree_id};
 
-    /// Block `block_id` of a chain of empty blocks from block 1 (prev hash zero), each hash
-    /// computed as LEZ does; `tampered` gives block `block_id` another timestamp, so the block
-    /// after it no longer chains on it.
-    pub(crate) fn chained_block(block_id: u64, tampered: bool) -> Vec<u8> {
-        let mut prev = HashType([0; 32]);
-        for id in 1..block_id {
-            prev = HashableBlockData {
-                block_id: id,
-                prev_block_hash: prev,
-                timestamp: 1_000 * id,
-                transactions: vec![],
-            }
-            .compute_hash();
+    use super::pda;
+
+    /// The registration program of the tests, and the owner of the registry.
+    pub(crate) const REGISTRATION: AccountId = AccountId::new([1; 32]);
+    pub(crate) const OWNER: AccountId = AccountId::new([6; 32]);
+
+    pub(crate) fn tree_id() -> [u8; 32] {
+        owner_tree_id(OWNER.value(), &label_seed("relay"))
+    }
+
+    pub(crate) fn config_account() -> AccountId {
+        pda(&REGISTRATION, rln_layouts::config_seed(&tree_id()))
+    }
+
+    /// The `Initialize` of the registry: 2 s active, 1 s grace, rates 1..=1000.
+    pub(crate) fn initialize() -> Message {
+        Message::Initialize {
+            merkle_program_id: [2; 32],
+            tree_label: label_seed("relay"),
+            price_per_unit: 10_000,
+            treasury_account_id: [3; 32],
+            max_total_rate_limit: 1_000_000,
+            active_duration_for_new_memberships_sec: 2,
+            grace_period_duration_for_new_memberships_sec: 1,
+            min_rate_limit: 1,
+            max_rate_limit: 1_000,
         }
-        let timestamp = 1_000 * block_id + u64::from(tampered);
-        let data = HashableBlockData {
+    }
+
+    /// The actor a message of the registry is sent to, as the program expects it.
+    pub(crate) fn receiver(message: &Message) -> Actor {
+        let tree_id = tree_id();
+        let account = match message {
+            Message::Initialize { .. } => OWNER,
+            Message::Slash { id_commitment, .. }
+            | Message::Extend { id_commitment, .. }
+            | Message::Erase { id_commitment, .. } => pda(
+                &REGISTRATION,
+                rln_layouts::membership_seed(&tree_id, id_commitment),
+            ),
+            _ => config_account(),
+        };
+        Actor::new(account, REGISTRATION)
+    }
+
+    /// A public transaction submitting `message` to `to` (an empty witness set: the decoder
+    /// reads receipts, not signatures).
+    pub(crate) fn public_tx(to: Actor, message: &[u8]) -> LeeTransaction {
+        let tx_message = lee::public_transaction::Message::new_preserialized(
+            to,
+            message.to_vec(),
+            [(to, Authority::None)],
+            BTreeMap::new(),
+            None,
+        );
+        LeeTransaction::Public(PublicTransaction::new(
+            tx_message,
+            WitnessSet::from_raw_parts(vec![]),
+        ))
+    }
+
+    /// A public transaction of the registry: `message` to the actor the program expects.
+    pub(crate) fn registry_tx(message: &Message) -> LeeTransaction {
+        public_tx(receiver(message), &borsh::to_vec(message).unwrap())
+    }
+
+    /// A receipt: applied, or reverted and charged.
+    pub(crate) fn receipt(success: bool) -> TransactionReceipt {
+        TransactionReceipt {
+            success,
+            ..TransactionReceipt::EXEMPT
+        }
+    }
+
+    /// A LEZ block in LEZ's own types, its hash computed as LEZ does, chaining on `prev`.
+    pub(crate) fn lez_block(
+        block_id: u64,
+        prev: HashType,
+        timestamp: u64,
+        transactions: Vec<LeeTransaction>,
+        receipts: Vec<TransactionReceipt>,
+    ) -> LezBlock {
+        HashableBlockData {
             block_id,
             prev_block_hash: prev,
             timestamp,
-            transactions: vec![],
-        };
-        let block = LezBlock {
-            header: BlockHeader {
-                block_id,
-                prev_block_hash: prev,
-                hash: data.compute_hash(),
-                timestamp,
-            },
-            body: BlockBody {
-                transactions: vec![],
-            },
-            bedrock_status: BedrockStatus::Pending,
-        };
-        borsh::to_vec(&block).unwrap()
+            transactions,
+            receipts,
+        }
+        .into_pending_block()
     }
 }
 
 #[cfg(test)]
 mod test {
-    use common::{
-        HashType,
-        block::{BedrockStatus, BlockBody, HashableBlockData},
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use common::{HashType, block::TransactionReceipt};
+    use lee::{
+        Actor, Authority, Delivery, MessageEnvelope, PrivacyPreservingTransaction, RootCall,
+        privacy_preserving_transaction::{WitnessSet, circuit::Proof},
     };
+    use lee_core::{ProvenExecution, execution_state::PublicExecutionContext};
+    use rln::prelude::{Fr, IdentityKeys, PoseidonHash};
 
-    use super::*;
+    use super::{
+        test_blocks::{
+            REGISTRATION, config_account, initialize, lez_block, public_tx, receipt, receiver,
+            registry_tx, tree_id,
+        },
+        *,
+    };
+    use crate::registry::{Registry, fr_to_bytes_le};
 
-    const PROGRAM: [u8; 32] = [1; 32];
-    const TREE: [u8; 32] = [7; 32];
-
-    fn lez() -> LezSequencer {
-        LezSequencer::new("http://unused".into(), PROGRAM, TREE)
-    }
-
-    /// A LEZ block in its own borsh, the hash computed as LEZ does; the transactions are
-    /// hand-assembled borsh of `LeeTransaction` (a public one is `0 | program [32] |
-    /// shard_selectors | nonces | instruction_data | fee | witness_set`).
-    fn lez_block(block_id: u64, timestamp: u64, txs: Vec<Vec<u8>>, status: u8) -> Vec<u8> {
-        let transactions: Vec<LeeTransaction> = txs
-            .iter()
-            .map(|bytes| borsh::from_slice(bytes).expect("a LeeTransaction"))
-            .collect();
-        let data = HashableBlockData {
-            block_id,
-            prev_block_hash: HashType([0; 32]),
-            timestamp,
-            transactions: transactions.clone(),
-        };
-        let hash = data.compute_hash();
-        let block = LezBlock {
-            header: BlockHeader {
-                block_id,
-                prev_block_hash: HashType([0; 32]),
-                hash,
-                timestamp,
-            },
-            body: BlockBody { transactions },
-            bedrock_status: match status {
-                0 => BedrockStatus::Pending,
-                1 => BedrockStatus::Safe,
-                _ => BedrockStatus::Finalized,
-            },
-        };
-        borsh::to_vec(&block).unwrap()
-    }
-
-    fn public_tx(to: [u8; 32], data: &[u8]) -> Vec<u8> {
-        let mut b = vec![0u8];
-        b.extend(to);
-        b.extend(0u32.to_le_bytes());
-        b.extend(1u32.to_le_bytes());
-        b.extend(1u128.to_le_bytes());
-        b.extend((data.len() as u32).to_le_bytes());
-        b.extend(data);
-        b.push(0);
-        b.extend(1u32.to_le_bytes());
-        b.extend([3u8; 64]);
-        b.extend(witness_key());
-        b
-    }
-
-    /// A real ed25519 public key: LEE refuses a witness key that is not a valid point.
-    fn witness_key() -> [u8; 32] {
-        lb_key_management_system_service::keys::Ed25519Key::from_bytes(&[7u8; 32])
-            .public_key()
-            .to_bytes()
-    }
-
-    fn bytes(n: u32, fill: u8) -> Vec<u8> {
-        let mut b = n.to_le_bytes().to_vec();
-        b.extend(vec![fill; n as usize]);
-        b
-    }
-
-    /// A privacy-preserving transaction whose one public effect is under `effect_program`.
-    fn private_tx(effect_program: [u8; 32]) -> Vec<u8> {
-        let mut private = vec![1u8];
-        // Message.public_actions: one action with one effect
-        private.extend(1u32.to_le_bytes());
-        private.extend([10u8; 32]);
-        private.extend(1u32.to_le_bytes());
-        private.extend(effect_program);
-        private.extend([12u8; 32]);
-        private.extend(bytes(3, 13));
-        // Message.nonces: one
-        private.extend(1u32.to_le_bytes());
-        private.extend(9u128.to_le_bytes());
-        // Message.private_actions: one
-        private.extend(1u32.to_le_bytes());
-        private.extend([14u8; 96]);
-        private.extend(bytes(5, 15));
-        private.extend(bytes(33, 16));
-        private.push(17);
-        // Message.block_validity_window {Some(7), None}, timestamp_validity_window {None, Some(8)}
-        private.push(1);
-        private.extend(7u64.to_le_bytes());
-        private.push(0);
-        private.push(0);
-        private.push(1);
-        private.extend(8u64.to_le_bytes());
-        // Message.program_image_claims: Disclosed then Undisclosed
-        private.extend(2u32.to_le_bytes());
-        private.push(0);
-        private.extend([18u8; 64]);
-        private.push(1);
-        private.extend([19u8; 32]);
-        // WitnessSet: one signature + key, then the proof
-        private.extend(1u32.to_le_bytes());
-        private.extend([20u8; 64]);
-        private.extend(witness_key());
-        private.extend(bytes(4, 21));
-        private
-    }
-
-    fn register(leaf_index: u64, id: [u8; 32]) -> Vec<u8> {
-        borsh::to_vec(&Instruction::Register {
-            tree_id: TREE,
-            id_commitment: id,
+    fn register(id_commitment: [u8; 32]) -> Message {
+        Message::Register {
+            tree_id: tree_id(),
+            id_commitment,
             rate_limit: 100,
+            payer: [4; 32],
             now_ms: 5_000,
-            price_per_unit: 10_000,
-            active_duration_sec: 2,
-            grace_period_duration_sec: 1,
-            leaf_index,
-        })
-        .unwrap()
+        }
     }
 
+    /// A privacy-preserving transaction delivering `message` to `to` from a private actor, with
+    /// `public_root` as its root call when given.
+    fn private_tx(
+        to: Actor,
+        message: &[u8],
+        public_root: Option<(Actor, Vec<u8>)>,
+    ) -> LeeTransaction {
+        let delivery = Delivery {
+            envelope: MessageEnvelope {
+                from: Actor::new(AccountId::new([9; 32]), AccountId::new([8; 32])),
+                to,
+                message: message.to_vec(),
+            },
+            grants: BTreeSet::new(),
+            pda_seeds: BTreeSet::new(),
+        };
+        LeeTransaction::PrivacyPreserving(PrivacyPreservingTransaction {
+            message: lee::privacy_preserving_transaction::Message {
+                public_context: PublicExecutionContext::new([(to, Authority::None)], []),
+                execution: ProvenExecution {
+                    boundary: vec![
+                        BoundaryStep::PrivateToPublic(delivery),
+                        BoundaryStep::EndPublicSubtree,
+                    ],
+                    async_messages: vec![],
+                    recovery_bindings: vec![],
+                    public_root: public_root.map(|(to, message)| RootCall { to, message }),
+                    private_actions: vec![],
+                    validity: lee_core::program::ValidityWindows::new_unbounded(),
+                    program_image_claims: vec![],
+                    proven_fee: None,
+                },
+                nonces: BTreeMap::new(),
+                fee: None,
+                admission_evidence: vec![],
+            },
+            witness_set: WitnessSet::from_raw_parts(vec![], Proof::from_inner(vec![])),
+        })
+    }
+
+    /// Every entry variant of the registry decodes and is checked against its receiver; a
+    /// message of another registry of the same program is dropped silently; a `Slash` for our
+    /// registry sent to a wrong membership account, an internal variant and an undecodable
+    /// message to the program are inconsistencies; a transaction naming an actor of the program
+    /// without a message to it is one too.
     #[test]
-    fn test_decode_every_instruction() {
-        let lez = lez();
-        let keys = rln::prelude::IdentityKeys::generate::<PoseidonHash, rand::rngs::ThreadRng>(
-            &mut rand::thread_rng(),
-        );
+    fn test_registry_messages_read_every_variant_and_tell_the_registries_apart() {
+        let keys =
+            IdentityKeys::generate::<PoseidonHash, rand::rngs::ThreadRng>(&mut rand::thread_rng());
         let id = fr_to_bytes_le(&keys.id_commitment());
-        let first = lez.decode_instruction(&register(0, id)).unwrap().unwrap();
-        let second = lez.decode_instruction(&register(1, id)).unwrap().unwrap();
-        assert!(matches!(
-            first,
-            RlnEvent::Registered(Registered {
-                tree_id: TREE,
+        let ours = vec![
+            initialize(),
+            Message::InitializeMerkleTree { tree_id: tree_id() },
+            register(id),
+            Message::Extend {
+                tree_id: tree_id(),
+                id_commitment: id,
+                payer: [4; 32],
+                now_ms: 6_000,
+            },
+            Message::Slash {
+                tree_id: tree_id(),
+                id_commitment: id,
+                identity_secret: fr_to_bytes_le(&keys.identity_secret()),
                 leaf_index: 0,
-                rate_limit: 100,
-                // now 5000 + active 2 s + grace 1 s
-                expiry_timestamp_ms: 8_000,
-                ..
-            })
-        ));
-        assert!(matches!(
-            second,
-            RlnEvent::Registered(Registered { leaf_index: 1, .. })
-        ));
-        let init = borsh::to_vec(&Instruction::Initialize {
-            tree_id: TREE,
-            price_per_unit: 0,
-            treasury_account_id: [0; 32],
-            max_total_rate_limit: 0,
-            active_duration_for_new_memberships_sec: 0,
-            grace_period_duration_for_new_memberships_sec: 0,
-        })
-        .unwrap();
-        assert_eq!(lez.decode_instruction(&init).unwrap(), None);
-        let slash = borsh::to_vec(&Instruction::Slash {
-            tree_id: TREE,
+            },
+            Message::Erase {
+                tree_id: tree_id(),
+                id_commitment: id,
+                leaf_index: 0,
+                now_ms: 7_000,
+            },
+        ];
+        let other_tree = [9; 32];
+        let other = Message::Register {
+            tree_id: other_tree,
             id_commitment: id,
-            identity_secret: fr_to_bytes_le(&keys.identity_secret()),
-            rate_limit: 100,
-        })
-        .unwrap();
-        assert_eq!(
-            lez.decode_instruction(&slash).unwrap(),
-            Some(RlnEvent::Slashed(Slashed {
-                tree_id: TREE,
-                id_commitment: id
-            }))
-        );
-        let wrong_secret = borsh::to_vec(&Instruction::Slash {
-            tree_id: TREE,
+            rate_limit: 20,
+            payer: [4; 32],
+            now_ms: 5_000,
+        };
+        let other_config = pda(&REGISTRATION, config_seed(&other_tree));
+        let wrong_receiver = Message::Slash {
+            tree_id: tree_id(),
             id_commitment: id,
-            identity_secret: fr_to_bytes_le(&rln::prelude::Fr::from(3u64)),
+            identity_secret: [0; 32],
+            leaf_index: 0,
+        };
+        let internal = Message::Release {
+            tree_id: tree_id(),
+            id_commitment: id,
             rate_limit: 100,
-        })
-        .unwrap();
-        assert!(lez.decode_instruction(&wrong_secret).is_err());
-        let extend = borsh::to_vec(&Instruction::Extend {
-            tree_id: TREE,
-            id_commitment: [8; 32],
-            now_ms: 5_000,
-            price_per_unit: 10_000,
-            rate_limit: 100,
-            expiry_timestamp_ms: 9_000,
-        })
-        .unwrap();
+            leaf_index: 0,
+            leaf: [0; 32],
+        };
+        let mut transactions: Vec<LeeTransaction> = ours.iter().map(registry_tx).collect();
+        transactions.push(public_tx(
+            Actor::new(other_config, REGISTRATION),
+            &borsh::to_vec(&other).unwrap(),
+        ));
+        transactions.push(public_tx(
+            Actor::new(config_account(), REGISTRATION),
+            &borsh::to_vec(&wrong_receiver).unwrap(),
+        ));
+        transactions.push(registry_tx(&internal));
+        transactions.push(public_tx(
+            Actor::new(config_account(), REGISTRATION),
+            &[9, 9, 9],
+        ));
+        transactions.push(public_tx(
+            Actor::new(AccountId::new([5; 32]), AccountId::new([7; 32])),
+            b"another program",
+        ));
+        let receipts = transactions.iter().map(|_| receipt(true)).collect();
+        let block = lez_block(3, HashType([0; 32]), 2_345, transactions, receipts);
+        let (messages, inconsistencies) =
+            registry_messages(&block, &REGISTRATION, &config_account());
         assert_eq!(
-            lez.decode_instruction(&extend).unwrap(),
-            Some(RlnEvent::Extended(Extended {
-                tree_id: TREE,
-                id_commitment: [8; 32],
-                expiry_timestamp_ms: 9_000,
-            }))
+            messages
+                .iter()
+                .map(|m| m.message.clone())
+                .collect::<Vec<_>>(),
+            ours
         );
-        let erase = borsh::to_vec(&Instruction::Erase {
-            tree_id: TREE,
-            id_commitment: [8; 32],
-            rate_limit: 100,
-            now_ms: 5_000,
-        })
-        .unwrap();
+        assert!(messages.iter().all(|m| m.tx_hash != HashType([0; 32])));
+        assert_eq!(inconsistencies, 3);
+        // An actor of the program named by a transaction that sends it nothing.
+        let names_only = {
+            let config = Actor::new(config_account(), REGISTRATION);
+            let message = lee::public_transaction::Message::new_preserialized(
+                Actor::new(AccountId::new([5; 32]), AccountId::new([7; 32])),
+                vec![1],
+                [(config, Authority::None)],
+                BTreeMap::new(),
+                None,
+            );
+            LeeTransaction::Public(lee::PublicTransaction::new(
+                message,
+                lee::public_transaction::WitnessSet::from_raw_parts(vec![]),
+            ))
+        };
+        let block = lez_block(
+            4,
+            HashType([0; 32]),
+            2_345,
+            vec![names_only],
+            vec![receipt(true)],
+        );
         assert_eq!(
-            lez.decode_instruction(&erase).unwrap(),
-            Some(RlnEvent::Erased(Erased {
-                tree_id: TREE,
-                id_commitment: [8; 32],
-            }))
+            registry_messages(&block, &REGISTRATION, &config_account()),
+            (vec![], 1)
         );
-        // Another registry of the same program: no event.
-        let other = borsh::to_vec(&Instruction::Erase {
-            tree_id: [9; 32],
-            id_commitment: [8; 32],
-            rate_limit: 100,
-            now_ms: 5_000,
-        })
-        .unwrap();
-        assert_eq!(lez.decode_instruction(&other).unwrap(), None);
     }
 
-    /// A block with a transaction to another program, a privacy-preserving one under another
-    /// program, one under ours (counted) and a `Register` to ours (an event); an undecodable
-    /// instruction to ours is skipped and the block still reads.
+    /// A block with a reverted `Register` (skipped, no inconsistency), a `Register` delivered by
+    /// a private transaction, one as a private transaction's public root and a public one; the
+    /// trailing transactions without a receipt count as applied; a block whose header hash is
+    /// not its contents' is refused.
     #[test]
-    fn test_decode_block_derives_events_counts_private_transactions_and_checks_the_hash() {
-        let lez = lez();
-        let mut erase_with_a_tag_not_known = vec![9u8];
-        erase_with_a_tag_not_known.extend([7u8; 32]);
-        erase_with_a_tag_not_known.extend([8u8; 32]);
-        let bytes = lez_block(
-            43,
-            2_345,
-            vec![
-                public_tx([4u8; 32], b"other program"),
-                private_tx([11u8; 32]),
-                private_tx(PROGRAM),
-                public_tx(PROGRAM, &erase_with_a_tag_not_known),
-                public_tx(
-                    PROGRAM,
-                    &register(0, fr_to_bytes_le(&rln::prelude::Fr::from(5u64))),
-                ),
-            ],
-            0,
+    fn test_read_block_reads_receipts_private_deliveries_and_checks_the_hash() {
+        let config = receiver(&register([1; 32]));
+        let reverted = registry_tx(&register(fr_to_bytes_le(&Fr::from(5u64))));
+        let delivered = private_tx(
+            config,
+            &borsh::to_vec(&register(fr_to_bytes_le(&Fr::from(6u64)))).unwrap(),
+            None,
         );
-        let block = lez.decode_block(&bytes).unwrap();
+        let rooted = private_tx(
+            Actor::new(AccountId::new([5; 32]), AccountId::new([7; 32])),
+            b"another program",
+            Some((
+                config,
+                borsh::to_vec(&register(fr_to_bytes_le(&Fr::from(7u64)))).unwrap(),
+            )),
+        );
+        let public = registry_tx(&register(fr_to_bytes_le(&Fr::from(8u64))));
+        let transactions = vec![reverted, delivered, rooted, public];
+        // Receipts for the first three only: the last stands as a trailing system transaction.
+        let receipts = vec![receipt(false), receipt(true), receipt(true)];
+        let block = lez_block(43, HashType([0; 32]), 2_345, transactions, receipts);
+        let payload = borsh::to_vec(&block).unwrap();
+        let block = read_block(&payload, &REGISTRATION, &config_account()).unwrap();
         assert_eq!(block.block_id(), 43);
         assert_eq!(block.timestamp_ms(), 2_345);
-        assert_eq!(block.private_transaction_count, 1);
-        assert_eq!(block.events.len(), 1);
-        assert_ne!(block.events[0].tx_hash, [0; 32]);
-        assert!(matches!(
-            block.events[0].event,
-            RlnEvent::Registered(Registered {
-                leaf_index: 0,
-                rate_limit: 100,
-                ..
+        assert_eq!(block.inconsistencies, 0);
+        let ids: Vec<u64> = block
+            .messages
+            .iter()
+            .map(|m| match &m.message {
+                Message::Register { id_commitment, .. } => u64::from(id_commitment[0]),
+                _ => panic!("a Register"),
             })
-        ));
+            .collect();
+        assert_eq!(ids, vec![6, 7, 8]);
         // A block whose header hash is not its contents' is refused.
-        let mut forged = bytes.clone();
+        let mut forged = payload.clone();
         forged[8 + 32] ^= 1;
-        assert!(lez.decode_block(&forged).is_err());
+        assert!(decode_block(&forged).is_err());
+        // The receipts are hash-covered: flipping one is a forgery too.
+        let mut listed: common::block::Block = borsh::from_slice(&payload).unwrap();
+        listed.body.receipts[0] = TransactionReceipt::EXEMPT;
+        assert!(decode_block(&borsh::to_vec(&listed).unwrap()).is_err());
     }
 
-    /// LEZ testnet block 50056 as `getBlockRange` returns it: three public transactions, the
-    /// second a `Register` to the program (leaf 0); finalized on Bedrock.
+    /// `lez.json` keeps the adopted blocks with their messages in the program's own layout: a
+    /// block round-trips with every message and its transaction hash.
     #[test]
-    fn test_decode_real_testnet_block_50056() {
-        let program = <[u8; 32]>::try_from(
-            hex::decode("f04803944507677bb79b27b61cd0ad6eea81928f281570347e2df6249495106a")
-                .unwrap(),
-        )
-        .unwrap();
-        let tree_id = <[u8; 32]>::try_from(
-            hex::decode("47b2de4f08080e74e2d4beffe8e5e87e709dd598619c9b322b64f2756979b4cf")
-                .unwrap(),
-        )
-        .unwrap();
-        let lez = LezSequencer::new("http://unused".into(), program, tree_id);
-        let bytes = BASE64.decode(BLOCK_50056).unwrap();
-        let block = lez.decode_block(&bytes).unwrap();
-        assert_eq!(block.block_id(), 50056);
-        assert_eq!(block.timestamp_ms(), 1_792_597_956_640);
-        assert_eq!(block.events.len(), 1);
-        let RlnEvent::Registered(Registered {
-            tree_id: event_tree_id,
-            id_commitment,
-            rate_limit,
-            expiry_timestamp_ms,
-            leaf_index,
-        }) = &block.events[0].event
-        else {
-            panic!("expected Registered");
+    fn test_a_stored_block_round_trips_every_message() {
+        let with_hash = |n: u8, message: Message| RegistryMessage {
+            tx_hash: HashType([n; 32]),
+            ..RegistryMessage::from(message)
         };
-        assert_eq!(*event_tree_id, tree_id);
-        assert!(hex::encode(id_commitment).starts_with("a878f8b554fabd"));
-        assert_eq!(*rate_limit, 100);
-        // now_ms 1792597876639 + active 30 days + grace 7 days.
-        assert_eq!(
-            *expiry_timestamp_ms,
-            1_792_597_876_639 + 2_592_000_000 + 604_800_000
-        );
-        assert_eq!(*leaf_index, 0);
-    }
-
-    /// `lez_view.json` keeps the adopted blocks in the program's own wire form: every event
-    /// kind round-trips with its transaction hash, and a stored event the program's layouts do
-    /// not know is refused.
-    #[test]
-    fn test_a_stored_block_round_trips_every_event() {
-        let id = [5u8; 32];
-        let events = vec![
-            ProgramEvent {
-                tx_hash: [1; 32],
-                event: RlnEvent::Registered(Registered {
-                    tree_id: TREE,
-                    id_commitment: id,
-                    rate_limit: 100,
-                    expiry_timestamp_ms: 9_000,
-                    leaf_index: 3,
-                }),
-            },
-            ProgramEvent {
-                tx_hash: [2; 32],
-                event: RlnEvent::Extended(Extended {
-                    tree_id: TREE,
-                    id_commitment: id,
-                    expiry_timestamp_ms: 10_000,
-                }),
-            },
-            ProgramEvent {
-                tx_hash: [3; 32],
-                event: RlnEvent::Slashed(Slashed {
-                    tree_id: TREE,
-                    id_commitment: id,
-                }),
-            },
-            ProgramEvent {
-                tx_hash: [4; 32],
-                event: RlnEvent::Erased(Erased {
-                    tree_id: TREE,
-                    id_commitment: id,
-                }),
-            },
+        let messages = vec![
+            with_hash(1, initialize()),
+            with_hash(2, register([5; 32])),
+            with_hash(
+                3,
+                Message::Slash {
+                    tree_id: tree_id(),
+                    id_commitment: [5; 32],
+                    identity_secret: [6; 32],
+                    leaf_index: 0,
+                },
+            ),
         ];
         let block = Block {
             header: BlockHeader {
@@ -804,24 +847,187 @@ mod test {
                 hash: HashType([9; 32]),
                 timestamp: 123_456,
             },
-            events: events.clone(),
-            private_transaction_count: 3,
+            messages: messages.clone(),
+            inconsistencies: 2,
         };
-        let stored = block.to_stored();
-        let back = Block::from_stored(&stored).unwrap();
+        let json = serde_json::to_vec(&block.to_stored()).unwrap();
+        let stored: StoredBlock = serde_json::from_slice(&json).unwrap();
+        let back = Block::from_stored(&stored);
         assert_eq!(back.block_id(), 42);
         assert_eq!(back.prev_block_hash(), [8; 32]);
         assert_eq!(back.hash(), [9; 32]);
         assert_eq!(back.timestamp_ms(), 123_456);
-        assert_eq!(back.events, events);
-        assert_eq!(back.private_transaction_count, 3);
-        let mut unknown = stored.clone();
-        unknown.events[0].selector = "00".repeat(8);
-        assert!(Block::from_stored(&unknown).is_err());
-        let mut garbage = stored;
-        garbage.events[0].selector = "zz".into();
-        assert!(Block::from_stored(&garbage).is_err());
+        assert_eq!(back.messages, messages);
+        assert_eq!(back.inconsistencies, 2);
+        assert_eq!(
+            messages[1].describe(),
+            "Register(id 05050505.., tx 02020202..)"
+        );
     }
 
-    const BLOCK_50056: &str = "iMMAAAAAAABZhMkDiBFQefGZ7yzYj0cPBeEsaLOs++4lMW1TJiFl+qByf/Q+2TfS0jWzHtIGqjiBU+rjIipAwqGe5a/WQW8iIBgqX6EBAAADAAAAAPBIA5RFB2d7t5snthzQrW7qgZKPKBVwNH4t9iSUlRBqBQAAAKDd99hEF9cqCOvklZ2NQgjRxFPjzUQx7fRvD4BhkbCu8EgDlEUHZ3u3mye2HNCtbuqBko8oFXA0fi32JJSVEGrqYNmkMWEGw7bOAPerVg97ZjuPL1ygw6TubO4Lpg25nwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAalJnme5xzjOU5XpgOaQuUf1FXvZU2aumquwEo+HVks0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC9MRVovQ2xvY2tQcm9ncmFtQWNjb3VudC8wMDAwMDUwGVig/GIyp8fm3q4azY1sQqMsvgATFdUcGC/uReCwMpxgqS3Ugdrc0Z4maEa/C/exlYedBgaBAe6KBfUhcJKmOPBIA5RFB2d7t5snthzQrW7qgZKPKBVwNH4t9iSUlRBqAQAAAAAAAAAAAAAAAAAAAAAAAABxAAAAAUey3k8ICA504tS+/+jl6H5wndWYYZybMitk8nVpebTPqHj4tVT6ve3OcgoYXEkrENG4MAIo04TaTIAuLSAn+yZkAAAAAAAAAJ/fKF+hAQAAECcAAAAAAAAAAAAAAAAAAACNJwCAOgkAAAAAAAAAAAAB6mDZpDFhBsO2zgD3q1YPe2Y7jy9coMOk7mzuC6YNuZ+AhB4AAAAAAAAAAAAAAAAAAMgCCAAAAAAAAAAAAAAAAAEAAAB/KBMTcIgm6gU+LFxOhbl3QeN2Sv6l+TcLoyuNqgSjN0hncnoHxrioqFe7umL+bG3LZE4tOBv7C6yavnZatJN5/DsPyPnWwuZyNyGyUKqM5Y9Qi45aDJUmXNmXM4+0r5EAFb2gtaXWMpX0kzR2aj0aes3op7YaztKtfjNMVXNEPfIEAAAAWGJBEKsBRrEh46GSS5a1QFI1VuJL1cfAflKr+l/rr4sVvaC1pdYylfSTNHZqPRp6zeinthrO0q1+M0xVc0Q98n8aXp3JgWudVUWv3G1IexPUosaP4ro7HRU2ALOVpbjEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAByJOq24C+LN9hBsWO+uLAUcKQuc4dezM/Nchgr4bE7XAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAasoMxKiRfFSYI+7p9qPiW4yVFVRIFBRvlZdpP2a6uY4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBAAAAAAPNAAAAAAAAkwIAAAAAAACwfAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHIhAAAAAAAAAAAAAAAAAAAAAAAAAAAZWKD8YjKnx+berhrNjWxCoyy+ABMV1RwYL+5F4LAynAMAAAAvTEVaL0Nsb2NrUHJvZ3JhbUFjY291bnQvMDAwMDAwMRlYoPxiMqfH5t6uGs2NbEKjLL4AExXVHBgv7kXgsDKcL0xFWi9DbG9ja1Byb2dyYW1BY2NvdW50LzAwMDAwMTAZWKD8YjKnx+berhrNjWxCoyy+ABMV1RwYL+5F4LAynC9MRVovQ2xvY2tQcm9ncmFtQWNjb3VudC8wMDAwMDUwGVig/GIyp8fm3q4azY1sQqMsvgATFdUcGC/uReCwMpwAAAAAEAAAACAYKl+hAQAAiMMAAAAAAAAAAAAAAAI=";
+    /// The 0.4 read path end to end: a hand-built 0.4.1 block carries the registry's
+    /// `Initialize`, a `Register` the program reverted (`receipts[i].success == false`) and a
+    /// `Register` it applied; the decoder skips the reverted one without an inconsistency and
+    /// the mirror gives the next leaf index to the successful one alone.
+    #[test]
+    fn test_a_reverted_register_is_skipped_and_the_successful_one_takes_the_next_index() {
+        let reverted_id = fr_to_bytes_le(&Fr::from(5u64));
+        let applied_id = fr_to_bytes_le(&Fr::from(6u64));
+        let transactions = vec![
+            registry_tx(&initialize()),
+            registry_tx(&register(reverted_id)),
+            registry_tx(&register(applied_id)),
+        ];
+        let receipts = vec![receipt(true), receipt(false), receipt(true)];
+        let block = lez_block(7, HashType([0; 32]), 6_000, transactions, receipts);
+        let block = read_block(
+            &borsh::to_vec(&block).unwrap(),
+            &REGISTRATION,
+            &config_account(),
+        )
+        .unwrap();
+        assert_eq!(block.inconsistencies, 0);
+        assert_eq!(block.messages.len(), 2);
+        assert!(matches!(
+            block.messages[0].message,
+            Message::Initialize { .. }
+        ));
+        assert!(matches!(
+            block.messages[1].message,
+            Message::Register { id_commitment, .. } if id_commitment == applied_id
+        ));
+        let mut registry = Registry::new(REGISTRATION, config_account());
+        let changes = registry.apply_block(&block).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(registry.next_index(), 1);
+        assert_eq!(registry.counts.register, 1);
+        assert_eq!(registry.counts.inconsistencies, 0);
+        assert!(registry.membership(&reverted_id).is_none());
+        assert_eq!(registry.membership(&applied_id).unwrap().leaf_index, 0);
+        assert_eq!(registry.config().unwrap().total_registrations, 1);
+    }
+
+    /// A privacy-preserving transaction whose `PrivateToPublic` delivery carries a `Register`
+    /// to the config is read like a public one: the mirror applies it, and the delivery's
+    /// blinded sender is nowhere in what the zone keeps (`lez.json` holds the receiver only).
+    #[test]
+    fn test_a_register_delivered_by_a_private_transaction_is_applied_and_its_sender_not_kept() {
+        let id = fr_to_bytes_le(&Fr::from(6u64));
+        let config = receiver(&register(id));
+        let transactions = vec![
+            registry_tx(&initialize()),
+            private_tx(config, &borsh::to_vec(&register(id)).unwrap(), None),
+        ];
+        let receipts = vec![receipt(true), receipt(true)];
+        let block = lez_block(2, HashType([0; 32]), 6_000, transactions, receipts);
+        let block = read_block(
+            &borsh::to_vec(&block).unwrap(),
+            &REGISTRATION,
+            &config_account(),
+        )
+        .unwrap();
+        assert_eq!(block.messages.len(), 2);
+        assert_eq!(block.messages[1].to, config);
+        let mut registry = Registry::new(REGISTRATION, config_account());
+        let changes = registry.apply_block(&block).unwrap();
+        assert_eq!(changes.len(), 1);
+        let membership = registry.membership(&id).unwrap();
+        assert_eq!((membership.leaf_index, membership.in_tree), (0, true));
+        assert_eq!(membership.registered.lez_block_id, 2);
+        assert_eq!(membership.registered.lez_tx_hash, block.messages[1].tx_hash);
+        // The sender of the delivery (a private actor) is not part of the stored block.
+        let stored = serde_json::to_string(&block.to_stored()).unwrap();
+        assert!(!stored.contains(&AccountId::new([9; 32]).to_string()));
+        assert!(!stored.contains("from"));
+        assert!(stored.contains(&config.account_id.to_string()));
+    }
+
+    /// A successful transaction that names an actor of the registration program in its
+    /// `public_context.actors` but sends it no decodable message is an inconsistency: counted
+    /// by the decoder and the mirror, nothing else changes.
+    #[test]
+    fn test_a_transaction_naming_a_registry_actor_without_a_message_is_an_inconsistency() {
+        let config = Actor::new(config_account(), REGISTRATION);
+        let names_only = {
+            let message = lee::public_transaction::Message::new_preserialized(
+                Actor::new(AccountId::new([5; 32]), AccountId::new([7; 32])),
+                vec![1],
+                [(config, Authority::None)],
+                BTreeMap::new(),
+                None,
+            );
+            LeeTransaction::Public(lee::PublicTransaction::new(
+                message,
+                lee::public_transaction::WitnessSet::from_raw_parts(vec![]),
+            ))
+        };
+        let block = lez_block(
+            4,
+            HashType([0; 32]),
+            2_345,
+            vec![registry_tx(&initialize()), names_only],
+            vec![receipt(true), receipt(true)],
+        );
+        let block = read_block(
+            &borsh::to_vec(&block).unwrap(),
+            &REGISTRATION,
+            &config_account(),
+        )
+        .unwrap();
+        assert_eq!(block.messages.len(), 1);
+        assert_eq!(block.inconsistencies, 1);
+        let mut registry = Registry::new(REGISTRATION, config_account());
+        let changes = registry.apply_block(&block).unwrap();
+        assert!(changes.is_empty());
+        assert_eq!(registry.counts.inconsistencies, 1);
+        assert_eq!(registry.next_index(), 0);
+        assert_eq!(registry.root(), crate::registry::EMPTY_ROOT.clone());
+        assert_eq!(registry.config().unwrap().total_registrations, 0);
+    }
+
+    /// A `Register` for another registry's `tree_id` under the same program (sent to that
+    /// registry's config) is not ours: dropped without an inconsistency, nothing applied.
+    #[test]
+    fn test_a_register_of_another_registry_under_the_same_program_is_ignored() {
+        let other_tree = [9; 32];
+        let other_config = pda(&REGISTRATION, config_seed(&other_tree));
+        let other = Message::Register {
+            tree_id: other_tree,
+            id_commitment: fr_to_bytes_le(&Fr::from(6u64)),
+            rate_limit: 20,
+            payer: [4; 32],
+            now_ms: 5_000,
+        };
+        let block = lez_block(
+            5,
+            HashType([0; 32]),
+            6_000,
+            vec![
+                registry_tx(&initialize()),
+                public_tx(
+                    Actor::new(other_config, REGISTRATION),
+                    &borsh::to_vec(&other).unwrap(),
+                ),
+            ],
+            vec![receipt(true), receipt(true)],
+        );
+        let block = read_block(
+            &borsh::to_vec(&block).unwrap(),
+            &REGISTRATION,
+            &config_account(),
+        )
+        .unwrap();
+        assert_eq!(block.messages.len(), 1);
+        assert!(matches!(
+            block.messages[0].message,
+            Message::Initialize { .. }
+        ));
+        assert_eq!(block.inconsistencies, 0);
+        let mut registry = Registry::new(REGISTRATION, config_account());
+        assert!(registry.apply_block(&block).unwrap().is_empty());
+        assert_eq!(registry.next_index(), 0);
+        assert_eq!(registry.live().len(), 0);
+        assert_eq!(registry.counts.register, 0);
+        assert_eq!(registry.counts.inconsistencies, 0);
+    }
 }

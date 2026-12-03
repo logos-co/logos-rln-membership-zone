@@ -74,12 +74,12 @@ register_submit() {
 }
 
 # membership_wait_batched <id_commitment> [seconds]: polls the zone at ZONE_HTTP until the
-# membership is active with a proof path (a batch carries its root); prints that answer.
+# membership's leaf is in the tree with a proof (a batch carries its root); prints that answer.
 membership_wait_batched() {
     local id_commitment="$1" limit="${2:-1200}" i answer
     for i in $(seq 1 $((limit / 10))); do
         answer=$(zone "/merkle_proof/$id_commitment" 2>/dev/null) || answer=""
-        if [ "$(printf '%s' "$answer" | jq -r '.active and .proof != null' 2>/dev/null)" = "true" ]; then
+        if [ "$(printf '%s' "$answer" | jq -r '.in_tree and .proof != null' 2>/dev/null)" = "true" ]; then
             printf '%s' "$answer"
             return 0
         fi
@@ -111,37 +111,37 @@ lez_l1_lag() {
     echo $((now - tip))
 }
 
-# One line on where a membership stands, from the zone's /merkle_proof answer: on Bedrock
-# (active or removed), or only in a LEZ block the LEZ Sequencer produced (`lez_preview`), or
+# One line on where a membership stands, from the zone's /merkle_proof answer (0.4 keys: the
+# leaf `in_tree` or not, `status` active / grace_period / expired, `ended` slash / erase), or
 # unknown; always with how long LEZ has not inscribed.
 membership_status() {
     local answer="$1" lag
     lag=$(lez_l1_lag)
     printf '%s' "$answer" | jq -r --argjson lag "$lag" '
-        if .active == true and .proof != null then "on Bedrock: active, registered in LEZ block \(.registered_at_lez_block_id) (tx \(.registered_lez_tx_hash[0:8])..), in a batch (root \(.proof.root[0:8])..)"
-        elif .active == true then "on Bedrock: active, registered in LEZ block \(.registered_at_lez_block_id) (tx \(.registered_lez_tx_hash[0:8])..), no batch carries it yet"
-        elif .removed != null then "on Bedrock: removed (\(.removed)) in LEZ block \(.removed_at_lez_block_id)"
-        elif .lez_preview != null then "in LEZ block \(.lez_preview.lez_block_id) (\(.lez_preview.event), tx \(.lez_preview.tx_hash[0:8])..), NOT on Bedrock yet; LEZ last inscribed \($lag) Bedrock slots ago"
+        if .in_tree == true and .proof != null then "on Bedrock: \(.status), registered in LEZ block \(.registered.lez_block_id) (tx \(.registered.lez_tx_hash[0:8])..), in a batch (root \(.proof.root[0:8])..)"
+        elif .in_tree == true then "on Bedrock: \(.status), registered in LEZ block \(.registered.lez_block_id) (tx \(.registered.lez_tx_hash[0:8])..), no batch carries it yet"
+        elif .ended != null then "on Bedrock: ended (\(.ended)) in LEZ block \(.ended_at.lez_block_id)"
+        elif .status == "expired" then "on Bedrock: expired at \(.expires_at_ms) ms, leaf removed, not erased yet"
         else "not seen by the zone; LEZ last inscribed \($lag) Bedrock slots ago" end' 2>/dev/null \
         || echo "not seen by the zone; LEZ last inscribed $lag Bedrock slots ago"
 }
 
 # ---- a root on Bedrock ---------------------------------------------------------------------
 # A root the zone computes is at `head.root` until a batch carries it; `/roots` lists the
-# roots batches carry, each batch with its `bedrock_status` (the Zone SDK's word): `pending`
+# roots batches carry, each batch with its `channel_status` (the Zone SDK's word): `pending`
 # (published, no Bedrock block yet; `/` names it `in_flight`), `adopted` (in a block) or
 # `finalized` (hours later). `verify_proof` trusts every root a batch carries,
 # `--finalized-only` the finalized ones.
 #
 # root_wait_published <jq filter over a root entry> [jq --arg ...]: polls `/roots/5` for the
 # entry the filter selects until a batch carries it, says the minutes spent, and prints the
-# producing batch's `bedrock_status`. Fails after 30 minutes.
+# producing batch's `channel_status`. Fails after 30 minutes.
 root_wait_published() {
     local filter="$1"; shift
     local status="" i
     for i in $(seq 1 180); do
         status=$(zone /roots/5 | jq -r "$@" \
-            ".roots[] | select((.batches | length) > 0 and ($filter)) | .batches[0].bedrock_status" | head -1)
+            ".roots[] | select((.batches | length) > 0 and ($filter)) | .batches[0].channel_status" | head -1)
         case "$status" in
             finalized) say "  a batch carries it, finalized on Bedrock"; echo "$status"; return 0 ;;
             adopted|pending) say "  a batch carries it ($status on Bedrock, finality hours away)"; echo "$status"; return 0 ;;
@@ -164,34 +164,55 @@ write_wallet_config() {
         > "$PAYER_WALLET/wallet_config.json"
 }
 
-# The LEZ payer: minted once into PAYER_WALLET (lez-rln `mint_payer`) and recorded as `payer`;
-# an existing one is kept, its wallet config refreshed.
+# The LEZ payer: minted once into PAYER_WALLET (lez-rln `mint_payer`) and recorded as `payer`
+# (its account id, base58) and `payer_public_key` (its initial key, 66 hex: the key type byte,
+# then the key commitment; what a LEZ 0.4 deposit names); an existing one is kept, its wallet
+# config refreshed. `mint_payer` at ef874a4 prints the id on line 1 and the key on line 2.
 payer_mint() {
+    local mint_payer out payer key
+    mint_payer=$(lez_rln_bin mint_payer)
     if [ -n "$(state_get payer)" ] && [ -f "$PAYER_WALLET/storage.json" ]; then
         write_wallet_config
-        say "payer $(state_get payer) (wallet $PAYER_WALLET)"
+        [ -n "$(state_get payer_public_key)" ] || state_set payer_public_key "$(payer_public_key)"
+        say "payer $(state_get payer) (key $(state_get payer_public_key); wallet $PAYER_WALLET)"
         return 0
     fi
-    local mint_payer payer
-    mint_payer=$(lez_rln_bin mint_payer)
     mkdir -p "$PAYER_WALLET"
     write_wallet_config
-    payer=$(HOME="$PAYER_WALLET" LEE_WALLET_HOME_DIR="$PAYER_WALLET" "$mint_payer") || die "mint_payer failed"
+    out=$(HOME="$PAYER_WALLET" LEE_WALLET_HOME_DIR="$PAYER_WALLET" "$mint_payer") || die "mint_payer failed"
     chmod 600 "$PAYER_WALLET/storage.json"
+    payer=$(printf '%s\n' "$out" | sed -n 1p)
+    key=$(printf '%s\n' "$out" | sed -n 2p)
+    [ -n "$payer" ] && [ -n "$key" ] || die "mint_payer printed no id and key: $out"
     state_set payer "$payer"
-    say "minted payer $payer (wallet $PAYER_WALLET; back it up once it holds funds)"
+    state_set payer_public_key "$key"
+    say "minted payer $payer, initial key $key (wallet $PAYER_WALLET; back it up once it holds funds)"
 }
 
-# A base58 account id as the JSON array of its 32 bytes: the deposit metadata is
-# borsh(DepositMetadata { recipient_id }), which is the raw id.
-account_bytes_json() {
-    python3 - "$1" <<'EOF'
+# The payer's initial key (66 hex), recorded by payer_mint or read from the wallet
+# (`mint_payer --public-key` works on the wallet file, no chain).
+payer_public_key() {
+    local key
+    key=$(state_get payer_public_key)
+    [ -n "$key" ] && { echo "$key"; return 0; }
+    [ -f "$PAYER_WALLET/storage.json" ] || die "no payer wallet under $PAYER_WALLET: run the payer step"
+    key=$(HOME="$PAYER_WALLET" LEE_WALLET_HOME_DIR="$PAYER_WALLET" "$(lez_rln_bin mint_payer)" --public-key) \
+        || die "mint_payer --public-key failed"
+    echo "$key" | tail -1
+}
+
+# The LEZ 0.4 deposit metadata as the JSON array of its bytes, for the node's /channel/deposit:
+# borsh(DepositMetadata { recipient: DepositRecipient::Identified(PublicAccountEvidence::Key(
+# <initial key>)) }) = 0x01 (Identified) || 0x00 (Key) || the 33-byte initial key, so hex
+# `0100` followed by the payer's 66-hex initial key (`payer_public_key`). LEZ 0.3 took the raw
+# 32-byte account id instead; a deposit with that metadata is not credited on 0.4.
+deposit_metadata_json() {
+    python3 -I - "$1" <<'EOF'
 import json, sys
-alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-n = 0
-for c in sys.argv[1]:
-    n = n * 58 + alphabet.index(c)
-print(json.dumps(list(n.to_bytes(32, "big"))))
+key = sys.argv[1].strip().lower().removeprefix("0x")
+if len(key) != 66:
+    sys.exit("the payer's initial key must be 66 hex (key type byte + 32-byte commitment), got %d" % len(key))
+print(json.dumps(list(bytes.fromhex("0100" + key))))
 EOF
 }
 
@@ -217,13 +238,29 @@ zone_bin() {
     die "no $name under $REPO_DIR/target: cargo build --release --bins"
 }
 
-# The environment the lez-rln binaries read: wallet, payer, registry.
+# A base58 account id as 64 hex (the form the lez-rln tools take program ids in).
+base58_to_hex() {
+    python3 -I - "$1" <<'EOF'
+import sys
+alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+n = 0
+for c in sys.argv[1].strip():
+    n = n * 58 + alphabet.index(c)
+print(n.to_bytes(32, "big").hex())
+EOF
+}
+
+# The environment the lez-rln binaries read: wallet, payer, registry (tree id in hex, the two
+# program ids in 64 hex). Used by the flow scenarios, which are v0.3 and not ported yet.
 lez_rln_env() {
     export LEE_WALLET_HOME_DIR="$PAYER_WALLET"
     LEZ_RLN_PAYER="$(state_get payer)"
     export LEZ_RLN_PAYER
     export LEZ_RLN_TREE_ID_HEX="$TREE_ID"
-    export LEZ_RLN_REGISTRATION_PROGRAM_ID="$PROGRAM_ACCOUNT_ID"
+    LEZ_RLN_REGISTRATION_PROGRAM_ID="$(base58_to_hex "$REGISTRATION_PROGRAM")"
+    export LEZ_RLN_REGISTRATION_PROGRAM_ID
+    LEZ_RLN_MERKLE_PROGRAM_ID="$(base58_to_hex "$MERKLE_PROGRAM")"
+    export LEZ_RLN_MERKLE_PROGRAM_ID
     # The execution gas a membership transaction declares (the fee reserve follows it).
     export LEZ_RLN_GAS_LIMIT="${LEZ_RLN_GAS_LIMIT:-2000000}"
 }
