@@ -237,9 +237,12 @@ The log goes to stdout through `tracing`. What happens:
    channel's tip from the chain. A channel with no message on chain yet starts at the node's
    LIB.
 4. Two Zone SDK readers follow Bedrock from the node. One follows the LEZ channel: from the
-   checkpoint saved in `lez.json`, or, on a fresh store, from the first finalized Bedrock block
-   at or after `LEZ_FIRST_SLOT` (the SDK backfills the channel from there, every LEZ block in
-   order: the registry's `Initialize` first, then every message since). Per Bedrock block, the
+   LIB of the checkpoint saved in `lez.json` (its tip is kept at the root id, so the SDK
+   reports the whole non-finalized lineage again on its first live block and the zone skips
+   the blocks its restored view holds), or, on a fresh store, from the first finalized Bedrock
+   block at or after `LEZ_FIRST_SLOT` (the SDK backfills the channel from there, every LEZ
+   block in order: the registry's `Initialize` first, then every message since). Per Bedrock
+   block, the
    finalized LEZ blocks move into the final tier (`registry.json`) first, then the LEZ blocks
    adopted on Bedrock are replayed over it into the head (the first live block after the
    backfill carries both); an adopted block that skips blocks is deferred and applied once the
@@ -268,7 +271,7 @@ sequencer was down are picked up by the next batch, which spans the whole gap.
 | `data/key.hex` | the accredited key (sequencer only) | the channel is lost; start a new one with a new `ZONE_CHANNEL_NAME` |
 | `data/registry.json` | the mirrored registry at the finalized LEZ blocks: config, memberships, the leaves, the root after every block that changed the tree, counters, the last block applied | rebuilt from the LEZ channel on a fresh start (`REBUILD_TREE=true` drops it on purpose) |
 | `data/zone.json`, `data/final.jsonl` | the zone channel: view, finality-scan cursor, in-flight publishes, pending changes, batches to publish again, the Zone SDK checkpoint on the zone channel; one line per finalized entry | the start-up check refuses to run; restore the files or start a new `ZONE_CHANNEL_NAME` |
-| `data/lez.json` | the Zone SDK checkpoint on the LEZ channel and the adopted LEZ blocks over the final tier | dropped with `registry.json` by `REBUILD_TREE`; alone, the SDK reads the LEZ channel again from `LEZ_FIRST_SLOT` |
+| `data/lez.json` | the Zone SDK checkpoint on the LEZ channel (its LIB and finalized config only: the tip at the root id, nothing pending) and the adopted LEZ blocks over the final tier | dropped with `registry.json` by `REBUILD_TREE`; alone, the SDK reads the LEZ channel again from `LEZ_FIRST_SLOT` |
 
 Every file is small (bytes per membership, per batch, per adopted block; a file past 1 MB is
 warned about) and written only when it changed, through a temporary file renamed over it. The

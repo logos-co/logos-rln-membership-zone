@@ -380,7 +380,9 @@ impl NodeState {
             to_republish,
             scan_cursor: files.zone.as_ref().and_then(|z| z.scan_cursor),
             checkpoint: files.zone.as_ref().and_then(|z| z.checkpoint.clone()),
-            lez_checkpoint: files.lez.checkpoint,
+            // A `lez.json` written before the shape was fixed is reduced on the way in too, so
+            // the SDK never restores a LEZ tip.
+            lez_checkpoint: files.lez.checkpoint.map(lez_checkpoint_shape),
             indexer,
             state_dir: files.dir,
             written_zone: files.zone_bytes,
@@ -501,10 +503,20 @@ impl NodeState {
         self.lez_checkpoint.as_ref()
     }
 
-    /// The Zone SDK checkpoint on the LEZ channel, kept the same way; saved after the registry,
-    /// so a restart never finds it ahead of the final tier.
+    /// The Zone SDK checkpoint on the LEZ channel, reduced to what makes a restart fast: `lib`,
+    /// `lib_slot` (the SDK backfills finalized history from there, not from `LEZ_FIRST_SLOT`) and
+    /// `finalized_config`. Everything else is reset to a cold start's: `last_msg_id` to the root
+    /// id, `pending_txs`, `channel_notes` and `funding` to empty. The SDK treats a checkpoint's
+    /// `last_msg_id` as history it already knows (a restored message proves its ancestors were
+    /// the view) and reports only what comes after it, while the zone's adopted view is its own
+    /// and may lag the SDK's: a restored tip would hide the non-finalized lineage from the zone
+    /// for good. With the root id the SDK reports the whole non-finalized lineage on its first
+    /// live block, and `apply_lez_adopted` answers `AlreadyApplied` for the blocks the restored
+    /// view holds. Saved after the registry, so a restart never finds it ahead of the final tier.
+    /// The zone channel's checkpoint is kept whole (`set_checkpoint`): there `last_msg_id` is
+    /// the parent of the next publish.
     pub fn set_lez_checkpoint(&mut self, checkpoint: Value) {
-        self.lez_checkpoint = Some(without_notes(checkpoint));
+        self.lez_checkpoint = Some(lez_checkpoint_shape(checkpoint));
     }
 
     /// The tree at the newest adopted LEZ block: what the API serves and the sequencer batches.
@@ -983,6 +995,22 @@ impl NodeState {
     }
 }
 
+/// A Zone SDK checkpoint of the LEZ channel as JSON, reduced to its LIB and finalized config
+/// (`set_lez_checkpoint`): `last_msg_id` the root id, `pending_txs`, `channel_notes` and
+/// `funding` empty.
+fn lez_checkpoint_shape(mut checkpoint: Value) -> Value {
+    if let Some(fields) = checkpoint.as_object_mut() {
+        fields.insert(
+            "last_msg_id".into(),
+            serde_json::to_value(MsgId::root()).expect("a message id serializes"),
+        );
+        for emptied in ["pending_txs", "channel_notes", "funding"] {
+            fields.insert(emptied.into(), json!([]));
+        }
+    }
+    checkpoint
+}
+
 /// A Zone SDK checkpoint as JSON with its `channel_notes` emptied.
 fn without_notes(mut checkpoint: Value) -> Value {
     if let Some(fields) = checkpoint.as_object_mut() {
@@ -1191,9 +1219,16 @@ mod test {
                 state.checkpoint(),
                 Some(&json!({"lib": 7, "channel_notes": []}))
             );
+            // The LEZ one keeps the LIB alone: the tip is the root id, nothing pending.
             assert_eq!(
                 state.lez_checkpoint(),
-                Some(&json!({"lib": 9, "channel_notes": []}))
+                Some(&json!({
+                    "lib": 9,
+                    "last_msg_id": serde_json::to_value(MsgId::root()).unwrap(),
+                    "pending_txs": [],
+                    "channel_notes": [],
+                    "funding": [],
+                }))
             );
             // The next batch continues from the view's statement up to the head.
             let next = state.next_batch(MAX).unwrap();
