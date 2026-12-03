@@ -4,51 +4,57 @@
 # End-to-end checks
 
 Scripts that check the Zone against a running chain: on the Logos testnet 0.4, a funded LEZ
-payer and the parity check of the zone's registry against the program's on-chain tree. Bash +
-curl + jq + python3, one env file per target.
+payer, one registration seen end to end, an RLN proof over the zone's answer, and the parity
+check of the zone's registry against the program's on-chain tree. Bash + curl + jq + python3,
+one env file per target.
 
 ```text
 e2e/
-  lib.sh                 shared: state.json, the LEZ payer (mint, initial key, 0.4 deposit metadata), the lez-rln bins, the Zone API
-  testnet/               the Logos testnet 0.4: testnet.env, provision.sh (payer, funding), parity.sh (zone vs on-chain tree), README.md
-  scenarios/             the flow scenarios register.sh, proof.sh, slash.sh: v0.3, NOT PORTED to 0.4 (below)
+  lib.sh                 shared: state.json, the LEZ payer (mint, initial key, 0.4 deposit metadata), the lez-rln env and bins, the Zone API waits
+  testnet/               the Logos testnet 0.4: testnet.env, run.sh (the whole flow), provision.sh (payer, funding), parity.sh (zone vs on-chain tree), README.md
+  scenarios/             the flow scenarios register.sh and proof.sh, run by testnet/run.sh against testnet.env
   local/                 the whole stack on one machine: v0.3, NOT PORTED to 0.4 (its README says what is missing)
 ```
 
 | Target | Bedrock | LEZ | Program | Zone | Use |
 | --- | --- | --- | --- | --- | --- |
-| `testnet/` | the node 0.4.0 on the box (synced, `Online`) | LEZ v0.4.1, read from its Bedrock channel; `https://testnet.lez.logos.co` for the scripts only | deployed (lez-rln `ef874a4`) | the sequencer on the box, an indexer beside it | the 0.4 verification: replay from the LEZ channel genesis, then `parity.sh`; a funded payer for registrations by hand |
+| `testnet/` | the node 0.4.0 on the box (synced, `Online`) | LEZ v0.4.1, read from its Bedrock channel; `https://testnet.lez.logos.co` for the scripts and the lez-rln tools | deployed (lez-rln `main`, `ef874a4`) | the sequencer on the box, an indexer beside it | the 0.4 verification: `run.sh all` = payer, funding, one registration, one proof, parity |
 | `local/` | a dev node in docker | LEZ v0.3.2 built from source | deployed by `stack.sh` | own, fresh, plus an indexer | v0.3 only, not ported |
 
 Everything that holds funds or state lives under `E2E_STATE` (default `e2e/<target>/state`,
-gitignored): the testnet payer wallet holds real funds, back it up.
+gitignored): the testnet payer wallet holds real funds, and `state.json` holds the identity
+secrets of the memberships the harness registered. Back both up.
 
 ## The testnet target (`testnet/`)
 
 `testnet.env` names the deployment (the LEZ channel `0404...04` and its first slot, the
 registration program, the relay registry with its config PDA, tree id, merkle program and tree
-main account); `provision.sh` gives it a funded LEZ payer (a Bedrock deposit whose metadata
-names the payer's initial key, the LEZ 0.4 form); `parity.sh` compares the zone with the chain.
-See `testnet/README.md`.
+main account) and the funding numbers; `run.sh` runs the flow; `provision.sh` gives it a funded
+LEZ payer (a Bedrock deposit whose metadata names the payer's initial key, the LEZ 0.4 form);
+`parity.sh` compares the zone with the chain. See `testnet/README.md` for the box preparation
+and the commands.
 
-## Parity (`testnet/parity.sh`)
+## What each scenario proves
 
-The zone's tree is the program's tree with the expired leaves removed, so the check is leaf by
-leaf, not by root: (i) every non-empty leaf of the on-chain tree main account equals the zone's
-leaf at that index among `live` plus `expired` memberships and the zone holds no other leaf,
-(ii) the on-chain `next_index` is the zone's `tree.next_index`, (iii) the on-chain `ConfigState`
-counters are the zone's `config`. It prints a PASS/FAIL table and exits nonzero on a FAIL.
+- `scenarios/register.sh`: a registration made with the deployed program's own tool (lez-rln
+  `register_member`, rate limit 100, paid by the payer) is read by the zone from the LEZ channel
+  alone: `/merkle_proof/<leaf_index>` serves the leaf with its `id_commitment` and
+  `rate_commitment`, `in_tree` and `status` `active`, then a proof path once a batch carries its
+  root, and `/roots` lists a batch whose `changes` insert that leaf. The leaf index is the one
+  the program gave, the path has 9 elements (the program's depth).
+- `scenarios/proof.sh`: the zone's answer is enough to prove and to verify, as a Module would:
+  `generate_proof` (the zone bin) takes the identity secret `register_member` printed and the
+  zone's path and makes a zerokit proof whose root is the zone's root lifted to the circuit's
+  depth; `verify_proof` accepts it against the roots of `/roots/5` (every root a batch carries)
+  and refuses the same proof over another signal.
+- `testnet/parity.sh`: the zone's leaf set, `next_index` and `ConfigState` counters equal the
+  program's on-chain tree and config, read with `getAccountView` on the public LEZ RPC (the
+  zone itself never calls it).
 
-## The flow scenarios (`scenarios/`): v0.3, not ported
+## Out of scope
 
-`register.sh`, `proof.sh` and `slash.sh` drove a registration, a proof against `/roots` and a
-slash through the lez-rln bins of the v0.3 program. They are kept as they were and do not run
-against 0.4 as they stand: they assert the 0.3 HTTP keys (`active`, `removed`, `bedrock_status`,
-a 20-element path; 0.4 serves `in_tree`, `status`, `ended`, `channel_status`, 9 elements), and
-the lez-rln bins at the deployed revision `ef874a4` print `CONFIG_ACCOUNT`, `LEAF_INDEX` and
-`IDENTITY_SECRET_HASH` (no `ID_COMMITMENT`) and ship no `slash_member`. `lib.sh` already speaks
-the 0.4 keys (`membership_wait_batched`, `membership_status`, `root_wait_published`) and the 0.4
-lez-rln env (`lez_rln_env`: tree id hex, program ids in 64 hex), so porting the three scripts is
-a matter of their own asserts once lez-rln has the bins for it. The Zone bins `generate_proof`
-and `verify_proof` (`cargo build --release --bins`) are current: they read the 0.4 answers of
-`/merkle_proof` and `/roots` and lift the depth-9 proof to the circuit's depth.
+- Slashing: lez-rln `main` at `ef874a4` ships no `slash_member`, so no scenario slashes; the
+  zone's `ended` = `slash` path is covered by its unit tests only.
+- `e2e/local/`: the one-machine stack is v0.3 (LEZ v0.3.2, the `feat/rln-zone-events` program)
+  and is left as it was until a 0.4 local stack exists.
+- Extend and erase: no scenario yet; the zone reads both from the channel like a register.

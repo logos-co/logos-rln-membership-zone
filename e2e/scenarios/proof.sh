@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# e2e/scenarios/proof.sh: an RLN proof from the Zone's answer, verified against its roots.
+# e2e/scenarios/proof.sh: an RLN proof from the zone's answer, verified against its roots.
 #
 #   bash e2e/scenarios/proof.sh <network.env> [leaf_index]
 #
-# The consumer side of the Zone, without the Module: the Zone's answers are fetched here
-# (`/merkle_proof/{id_commitment}` for the leaf given, else the newest registration not
-# slashed; `/roots/5`) and handed to the bins, which only compute: `generate_proof` proves
-# membership with zerokit over that path, `verify_proof` checks the proof against those
-# roots (every root a batch carries). A proof over another message must then fail: same
-# roots, wrong signal.
+# The consumer side of the zone, without the Module: the zone's answers are fetched here
+# (`/merkle_proof/<leaf_index>` for the leaf given, else the newest registration on record;
+# `/roots/5`) and handed to the zone bins, which only compute: `generate_proof` proves
+# membership with zerokit over that path (the identity secret from the state, the
+# id_commitment as the zone serves it), `verify_proof` checks the proof against those roots
+# (every root a batch carries; exit 0 verified, 1 refused, 2 error). A proof over another
+# message must then be refused: same roots, wrong signal.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,7 +19,7 @@ ENV_FILE="${1:?usage: proof.sh <network.env> [leaf_index]}"
 # shellcheck source=/dev/null
 . "$ROOT/lib.sh"
 
-read -r leaf_index id_commitment identity_secret <<< "$(membership_pick "${2:-}")"
+read -r leaf_index recorded_id identity_secret <<< "$(membership_pick "${2:-}")"
 [ -n "${identity_secret:-}" ] || die "no registration to prove on record${2:+ at leaf $2}: run register.sh first"
 
 generate_proof=$(zone_bin generate_proof)
@@ -26,10 +27,15 @@ verify_proof=$(zone_bin verify_proof)
 proof_file="$E2E_STATE/proof-$leaf_index.json"
 signal="e2e $(date -u +%FT%TZ)"
 
-say "fetching the Zone's path for leaf $leaf_index"
-ZONE_MERKLE_PROOF=$(zone "/merkle_proof/$id_commitment") || die "the zone does not know $id_commitment"
+say "fetching the zone's membership and path for leaf $leaf_index"
+ZONE_MERKLE_PROOF=$(zone_try "/merkle_proof/$leaf_index") || die "the zone does not know leaf $leaf_index"
 export ZONE_MERKLE_PROOF
-[ "$(printf '%s' "$ZONE_MERKLE_PROOF" | jq -r '.active')" = "true" ] || die "leaf $leaf_index is not active"
+id_commitment=$(printf '%s' "$ZONE_MERKLE_PROOF" | jq -r '.id_commitment')
+rate_limit=$(printf '%s' "$ZONE_MERKLE_PROOF" | jq -r '.rate_limit')
+[ -z "$recorded_id" ] || [ "$recorded_id" = "$id_commitment" ] \
+    || die "the zone serves id_commitment $id_commitment for leaf $leaf_index, the record says $recorded_id"
+[ "$(printf '%s' "$ZONE_MERKLE_PROOF" | jq -r '.in_tree')" = "true" ] || die "leaf $leaf_index is not in the tree: $(membership_status "$ZONE_MERKLE_PROOF")"
+[ "$(printf '%s' "$ZONE_MERKLE_PROOF" | jq -r '.status')" = "active" ] || die "leaf $leaf_index is $(printf '%s' "$ZONE_MERKLE_PROOF" | jq -r '.status'), not active"
 [ "$(printf '%s' "$ZONE_MERKLE_PROOF" | jq -r '.proof != null')" = "true" ] \
     || die "no batch carries leaf $leaf_index yet (no proof path): $(membership_status "$ZONE_MERKLE_PROOF")"
 root=$(printf '%s' "$ZONE_MERKLE_PROOF" | jq -r '.proof.root')
@@ -40,21 +46,28 @@ say "the path is over root $root, carried by a batch to LEZ block $(printf '%s' 
 root_wait_published '.root == $r' --arg r "$root" > /dev/null \
     || die "the zone's /roots does not list root $root; the proof would be refused"
 
-say "proving membership of leaf $leaf_index"
+say "proving membership of leaf $leaf_index (rate limit $rate_limit)"
 RLN_IDENTITY_SECRET="$identity_secret" RLN_ID_COMMITMENT="$id_commitment" \
-    "$generate_proof" --signal "$signal" --out "$proof_file" >&2 || die "generate_proof failed"
+    "$generate_proof" --user-message-limit "$rate_limit" --signal "$signal" --out "$proof_file" >&2 \
+    || die "generate_proof failed"
 
-say "fetching the Zone's roots and verifying"
-ZONE_ROOTS=$(zone /roots/5) || die "cannot read the zone's roots"
+say "fetching the zone's roots and verifying"
+ZONE_ROOTS=$(zone_try /roots/5) || die "cannot read the zone's roots"
 export ZONE_ROOTS
 "$verify_proof" --proof "$proof_file" >&2 \
-    || die "verify_proof refused a proof over the Zone's own path (its output is above)"
+    || die "verify_proof refused a proof over the zone's own path (its output is above)"
 
-say "verifying a tampered proof (another message, same proof) must fail"
+say "verifying a tampered proof (another message, same proof) must be refused"
 tampered="$E2E_STATE/proof-$leaf_index-tampered.json"
 jq '.signal = "not the signal the proof binds"' "$proof_file" > "$tampered"
-if "$verify_proof" --proof "$tampered" >&2; then
-    die "verify_proof accepted a proof over another message"
-fi
+set +e
+"$verify_proof" --proof "$tampered" >&2
+rc=$?
+set -e
+case "$rc" in
+    0) die "verify_proof accepted a proof over another message" ;;
+    1) ;;
+    *) die "verify_proof failed on the tampered proof with exit $rc (an error, not a refusal)" ;;
+esac
 
 echo "LEAF_INDEX=$leaf_index ID_COMMITMENT=$id_commitment PROOF_FILE=$proof_file VERIFIED=true TAMPERED_REFUSED=true"

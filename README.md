@@ -128,7 +128,7 @@ src/                              the node: sequencer and indexer (MODE), HTTP r
   src/http.rs                     HTTP API: summary, roots, membership with its Merkle proof, memberships
   src/bin/generate_proof.rs       an RLN proof over the Zone's /merkle_proof answer (the Module's prover side)
   src/bin/verify_proof.rs         the proof against the Zone's /roots window (the validator side)
-e2e/                              end to end: lib.sh, the flow scenarios (v0.3, not yet ported), the testnet target
+e2e/                              end to end: lib.sh, the flow scenarios register.sh and proof.sh, the testnet target (run.sh)
   e2e/testnet/                    the Logos testnet: testnet.env, provision.sh (a funded LEZ payer), parity.sh (the zone against the on-chain tree)
   e2e/local/                      the whole stack on one machine (v0.3, not yet ported to 0.4)
 systemd/                          user units to run the sequencer and an indexer as services

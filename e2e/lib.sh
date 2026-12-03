@@ -32,61 +32,107 @@ state_del() {
 
 # ---- memberships -----------------------------------------------------------------------------
 # Every registration this harness made, by leaf index: `memberships.<leaf>` =
-# {id_commitment, identity_secret, slashed}. The secret is born in `register_member` and
-# cannot be read back from anywhere, so it lives here.
+# {leaf_index, identity_secret, id_commitment}. The secret is born in `register_member` and
+# cannot be read back from anywhere, so it lives here; the id_commitment is what the zone
+# serves for that leaf (`register_member` at ef874a4 prints none).
 
 membership_set() {
     jq --arg leaf "$1" --arg id "$2" --arg secret "$3" \
-        '.memberships[$leaf] = {id_commitment: $id, identity_secret: $secret, slashed: false}' \
+        '.memberships[$leaf] = {leaf_index: ($leaf | tonumber), identity_secret: $secret, id_commitment: $id}' \
         "$STATE_JSON" > "$STATE_JSON.tmp" && mv "$STATE_JSON.tmp" "$STATE_JSON"
 }
-membership_mark_slashed() {
-    jq --arg leaf "$1" '.memberships[$leaf].slashed = true' "$STATE_JSON" > "$STATE_JSON.tmp" \
-        && mv "$STATE_JSON.tmp" "$STATE_JSON"
-}
-# "<leaf> <id_commitment> <identity_secret>" of the leaf given, or of the newest one not slashed.
+# "<leaf> <id_commitment> <identity_secret>" of the leaf given, or of the newest one on record.
 membership_pick() {
     if [ -n "${1:-}" ]; then
         jq -r --arg leaf "$1" '.memberships[$leaf] | select(. != null) | "\($leaf) \(.id_commitment) \(.identity_secret)"' "$STATE_JSON"
     else
-        jq -r '.memberships // {} | to_entries | map(select(.value.slashed == false)) | sort_by(.key | tonumber) | last | select(. != null) | "\(.key) \(.value.id_commitment) \(.value.identity_secret)"' "$STATE_JSON"
+        jq -r '.memberships // {} | to_entries | sort_by(.key | tonumber) | last | select(. != null) | "\(.key) \(.value.id_commitment) \(.value.identity_secret)"' "$STATE_JSON"
     fi
 }
 
-# register_submit: one registration from the payer (lez-rln `register_member`), on record for
-# slash.sh and proof.sh; prints "<leaf> <id_commitment>". Needs lez_rln_env.
+# register_submit: one registration from the payer (lez-rln `register_member`, rate limit 100,
+# its `USER_MESSAGE_LIMIT`). The tool prints `CONFIG_ACCOUNT=`, `LEAF_INDEX=` and
+# `IDENTITY_SECRET_HASH=`; despite its name the last one IS the identity secret (32 bytes
+# little-endian in hex, `create_identity` in lez-rln `client.rs`). It prints no id_commitment:
+# that is read from the zone once it serves `/merkle_proof/<leaf>` (the LEZ block adopted on
+# Bedrock, minutes). Records {leaf_index, identity_secret, id_commitment}; prints
+# "<leaf> <id_commitment>". Needs lez_rln_env.
 register_submit() {
-    local register_member out id_commitment leaf_index identity_secret before after
+    local register_member out config_account leaf_index identity_secret before after answer id_commitment
     register_member=$(lez_rln_bin register_member)
-    ge "$(lez_balance "$LEZ_RLN_PAYER")" "$PAYER_MIN" || die "payer $LEZ_RLN_PAYER holds less than $PAYER_MIN"
     before=$(lez_balance "$LEZ_RLN_PAYER")
-    say "registering from $LEZ_RLN_PAYER (balance $before)"
+    [ -n "$before" ] || die "cannot read the payer's balance from $LEZ_SEQUENCER_URL"
+    ge "$before" "$PAYER_MIN" || die "payer $LEZ_RLN_PAYER holds $before, less than PAYER_MIN $PAYER_MIN (price + fee reserve)"
+    say "registering from $LEZ_RLN_PAYER (balance $before, gas limit $LEZ_RLN_GAS_LIMIT)"
     out=$("$register_member") || die "register_member failed"
     after=$(lez_balance "$LEZ_RLN_PAYER")
-    say "payer balance $before -> $after: the registration cost $((before - after)) atomic (price + fee)"
-    printf '%s\n' "$out" >&2
-    id_commitment=$(printf '%s\n' "$out" | sed -n 's/^ID_COMMITMENT=//p')
+    say "payer balance $before -> $after: the registration cost $(python3 -c "print(int('$before') - int('${after:-0}'))") atomic (price + fee)"
+    printf '%s\n' "$out" | grep -v '^IDENTITY_SECRET_HASH=' >&2 || true
+    config_account=$(printf '%s\n' "$out" | sed -n 's/^CONFIG_ACCOUNT=//p')
     leaf_index=$(printf '%s\n' "$out" | sed -n 's/^LEAF_INDEX=//p')
     identity_secret=$(printf '%s\n' "$out" | sed -n 's/^IDENTITY_SECRET_HASH=//p')
-    [ -n "$id_commitment" ] && [ -n "$leaf_index" ] || die "register_member printed no ID_COMMITMENT / LEAF_INDEX"
+    [ -n "$leaf_index" ] && [ -n "$identity_secret" ] || die "register_member printed no LEAF_INDEX / IDENTITY_SECRET_HASH"
+    [ "$config_account" = "$CONFIG_PDA" ] \
+        || say "warning: register_member's CONFIG_ACCOUNT $config_account is not CONFIG_PDA $CONFIG_PDA of the env"
+    # The secret is on record before anything else can fail.
+    membership_set "$leaf_index" "" "$identity_secret"
+
+    say "waiting for the zone to serve leaf $leaf_index: the LEZ block must be adopted on Bedrock first"
+    answer=$(membership_wait_known "$leaf_index" 1200)
+    id_commitment=$(printf '%s' "$answer" | jq -r '.id_commitment')
+    [ -n "$id_commitment" ] && [ "$id_commitment" != "null" ] || die "the zone serves leaf $leaf_index without an id_commitment"
     membership_set "$leaf_index" "$id_commitment" "$identity_secret"
+    say "leaf $leaf_index: $(membership_status "$answer")"
     echo "$leaf_index $id_commitment"
 }
 
-# membership_wait_batched <id_commitment> [seconds]: polls the zone at ZONE_HTTP until the
-# membership's leaf is in the tree with a proof (a batch carries its root); prints that answer.
-membership_wait_batched() {
-    local id_commitment="$1" limit="${2:-1200}" i answer
+# membership_wait_known <leaf_index or id_commitment> [seconds]: polls the zone at ZONE_HTTP
+# until it serves the membership (HTTP 200: `id_commitment`, `rate_commitment`, `status`,
+# `in_tree`); prints that answer.
+membership_wait_known() {
+    local key="$1" limit="${2:-1200}" i answer
     for i in $(seq 1 $((limit / 10))); do
-        answer=$(zone "/merkle_proof/$id_commitment" 2>/dev/null) || answer=""
-        if [ "$(printf '%s' "$answer" | jq -r '.in_tree and .proof != null' 2>/dev/null)" = "true" ]; then
+        if answer=$(zone_try "/merkle_proof/$key" 2>/dev/null) \
+            && [ "$(printf '%s' "$answer" | jq -r '.id_commitment != null' 2>/dev/null)" = "true" ]; then
+            printf '%s' "$answer"
+            return 0
+        fi
+        [ $((i % 6)) -eq 0 ] && say "  $((i / 6)) min: not seen by the zone; LEZ last inscribed $(lez_l1_lag) Bedrock slots ago"
+        sleep 10
+    done
+    die "the zone at $ZONE_HTTP does not serve $key within $limit s"
+}
+
+# membership_wait_active <leaf_index or id_commitment> [seconds]: until the zone shows the
+# leaf `in_tree` with `status` `active`; prints that answer.
+membership_wait_active() {
+    local key="$1" limit="${2:-1200}" i answer
+    for i in $(seq 1 $((limit / 10))); do
+        answer=$(zone_try "/merkle_proof/$key" 2>/dev/null) || answer=""
+        if [ "$(printf '%s' "$answer" | jq -r '.in_tree == true and .status == "active"' 2>/dev/null)" = "true" ]; then
             printf '%s' "$answer"
             return 0
         fi
         [ $((i % 6)) -eq 0 ] && say "  $((i / 6)) min: $(membership_status "$answer")"
         sleep 10
     done
-    die "the zone at $ZONE_HTTP did not apply and batch $id_commitment within $limit s: $(membership_status "$answer")"
+    die "the zone at $ZONE_HTTP does not show $key in the tree and active within $limit s: $(membership_status "$answer")"
+}
+
+# membership_wait_batched <leaf_index or id_commitment> [seconds]: until the membership's leaf
+# is in the tree with a proof (a batch carries its root); prints that answer.
+membership_wait_batched() {
+    local key="$1" limit="${2:-1200}" i answer
+    for i in $(seq 1 $((limit / 10))); do
+        answer=$(zone_try "/merkle_proof/$key" 2>/dev/null) || answer=""
+        if [ "$(printf '%s' "$answer" | jq -r '.in_tree == true and .proof != null' 2>/dev/null)" = "true" ]; then
+            printf '%s' "$answer"
+            return 0
+        fi
+        [ $((i % 6)) -eq 0 ] && say "  $((i / 6)) min: $(membership_status "$answer")"
+        sleep 10
+    done
+    die "the zone at $ZONE_HTTP did not apply and batch $key within $limit s: $(membership_status "$answer")"
 }
 
 # ---- chain reads ---------------------------------------------------------------------------
@@ -96,11 +142,18 @@ lez_rpc() {
     curl -sS -m 30 -X POST -H 'content-type: application/json' \
         -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":${2:-[]}}" "$LEZ_SEQUENCER_URL"
 }
+# The native balance of a LEZ account (base58 or 64 hex), from the public sequencer RPC
+# (`getAccountBalance`); empty when the RPC does not answer.
 lez_balance() { lez_rpc getAccountBalance "[\"$1\"]" | jq -r '.result // empty'; }
+# The same through the payer's wallet (lez-rln `account_balance --of`, the tool's own view);
+# needs lez_rln_env. The tool answers {"account":"<64 hex>","balance":"<decimal>"}.
+lez_balance_tool() { "$(lez_rln_bin account_balance)" --of "$1" | jq -r '.balance'; }
 bedrock() { curl -sS -m 60 "$@"; }
 bedrock_info() { bedrock "http://$BEDROCK_HTTP/cryptarchia/info" | jq '.cryptarchia_info'; }
 bedrock_wallet() { bedrock "http://$BEDROCK_HTTP/wallet/$1/balance"; }
+# zone: the body whatever the status (a 404 is JSON too); zone_try: fails on a non-2xx answer.
 zone() { curl -sS -m 30 "http://$ZONE_HTTP$1"; }
+zone_try() { curl -sS -f -m 30 "http://$ZONE_HTTP$1"; }
 
 # Bedrock slots since the LEZ channel's newest inscription (its tip on the node): under ~200
 # LEZ inscribes as usual; thousands means LEZ produces blocks the zone cannot see on Bedrock yet.
@@ -127,11 +180,12 @@ membership_status() {
 }
 
 # ---- a root on Bedrock ---------------------------------------------------------------------
-# A root the zone computes is at `head.root` until a batch carries it; `/roots` lists the
-# roots batches carry, each batch with its `channel_status` (the Zone SDK's word): `pending`
-# (published, no Bedrock block yet; `/` names it `in_flight`), `adopted` (in a block) or
-# `finalized` (hours later). `verify_proof` trusts every root a batch carries,
-# `--finalized-only` the finalized ones.
+# A root the zone computes is at `head.root` until a batch carries it; `/roots/{n}` lists the
+# n newest roots batches carry, each batch with its `channel_status` (the Zone SDK's word):
+# `pending` (published, no Bedrock block yet; `/` names it `in_flight`), `adopted` (in a
+# block) or `finalized` (hours later), and its `changes` (`kind` insert / remove, `leaf_index`,
+# `rate_commitment`). `verify_proof` trusts every root a batch carries, `--finalized-only` the
+# finalized ones.
 #
 # root_wait_published <jq filter over a root entry> [jq --arg ...]: polls `/roots/5` for the
 # entry the filter selects until a batch carries it, says the minutes spent, and prints the
@@ -152,22 +206,43 @@ root_wait_published() {
     return 1
 }
 
+# root_wait_insert <leaf_index>: polls `/roots/20` until a batch carries the `insert` change
+# of that leaf; prints "<root> <channel_status>" of the root that batch produced. Fails after
+# 30 minutes.
+root_wait_insert() {
+    local leaf="$1" found="" i
+    for i in $(seq 1 180); do
+        found=$(zone /roots/20 | jq -r --argjson leaf "$leaf" \
+            '.roots[] | .batches[] | select(any(.changes[]; .kind == "insert" and .leaf_index == $leaf)) | "\(.root) \(.channel_status)"' | head -1)
+        if [ -n "$found" ]; then
+            say "  a batch inserting leaf $leaf carries root ${found%% *} (${found##* } on Bedrock)"
+            echo "$found"
+            return 0
+        fi
+        [ $((i % 6)) -eq 0 ] && say "  no batch inserting leaf $leaf after $((i / 6)) min: the sequencer publishes on its own schedule"
+        sleep 10
+    done
+    return 1
+}
+
 # ---- the LEZ payer -------------------------------------------------------------------------
-# The wallet config in every shape a LEZ wallet has read it: `sequencer` (v0.3.1, the lez-rln
-# pin), `sequencers` (v0.3.0), flat `sequencer_addr` (the module). No struct denies unknown
-# fields, so one file serves all (as lez-rln's own tools/deployments do).
+# The wallet config the LEZ v0.4.1 `wallet` crate reads (`WalletConfig` in
+# lez/wallet/src/config.rs): `sequencer.sequencer_addr`, the four polling keys, and the
+# optional `gas_limit` (the most execution gas a public transaction declares; the lez-rln
+# tools declare their own, `LEZ_RLN_GAS_LIMIT`, so this one serves the simulation budget).
+# The file lives at `<LEE_WALLET_HOME_DIR>/wallet_config.json` (wallet `utils.rs`
+# `fetch_config_path`), the storage at `storage.json` beside it.
 write_wallet_config() {
-    jq -n --arg s "$LEZ_SEQUENCER_URL/" '{sequencer_addr:$s, sequencer:{sequencer_addr:$s},
-        sequencers:[{sequencer_addr:$s}], seq_poll_timeout:"30s", seq_tx_poll_max_blocks:15,
-        seq_poll_max_retries:10, seq_block_poll_max_amount:100, gas_limit:10000000,
-        multi_sequencer_client_config:{distribution_limit:1, calibration_limit:3}}' \
-        > "$PAYER_WALLET/wallet_config.json"
+    jq -n --arg s "$LEZ_SEQUENCER_URL/" '{sequencer:{sequencer_addr:$s}, seq_poll_timeout:"30s",
+        seq_tx_poll_max_blocks:15, seq_poll_max_retries:10, seq_block_poll_max_amount:100,
+        gas_limit:10000000}' > "$PAYER_WALLET/wallet_config.json"
 }
 
 # The LEZ payer: minted once into PAYER_WALLET (lez-rln `mint_payer`) and recorded as `payer`
 # (its account id, base58) and `payer_public_key` (its initial key, 66 hex: the key type byte,
 # then the key commitment; what a LEZ 0.4 deposit names); an existing one is kept, its wallet
-# config refreshed. `mint_payer` at ef874a4 prints the id on line 1 and the key on line 2.
+# config refreshed. `mint_payer` at ef874a4 prints the id on line 1 and the key on line 2
+# (`--public-key`: the key alone). The storage is unencrypted (`LEE_WALLET_PASSWORD` empty).
 payer_mint() {
     local mint_payer out payer key
     mint_payer=$(lez_rln_bin mint_payer)
@@ -179,7 +254,7 @@ payer_mint() {
     fi
     mkdir -p "$PAYER_WALLET"
     write_wallet_config
-    out=$(HOME="$PAYER_WALLET" LEE_WALLET_HOME_DIR="$PAYER_WALLET" "$mint_payer") || die "mint_payer failed"
+    out=$(LEE_WALLET_HOME_DIR="$PAYER_WALLET" LEE_WALLET_PASSWORD="" "$mint_payer") || die "mint_payer failed"
     chmod 600 "$PAYER_WALLET/storage.json"
     payer=$(printf '%s\n' "$out" | sed -n 1p)
     key=$(printf '%s\n' "$out" | sed -n 2p)
@@ -196,12 +271,13 @@ payer_public_key() {
     key=$(state_get payer_public_key)
     [ -n "$key" ] && { echo "$key"; return 0; }
     [ -f "$PAYER_WALLET/storage.json" ] || die "no payer wallet under $PAYER_WALLET: run the payer step"
-    key=$(HOME="$PAYER_WALLET" LEE_WALLET_HOME_DIR="$PAYER_WALLET" "$(lez_rln_bin mint_payer)" --public-key) \
+    key=$(LEE_WALLET_HOME_DIR="$PAYER_WALLET" LEE_WALLET_PASSWORD="" "$(lez_rln_bin mint_payer)" --public-key) \
         || die "mint_payer --public-key failed"
     echo "$key" | tail -1
 }
 
-# The LEZ 0.4 deposit metadata as the JSON array of its bytes, for the node's /channel/deposit:
+# The LEZ 0.4 deposit metadata as the JSON array of its bytes, for the node's /channel/deposit
+# (`DepositOp.metadata` is a bounded `Vec<u8>`, serde-read as an array of numbers):
 # borsh(DepositMetadata { recipient: DepositRecipient::Identified(PublicAccountEvidence::Key(
 # <initial key>)) }) = 0x01 (Identified) || 0x00 (Key) || the 33-byte initial key, so hex
 # `0100` followed by the payer's 66-hex initial key (`payer_public_key`). LEZ 0.3 took the raw
@@ -250,17 +326,28 @@ print(n.to_bytes(32, "big").hex())
 EOF
 }
 
-# The environment the lez-rln binaries read: wallet, payer, registry (tree id in hex, the two
-# program ids in 64 hex). Used by the flow scenarios, which are v0.3 and not ported yet.
+# The environment the lez-rln binaries at ef874a4 read (lez-rln/src/rln/client.rs,
+# program_ids.rs; the LEZ v0.4.1 wallet crate), and the wallet config beside the storage:
+#   LEE_WALLET_HOME_DIR              the wallet dir (wallet_config.json, storage.json)
+#   LEE_WALLET_PASSWORD              the storage password; empty = unencrypted, never prompts
+#   LEZ_RLN_PAYER                    the account that signs and pays (base58 or 64 hex)
+#   LEZ_RLN_TREE_ID_HEX              the registry's tree id, 64 hex
+#   LEZ_RLN_REGISTRATION_PROGRAM_ID  the registration program's account id, 64 hex
+#   LEZ_RLN_MERKLE_PROGRAM_ID        the merkle program's account id, 64 hex
+#   LEZ_RLN_GAS_LIMIT                the execution gas a transaction declares (default and
+#                                    ceiling 10,000,000; a Register runs ~9.1M, less reverts)
 lez_rln_env() {
+    [ -d "$PAYER_WALLET" ] || die "no payer wallet under $PAYER_WALLET: run the payer step"
     export LEE_WALLET_HOME_DIR="$PAYER_WALLET"
+    export LEE_WALLET_PASSWORD=""
+    write_wallet_config
     LEZ_RLN_PAYER="$(state_get payer)"
     export LEZ_RLN_PAYER
+    [ -n "$LEZ_RLN_PAYER" ] || die "no payer on record: run the payer step"
     export LEZ_RLN_TREE_ID_HEX="$TREE_ID"
     LEZ_RLN_REGISTRATION_PROGRAM_ID="$(base58_to_hex "$REGISTRATION_PROGRAM")"
     export LEZ_RLN_REGISTRATION_PROGRAM_ID
     LEZ_RLN_MERKLE_PROGRAM_ID="$(base58_to_hex "$MERKLE_PROGRAM")"
     export LEZ_RLN_MERKLE_PROGRAM_ID
-    # The execution gas a membership transaction declares (the fee reserve follows it).
-    export LEZ_RLN_GAS_LIMIT="${LEZ_RLN_GAS_LIMIT:-2000000}"
+    export LEZ_RLN_GAS_LIMIT="${LEZ_RLN_GAS_LIMIT:-10000000}"
 }
