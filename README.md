@@ -239,9 +239,11 @@ The log goes to stdout through `tracing`. What happens:
 4. Two Zone SDK readers follow Bedrock from the node. One follows the LEZ channel: from the
    checkpoint saved in `lez.json`, or, on a fresh store, from the first finalized Bedrock block
    at or after `LEZ_FIRST_SLOT` (the SDK backfills the channel from there, every LEZ block in
-   order: the registry's `Initialize` first, then every message since). The LEZ blocks adopted
-   on Bedrock are replayed over the final tier into the head; the finalized ones move into the
-   final tier (`registry.json`). The other follows the zone channel: from the LIB when it has no
+   order: the registry's `Initialize` first, then every message since). Per Bedrock block, the
+   finalized LEZ blocks move into the final tier (`registry.json`) first, then the LEZ blocks
+   adopted on Bedrock are replayed over it into the head (the first live block after the
+   backfill carries both); an adopted block that skips blocks is deferred and applied once the
+   head reaches it. The other follows the zone channel: from the LIB when it has no
    message on chain yet (seconds), from genesis the first time it has history (30 to 60 minutes
    on the testnet), from the checkpoint in `zone.json` after that. Then `ready` and `LEZ channel
    ready`; the tick starts when both are.
@@ -480,8 +482,12 @@ While running:
   receipt says so, nothing to do.
 - `LEZ channel entry msg M.. is not a LEZ block: ...` (WARN): an inscription of the LEZ channel
   that is not a borsh `Block` of LEZ v0.4.1, or whose header hash is not its contents'; skipped.
-- `adopted LEZ block N does not chain on the head: ...; not applied` (WARN): the SDK reported a
-  block out of order or a lineage a `Conflict` is due for; the SDK reports the lineage again.
+- `adopted LEZ block N skips LEZ blocks A..B: deferred until the head reaches it` (WARN, once
+  per block): the SDK reported a block ahead of the ones before it; it is applied as soon as the
+  head reaches it (`N deferred LEZ block(s) applied onto the head`, INFO), dropped once the
+  final tier passes it.
+- `adopted LEZ block N does not chain on the head: ...; not applied` (WARN): a lineage a
+  `Conflict` is due for; the SDK reports the lineage again.
   `LEZ channel reorg on Bedrock: the head is the final tier replayed over the canonical lineage
   again` (INFO): a Bedrock reorg on the LEZ channel, handled.
 - A batch stays `in_flight` for more than a few minutes: `mempool/view` lists it, the mempool

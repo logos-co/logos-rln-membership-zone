@@ -33,7 +33,8 @@ use crate::{
     },
     lez::{Block, StoredBlock},
     registry::{
-        Adopted, EMPTY_ROOT, Finalized, LezChain, REGISTRY_FILE, Registry, parse_32, write_atomic,
+        Adopted, BlockIngestError, EMPTY_ROOT, Finalized, LezChain, REGISTRY_FILE, Registry,
+        parse_32, write_atomic,
     },
 };
 
@@ -248,6 +249,11 @@ pub struct NodeState {
     /// derivation decided one) so the file is written whole again.
     final_written: usize,
     final_rewrite: bool,
+    /// Adopted LEZ blocks that did not chain on the head because blocks before them were
+    /// missing (the SDK reported them ahead of the finality of the same block, or out of
+    /// order): by block id, in memory only, applied again after every LEZ channel block once the
+    /// head reaches them, dropped once the final tier passes them.
+    deferred: BTreeMap<u64, Block>,
 }
 
 impl NodeState {
@@ -381,6 +387,7 @@ impl NodeState {
             written_lez: files.lez_bytes,
             final_written,
             final_rewrite: files.final_rewrite,
+            deferred: BTreeMap::new(),
         };
         for (block_id, changes) in restored_view {
             state.add_pending(block_id, changes);
@@ -525,9 +532,10 @@ impl NodeState {
     }
 
     /// A LEZ block adopted on Bedrock (the SDK's `Extension` on the LEZ channel): onto the
-    /// head; its changes after the head statement become pending. `Err` when it does not chain
-    /// on the head (a block the SDK reports out of order, or a lineage a `Conflict` is due
-    /// for): nothing applied, the SDK reports the lineage again.
+    /// head; its changes after the head statement become pending. A block skipping blocks
+    /// before it is deferred (said once) and applied by `retry_deferred_adopted` once the head
+    /// reaches it. `Err` when it does not chain on the head for another reason (a lineage a
+    /// `Conflict` is due for): nothing applied, the SDK reports the lineage again.
     pub fn apply_lez_adopted(&mut self, block: &Block) -> Result<()> {
         match self.lez.apply_adopted(block)? {
             Adopted::Applied(changes) => {
@@ -535,11 +543,49 @@ impl NodeState {
                 Ok(())
             }
             Adopted::AlreadyApplied => Ok(()),
+            Adopted::DoesNotChain(BlockIngestError::UnexpectedBlockId { expected, got })
+                if got > expected =>
+            {
+                if !self.deferred.contains_key(&got) {
+                    warn!(
+                        "adopted LEZ block {got} skips LEZ blocks {expected}..{}: deferred until \
+                         the head reaches it",
+                        got - 1
+                    );
+                }
+                self.deferred.insert(got, block.clone());
+                Ok(())
+            }
             Adopted::DoesNotChain(e) => Err(anyhow!(
                 "adopted LEZ block {} does not chain on the head: {e}; not applied",
                 block.block_id()
             )),
         }
+    }
+
+    /// The deferred adopted blocks the head has reached, applied in block order; the ones the
+    /// final tier passed, or that do not chain any more, are dropped. Returns how many applied.
+    pub fn retry_deferred_adopted(&mut self) -> Result<usize> {
+        let final_block_id = self.lez.final_registry().lez_block_id;
+        self.deferred.retain(|id, _| *id > final_block_id);
+        let mut applied = 0;
+        while let Some(id) = self.deferred.keys().next().copied() {
+            if id > self.head().lez_block_id + 1 {
+                break;
+            }
+            let block = self.deferred.remove(&id).expect("listed above");
+            match self.lez.apply_adopted(&block)? {
+                Adopted::Applied(changes) => {
+                    self.add_pending(id, changes);
+                    applied += 1;
+                }
+                Adopted::AlreadyApplied => {}
+                Adopted::DoesNotChain(e) => {
+                    warn!("deferred LEZ block {id} does not chain on the head: {e}; dropped");
+                }
+            }
+        }
+        Ok(applied)
     }
 
     /// A Bedrock reorg on the LEZ channel (the SDK's `Conflict`): the head is the final tier
@@ -549,6 +595,8 @@ impl NodeState {
         let final_block_id = self.lez.final_registry().lez_block_id;
         self.pending_changes
             .retain(|(block, _)| *block <= final_block_id);
+        // The canonical lineage carries the whole view: nothing deferred is worth keeping.
+        self.deferred.clear();
         self.lez.reset_to_final();
     }
 
@@ -1109,9 +1157,16 @@ mod test {
             state
                 .apply_lez_adopted(&block(3, vec![registered(3)]))
                 .unwrap();
-            // Adopted block 5 with 4 missing: not applied, said.
-            assert!(state.apply_lez_adopted(&block(5, vec![])).is_err());
+            // Adopted block 5 with 4 missing: deferred, not applied; applied once block 4 is
+            // adopted and the deferred ones are retried.
+            state.apply_lez_adopted(&block(5, vec![])).unwrap();
             assert_eq!(state.head().lez_block_id, 3);
+            assert_eq!(state.retry_deferred_adopted().unwrap(), 0);
+            assert_eq!(state.pending_changes.len(), 2);
+            state.apply_lez_adopted(&block(4, vec![])).unwrap();
+            assert_eq!(state.retry_deferred_adopted().unwrap(), 1);
+            assert_eq!(state.head().lez_block_id, 5);
+            assert_eq!(state.lez.view().len(), 3);
             assert_eq!(state.pending_changes.len(), 2);
             state.set_checkpoint(
                 json!({"lib": 7, "channel_notes": [{"note_id": "aa", "value": 5}]}),
@@ -1124,10 +1179,11 @@ mod test {
             assert_eq!(state.zone.view().len(), 1);
             assert_eq!(state.in_flight(), Some([1; 32]));
             assert_eq!(state.covered_to(), 1);
-            // The final tier and the adopted block 3 over it, with the changes of both.
+            // The final tier and the adopted blocks 3 to 5 over it (the deferred one included),
+            // with the changes of block 2 and 3.
             assert_eq!(state.lez.final_registry().lez_block_id, 2);
-            assert_eq!(state.head().lez_block_id, 3);
-            assert_eq!(state.lez.view().len(), 1);
+            assert_eq!(state.head().lez_block_id, 5);
+            assert_eq!(state.lez.view().len(), 3);
             assert_eq!(state.pending_changes.len(), 2);
             // The checkpoints come back without the channel notes, which this node never
             // spends.
@@ -1141,9 +1197,9 @@ mod test {
             );
             // The next batch continues from the view's statement up to the head.
             let next = state.next_batch(MAX).unwrap();
-            assert_eq!((next.from_lez_block_id, next.to_lez_block_id), (2, 3));
-            // A Bedrock reorg on the LEZ channel: back to the final tier, the adopted block's
-            // changes leave the pending ones until it is adopted again.
+            assert_eq!((next.from_lez_block_id, next.to_lez_block_id), (2, 5));
+            // A Bedrock reorg on the LEZ channel: back to the final tier, the adopted blocks'
+            // changes leave the pending ones until they are adopted again.
             state.apply_lez_conflict();
             assert_eq!(state.head().lez_block_id, 2);
             assert_eq!(state.pending_changes.len(), 1);

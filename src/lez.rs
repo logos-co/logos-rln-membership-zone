@@ -388,13 +388,17 @@ pub fn read_block(payload: &[u8], registration: &AccountId, config: &AccountId) 
     })
 }
 
-/// One `BlocksProcessed` block of the Zone SDK on the LEZ channel: adopted LEZ blocks onto
-/// the head, a Bedrock reorg replays the head over the canonical lineage, finalized LEZ blocks
-/// onto the final tier, then the SDK checkpoint is kept and the state saved. The checkpoint is
-/// taken last, so a block the final tier refuses (fatal) never leaves a checkpoint ahead of the
-/// tier on disk. The messages of an adopted block are logged whenever the SDK reports it, those
-/// of a finalized block when the final tier first sees it. Every entry of the channel update is
-/// read, a LEZ block bundled in a config or custom transaction (LEZ's genesis) included.
+/// One `BlocksProcessed` block of the Zone SDK on the LEZ channel, in the order the SDK itself
+/// installs them: the finalized LEZ blocks onto the final tier FIRST (one block may carry both
+/// the finality of blocks N..M and the adoption of M+1.. on top of them, as the first live
+/// block after the backfill does), then the channel update (adopted LEZ blocks onto the head;
+/// a Bedrock reorg replays the head over the canonical lineage), then the adopted blocks
+/// deferred earlier for a gap, then the SDK checkpoint is kept and the state saved. The
+/// checkpoint is taken last, so a block the final tier refuses (fatal) never leaves a
+/// checkpoint ahead of the tier on disk. The messages of an adopted block are logged whenever
+/// the SDK reports it, those of a finalized block when the final tier first sees it. Every entry
+/// of the channel update is read, a LEZ block bundled in a config or custom transaction (LEZ's
+/// genesis) included.
 pub fn on_lez_blocks_processed(
     state: &Shared,
     lez_channel_id: ChannelId,
@@ -415,6 +419,24 @@ pub fn on_lez_blocks_processed(
         }
     };
     let mut state = state.write().expect("state lock");
+    for tx in finalized {
+        for op in &tx.ops {
+            let FinalizedOp::Inscription(info) = op else {
+                continue;
+            };
+            let Some(block) = decode(info) else { continue };
+            if !block.messages.is_empty()
+                && state.lez.final_registry().lez_block_id < block.block_id()
+            {
+                info!(
+                    "LEZ block {} finalized on Bedrock: {}",
+                    block.block_id(),
+                    describe_messages(&block.messages)
+                );
+            }
+            state.apply_lez_finalized(&block)?;
+        }
+    }
     match channel_update {
         ChannelUpdate::Extension { adopted } => {
             for block in adopted
@@ -456,23 +478,12 @@ pub fn on_lez_blocks_processed(
             );
         }
     }
-    for tx in finalized {
-        for op in &tx.ops {
-            let FinalizedOp::Inscription(info) = op else {
-                continue;
-            };
-            let Some(block) = decode(info) else { continue };
-            if !block.messages.is_empty()
-                && state.lez.final_registry().lez_block_id < block.block_id()
-            {
-                info!(
-                    "LEZ block {} finalized on Bedrock: {}",
-                    block.block_id(),
-                    describe_messages(&block.messages)
-                );
-            }
-            state.apply_lez_finalized(&block)?;
-        }
+    let deferred = state.retry_deferred_adopted()?;
+    if deferred > 0 {
+        info!(
+            "{deferred} deferred LEZ block(s) applied onto the head, now at LEZ block {}",
+            state.head().lez_block_id
+        );
     }
     state.set_lez_checkpoint(serde_json::to_value(checkpoint)?);
     state.save()
