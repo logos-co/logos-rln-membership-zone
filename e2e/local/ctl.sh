@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # e2e/local/ctl.sh: start, stop and watch the processes of the local stack from a scenario.
 # Source it after the network env file and lib.sh. Local stack only (e2e/local/local.env): it needs
-# the Zone binary, the zone.env stack.sh wrote, the LEZ checkout (its bedrock/ compose
-# runs the dev node, its tools/run_sequencer.sh the LEZ sequencer).
+# the zone binary, the zone.env stack.sh wrote, the LEZ checkout (its bedrock/ compose runs the
+# dev node, its sequencer_service is the LEZ sequencer stack.sh lez runs).
 #
 # Zone processes come in three roles: `sequencer` (ZONE_HTTP, data $E2E_STATE/zone-sequencer),
 # `indexer` (ZONE_INDEXER_HTTP, $E2E_STATE/zone-indexer) and `rogue` (ZONE_ROGUE_HTTP,
 # $E2E_STATE/zone-rogue: a second sequencer on a copy of the sequencer's data dir, so the same
-# channel key, started with a wrong view to publish a wrong batch; see
-# scenarios/wrong-batch-correction.sh). Each appends to $ZONE_LOG_DIR/zone-<role>.log
-# across restarts, with a `==== start` line per start, so a scenario marks the log
-# (`log_mark`) and waits for lines after the mark (`zone_wait_log`). The rogue runs as
-# MODE=sequencer.
+# channel key, started with REBUILD_TREE and a REGISTRY_ID nothing on LEZ carries to publish a wrong
+# batch; see scenarios/wrong-batch-correction.sh). Each appends to $ZONE_LOG_DIR/zone-<role>.log
+# across restarts, with a `==== start` line per start, so a scenario marks the log (`log_mark`) and
+# waits for lines after the mark (`zone_wait_log`). The rogue runs as MODE=sequencer.
 
 ZONE_BIN="${ZONE_BIN:-$REPO_DIR/target/release/zone}"
 ZONE_ENV="${ZONE_ENV:-$E2E_STATE/zone.env}"
@@ -20,7 +19,7 @@ ZONE_INDEXER_HTTP="${ZONE_INDEXER_HTTP:-127.0.0.1:3001}"
 ZONE_ROGUE_HTTP="${ZONE_ROGUE_HTTP:-127.0.0.1:3002}"
 mkdir -p "$ZONE_LOG_DIR"
 
-# ---- the Zone processes --------------------------------------------------------------------
+# ---- the zone processes --------------------------------------------------------------------
 
 zone_role_http() {
     case "$1" in
@@ -75,7 +74,7 @@ zone_start() {
     say "zone $role: started (pid $(cat "$pidfile"), log $log${*:+, $*})"
 }
 
-# zone_stop <role> [-9]: SIGTERM (or SIGKILL) and wait until the process is gone.
+# zone_stop <role> [-KILL]: SIGTERM (or the signal given) and wait until the process is gone.
 zone_stop() {
     local role="$1" sig="${2:--TERM}" pid i
     pid=$(zone_role_pid "$role")
@@ -131,10 +130,10 @@ zone_log_has() { log_since "$(zone_role_log "$1")" "$2" | grep -E -q -- "$3"; }
 LEZ_HOME="${LEZ_HOME:-$E2E_STATE/lez-home}"
 
 lez_seq_pid() { lsof -ti tcp:"${LEZ_SEQUENCER_URL##*:}" -sTCP:LISTEN 2>/dev/null | head -1 || true; }
-# lez_seq_stop: the sequencer_service, its run_sequencer.sh wrapper and the tee behind it.
+# lez_seq_stop: the sequencer_service started by stack.sh lez (`sequencer_service start <home>`).
 lez_seq_stop() {
     local pids i
-    pids="$(pgrep -f "tools/run_sequencer.sh $LEZ_HOME" || true) $(lez_seq_pid)"
+    pids="$(pgrep -f "sequencer_service start $LEZ_HOME" || true) $(lez_seq_pid)"
     [ -n "${pids// /}" ] || { say "lez sequencer: not running"; return 0; }
     # shellcheck disable=SC2086
     kill $pids 2>/dev/null || true
@@ -145,16 +144,29 @@ lez_seq_stop() {
     [ -z "$(lez_seq_pid)" ] || die "the LEZ sequencer did not stop (pids $pids)"
     say "lez sequencer: stopped (pids ${pids// /, })"
 }
-# lez_seq_start: stack.sh lez resumes the existing home (built already, so quick).
+# lez_seq_start: stack.sh lez resumes the existing home (built and set up already, so quick).
 lez_seq_start() { bash "$E2E_DIR/local/stack.sh" lez; }
+# lez_wait_moving [seconds] [block]: the Zone sequencer's adopted LEZ block moves past the one
+# given (or past the current one), so LEZ inscribes again and the zone reads it.
+lez_wait_moving() {
+    local limit="${1:-300}" from="${2:-$(zone_field sequencer .lez.adopted_block_id)}" i now
+    for i in $(seq 1 "$limit"); do
+        now=$(zone_field sequencer .lez.adopted_block_id 2>/dev/null || echo "")
+        if [ -n "$now" ] && [ "$now" != null ] && [ "$now" -gt "${from:-0}" ]; then
+            say "zone: the adopted LEZ block moves again ($from -> $now)"
+            return 0
+        fi
+        sleep 1
+    done
+    die "zone: the adopted LEZ block stays at $from for $limit s"
+}
 
 # ---- the Bedrock dev node ------------------------------------------------------------------
 
 bedrock_compose() { (cd "$LEZ_CHECKOUT/bedrock" && docker compose "$@"); }
 bedrock_pause() { bedrock_compose pause; say "bedrock: paused"; }
 bedrock_unpause() { bedrock_compose unpause; say "bedrock: unpaused"; }
-bedrock_slot() { bedrock_info 2>/dev/null | jq -r '.slot // empty'; }
-bedrock_lib_slot() { bedrock_info 2>/dev/null | jq -r '.lib_slot // empty'; }
+bedrock_lib_slot() { bedrock_info 2>/dev/null | jq -r '.lib_slot // empty' 2>/dev/null || true; }
 # bedrock_wait_moving [seconds]: the LIB slot advances again.
 bedrock_wait_moving() {
     local limit="${1:-120}" a b i
@@ -177,14 +189,14 @@ bedrock_wait_moving() {
 # first, out of /roots/50: the same on every reader once they have read the same chain.
 roots_signature() {
     zone_at "$1" /roots/50 | jq -r '
-        [.roots[] | . as $r | .batches[] | select(.superseded == false and .error == null)
+        [.roots[] | . as $r | .batches[] | select(.superseded == false)
          | "\($r.root) \(.to_lez_block_id)"] | sort | .[]'
 }
 # zone_wait_agree [seconds]: the indexer reaches the sequencer's batch count and newest
-# published root, carries the same roots, judged nothing wrong (`stall` null) and excludes as
+# published root, carries the same roots, decided nothing wrong (`stall` null) and excludes as
 # many batches as the sequencer: `superseded_count + parked_count` on each, since a wrong batch
-# stays parked on the indexer that judged it (its error, the evidence) and is superseded on the
-# sequencer that applied it unjudged.
+# stays parked on the indexer that decided it (its error, the evidence) and is superseded on the
+# sequencer that applied it undecided.
 zone_wait_agree() {
     local limit="${1:-300}" i seq idx stall stalled="" seq_x idx_x
     for i in $(seq 1 "$limit"); do
@@ -192,7 +204,7 @@ zone_wait_agree() {
         idx=$(zone_at indexer / | jq -c '{batch_count, root: .newest_published.root}')
         stall=$(zone_field indexer .stall)
         # A stall may be on its way out (a wrong batch parked, its correction applied a tick
-        # later; a rebuilt tree judging the parked batches again): wait, say so once.
+        # later; a rebuilt tree deciding the parked batches again): wait, say so once.
         if [ "$stall" != "null" ]; then
             [ -n "$stalled" ] || say "  the indexer is stalled, waiting: $(jq -c . <<< "$stall")"
             stalled=1

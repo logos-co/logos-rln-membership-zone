@@ -1,8 +1,8 @@
 //! The registry as the zone mirrors it (RFC "Derivation Rules"): one `tree_id` of the
 //! registration program, its `ConfigState` as the program keeps it, its memberships and the
 //! program's own tree (`rln_layouts::TREE_DEPTH`, the leaf `poseidon(id_commitment, rate_limit)`
-//! at the index the program's `next_index` gave it). The zone sequencer mirrors it; so does
-//! every zone indexer, which is why they hold the same roots. The tree is in memory (512
+//! at the index the program's `next_index` gave it). The Zone sequencer mirrors it; so does
+//! every Zone indexer, which is why they hold the same roots. The tree is in memory (512
 //! leaves) and is persisted with the rest of the mirror in `registry.json`, written when it
 //! changed, so a restart reads it back and continues.
 //!

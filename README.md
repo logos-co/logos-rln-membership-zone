@@ -8,7 +8,7 @@ registration program.
 
 The membership set, the Merkle tree of rate commitments, is derived from one registry of the
 registration program on the Logos Execution Zone (LEZ) by fixed rules over the program's
-messages: anyone who reads the LEZ blocks computes the same tree. This Zone computes it and
+messages: anyone who reads the LEZ blocks computes the same tree. This zone computes it and
 publishes the roots as batches on Bedrock; Zone indexers compute it too, check every batch, and
 serve the registry to the RLN Modules ([RLN-API](https://lip.logos.co/anoncomms/raw/rln-api.html)).
 Deposits, refunds and slashing stay in the registration program; the Module holds no tree. The
@@ -24,7 +24,7 @@ and an indexer decides every batch. The L1 hard fork to 0.4 activates at Bedrock
 (2026-12-07 15:10 UTC); the node must run 0.4.0 and the zone's pins follow it. The Module side is
 not written.
 
-- **Specification**: the RLN Membership Zone LIP,
+- **Specification**: the RLN Membership Zone RFC,
   [logos-lips PR #548](https://github.com/logos-co/logos-lips/pull/548)
   ([`docs/anoncomms/raw/rln-membership-zone.md`](https://github.com/logos-co/logos-lips/blob/docs/rln-membership-zone/docs/anoncomms/raw/rln-membership-zone.md)
   on the branch; `https://lip.logos.co/anoncomms/raw/rln-membership-zone.html` once merged):
@@ -67,7 +67,7 @@ Module --Register / Extend / Slash / Erase--> LEZ registration program  (deposit
    the window, as RLN-API specifies. The proof is made at depth 9; the Module lifts it to the
    depth of the Zerokit circuit with the zero ladder of the same hash.
 
-The Zone holds no funds. A sequencer can omit a change, which is provable censorship, but that
+The zone holds no funds. A sequencer can omit a change, which is provable censorship, but that
 only pauses the registry at the indexers until a correct batch arrives.
 
 ### What is read from a LEZ block
@@ -126,11 +126,11 @@ src/                              the node: sequencer and indexer (MODE), HTTP r
   src/publish.rs                  the zone channel through the Zone SDK: start-up checks, extension, conflict, finality, the finality scan, the sequencer's tick, publish, the L1 watchdog
   src/state.rs                    one node's state: LEZ chain, zone channel, pending changes, own publishes, both Zone SDK checkpoints, the state files and their write order
   src/http.rs                     HTTP API: summary, roots, membership with its Merkle proof, memberships
-  src/bin/generate_proof.rs       an RLN proof over the Zone's /merkle_proof answer (the Module's prover side)
-  src/bin/verify_proof.rs         the proof against the Zone's /roots window (the validator side)
+  src/bin/generate_proof.rs       an RLN proof over the zone's /merkle_proof answer (the Module's prover side)
+  src/bin/verify_proof.rs         the proof against the zone's /roots window (the validator side)
 e2e/                              end to end: lib.sh, the flow scenarios register.sh and proof.sh, the testnet target (run.sh)
   e2e/testnet/                    the Logos testnet: testnet.env, provision.sh (a funded LEZ payer), parity.sh (the zone against the on-chain tree)
-  e2e/local/                      the whole stack on one machine (v0.3, not yet ported to 0.4)
+  e2e/local/                      the whole stack on one machine: run.sh, stack.sh, ctl.sh, local.env, the fault scenarios
 systemd/                          user units to run the sequencer and an indexer as services
 .env.example                      the node's configuration, every env var with the testnet values
 ```
@@ -200,7 +200,7 @@ sets the testnet 0.4 values where they differ.
 | `LEZ_CHANNEL_ID` | `0404...04` | The LEZ channel on Bedrock: the LEZ blocks come from its inscriptions, through the Zone SDK; the default is the channel LEZ v0.4.1 inscribes on the testnet. The node must have it on chain or the zone refuses to start |
 | `LEZ_FIRST_SLOT` | required | Bedrock slot of the LEZ channel's genesis: a fresh store reads the LEZ channel from the first finalized Bedrock block at or after it (the registry's `Initialize` must come after it). Testnet 0.4: `4500000` (LEZ block 2 is at about slot 4,518,100, 2026-11-30 21:31 UTC) |
 | `REGISTRATION_PROGRAM` | `C9RfpF5iMKB9i3CuLTJiw4SxQjZgnUZjLo4wx2nbKjMD` | The registration program's account id (base58, as LEZ prints it), the testnet 0.4 deployment |
-| `REGISTRY_ID` | `logos:testnet:e72240617cdefc92...8071c834` | The registry mirrored, `logos:<reference>:<64 hex of its config PDA>` (CAIP-10 shape); the default is the testnet `relay` registry (config PDA `GZFUHLEcsGeQFXHeKJGGGWXU1meq385vXGYqnQttW26P`); the `mix` registry is `logos:testnet:2756ac22cb2497e0...ac23ea185` |
+| `REGISTRY_ID` | `logos:testnet:e72240617cdefc92...8071c834` | The registry mirrored, `logos:<reference>:<64 hex of its config PDA>` (CAIP-10 shape); the default is the testnet `relay` registry (config PDA `GZFUHLEcsGeQFXHeKJGGGWXU1meq385vXGYqnQttW26P`); the `mix` registry is `logos:testnet:2756ac22cb2497e0...c23ea185` |
 | `REBUILD_TREE` | false | Drop the mirrored registry (`registry.json`, `lez.json`) and read it again from the LEZ channel, keeping the zone channel state and its checkpoint (after a decoder change); one start |
 | `POLL_SEC` | 10 | Seconds between publish checks (the sequencer) or decisions (the indexer) |
 | `HEARTBEAT_SEC` | 3600 | Publish an empty batch over the LEZ blocks adopted since after this long without one |
@@ -242,13 +242,12 @@ The log goes to stdout through `tracing`. What happens:
    the blocks its restored view holds), or, on a fresh store, from the first finalized Bedrock
    block at or after `LEZ_FIRST_SLOT` (the SDK backfills the channel from there, every LEZ
    block in order: the registry's `Initialize` first, then every message since). Per Bedrock
-   block, the
-   finalized LEZ blocks move into the final tier (`registry.json`) first, then the LEZ blocks
-   adopted on Bedrock are replayed over it into the head (the first live block after the
-   backfill carries both); an adopted block that skips blocks is deferred and applied once the
-   head reaches it. The other follows the zone channel: from the LIB when it has no
-   message on chain yet (seconds), from genesis the first time it has history (30 to 60 minutes
-   on the testnet), from the checkpoint in `zone.json` after that. Then `ready` and `LEZ channel
+   block, the finalized LEZ blocks move into the final tier (`registry.json`) first, then the
+   LEZ blocks adopted on Bedrock are replayed over it into the head (the first live block after
+   the backfill carries both); an adopted block that skips blocks is deferred and applied once
+   the head reaches it. The other follows the zone channel: from the LIB when it has no message
+   on chain yet (seconds), from genesis the first time it has history (30 to 60 minutes on the
+   testnet), from the checkpoint in `zone.json` after that. Then `ready` and `LEZ channel
    ready`; the tick starts when both are.
 5. Every `POLL_SEC` the sequencer publishes when due (changes from adopted LEZ blocks not yet
    covered, `HEARTBEAT_SEC` passed, or nothing published yet), at most one batch in flight, each
@@ -421,7 +420,8 @@ by leaf: every non-empty leaf of the on-chain tree main account `(index, value)`
 zone's leaf at that index among `live` plus `expired` memberships, and the zone must hold no
 other leaf; the on-chain `next_index` must be the zone's `tree.next_index`; the on-chain
 `ConfigState` counters (`total_registrations`, `current_total_rate_limit`) must be the zone's
-`config`. Roots are not compared: the zone's root lacks the expired-not-erased leaves on purpose.
+`config`. The roots are compared only while the zone holds no expired leaf (then they must be
+equal); with one, the zone's root lacks the expired-not-erased leaves on purpose.
 `bash e2e/testnet/parity.sh` does the check against the public LEZ sequencer JSON-RPC (the one
 place that RPC is used; the zone itself never calls it) and prints a PASS/FAIL table; see
 `e2e/testnet/README.md`. Run it after a fresh replay, after every program or decoder change, and
@@ -564,11 +564,12 @@ a reorg replaying them, finality moving them), the zone channel (final tier, vie
 waiting batches, orphaned batches published again, corrections) and the HTTP answers. They are
 the last unit tests written: from here the logic is exercised end to end on the testnet
 (`e2e/testnet/`: a replay from the LEZ channel genesis, then `parity.sh` against the on-chain
-tree). The local stack (`e2e/local/`) is the v0.3 one and is not ported yet; see `e2e/README.md`.
+tree) and on one machine (`e2e/local/`: the Bedrock dev node, a LEZ sequencer, the lez-rln programs
+and both zone roles; eleven scenarios, from register to a wrong batch corrected).
 
 ## References
 
-- [RLN Membership Zone](https://github.com/logos-co/logos-lips/pull/548): this Zone's
+- [RLN Membership Zone](https://github.com/logos-co/logos-lips/pull/548): this zone's
   specification (logos-lips)
 - [RLN-API](https://lip.logos.co/anoncomms/raw/rln-api.html): the interface the Module exposes,
   and the `logos` namespace binding

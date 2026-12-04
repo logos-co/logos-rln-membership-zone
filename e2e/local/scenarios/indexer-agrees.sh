@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# e2e/local/scenarios/indexer-agrees.sh: the optimistic flow, judged by a second reader.
+# e2e/local/scenarios/indexer-agrees.sh: the optimistic flow, decided by a second reader.
 #
 #   bash e2e/local/scenarios/indexer-agrees.sh e2e/local/local.env
 #
 # The Zone sequencer published batches (register.sh ran); an indexer beside it read the same
-# Bedrock chain and judged every batch. Both must say the same: batch count, newest published
-# root, the roots batches carry, no stall (nothing parked), nothing superseded, and the same
-# path for the newest membership on record.
+# Bedrock chain and decided every batch against the tree it derives from the finalized LEZ
+# blocks. Both must say the same: batch count, newest published root, the roots batches carry,
+# no stall (nothing parked), nothing superseded, and the same membership view and path for the
+# newest membership on record.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -26,8 +27,9 @@ zone_wait_agree 300
 
 read -r leaf_index id_commitment _ <<< "$(membership_pick || true)"
 if [ -n "${id_commitment:-}" ]; then
-    seq=$(zone_at sequencer "/merkle_proof/$id_commitment" | jq -c '{leaf_index, active, root: .proof.root, to: .proof.to_lez_block_id}')
-    idx=$(zone_at indexer "/merkle_proof/$id_commitment" | jq -c '{leaf_index, active, root: .proof.root, to: .proof.to_lez_block_id}')
+    view='{leaf_index, in_tree, status, root: .proof.root, to: .proof.to_lez_block_id}'
+    seq=$(zone_at sequencer "/merkle_proof/$id_commitment" | jq -c "$view")
+    idx=$(zone_at indexer "/merkle_proof/$id_commitment" | jq -c "$view")
     [ "$seq" = "$idx" ] || die "leaf $leaf_index differs: sequencer $seq, indexer $idx"
     say "leaf $leaf_index: both answer $seq"
 fi

@@ -4,18 +4,19 @@
 #
 #   bash e2e/local/scenarios/wrong-batch-correction.sh e2e/local/local.env
 #
-# The Correction response of the RFC ("a key published a wrong batch"), provoked without any
-# hook in the Zone binary: a second sequencer, the `rogue` role of ctl.sh, runs on a copy
-# of the sequencer's data dir (same channel key, same Zone SDK checkpoint) with REBUILD_TREE=true
-# and a TREE_ID nothing on LEZ carries, so it derives an empty tree, finds every batch on the
-# channel contradicted and honestly publishes a "correction" from the first batch's block that
-# states the empty root: from the chain's point of view, a wrong batch under the accredited
-# key. It is stopped as soon as that batch is adopted. The real sequencer takes the entry into
-# its view, finds the channel's root is not the tree's and publishes a correction from the same
-# `from` (`correction batch [`), superseding the wrong batch and every root it re-covered; the
-# indexer parks the wrong batch once Bedrock finalizes it (`parked`, `stall` set), then applies
-# the correction (`stall` null, `superseded_count` up) and ends with the sequencer's roots; a
-# registration after that is batched on both.
+# The Correction response of the RFC ("a key published a wrong batch"), provoked without any hook in
+# the zone binary: a second sequencer, the `rogue` role of ctl.sh, runs on a copy of the sequencer's
+# data dir (same channel key, same Zone SDK checkpoint; its zone.json edited to name the other
+# registry, which the zone otherwise refuses) with REBUILD_TREE=true and a REGISTRY_ID (config PDA)
+# nothing on LEZ carries, so it mirrors an empty registry (no Initialize, no Register: the empty
+# tree at every LEZ block), finds every batch on the channel contradicted and honestly publishes a
+# "correction" from the first batch's block that states the empty root: from the chain's point of
+# view, a wrong batch under the accredited key. It is stopped as soon as that batch is adopted. The
+# real sequencer takes the entry into its view, finds the channel's root is not the tree's and
+# publishes a correction from the same `from` (`correction batch [`), superseding the wrong batch
+# and every root it re-covered; the indexer parks the wrong batch once Bedrock finalizes it
+# (`parked`, `stall` set), then applies the correction (`stall` null, `superseded_count` up) and
+# ends with the sequencer's roots; a registration after that is batched on both.
 #
 # If the real sequencer stops instead (its SDK chained the correction on a tip the channel
 # moved past: `the SDK's tip is stale`, the checkpoint corrected), it is started again and the
@@ -32,8 +33,8 @@ ENV_FILE="${1:?usage: wrong-batch-correction.sh <local.env>}"
 . "$ROOT/local/ctl.sh"
 [ "$NETWORK" = local ] || die "the local stack only"
 
-# A TREE_ID no event on LEZ carries: the rogue's rebuilt tree stays empty.
-ROGUE_TREE_ID="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+# A registry (config PDA) no message on LEZ addresses: the rogue's rebuilt tree stays empty.
+ROGUE_REGISTRY_ID="logos:local:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 range_of() { sed -E 's/.*correction batch \[([0-9]+)\.\.([0-9]+)\].*/\1 \2/' <<< "$1"; }
 
 lez_rln_env
@@ -47,6 +48,7 @@ for i in $(seq 1 120); do
 done
 [ "$(zone_field sequencer .in_flight)" = "null" ] || die "the sequencer still has a batch in flight"
 superseded_before=$(zone_field indexer .superseded_count)
+parked_before=$(zone_field indexer .parked_count)
 seq_superseded_before=$(zone_field sequencer .superseded_count)
 batches_before=$(zone_field sequencer .batch_count)
 say "before: $batches_before batches, superseded $seq_superseded_before/$superseded_before (sequencer/indexer)"
@@ -58,19 +60,24 @@ rm -rf "$rogue_dir"
 cp -R "$(zone_role_data sequencer)" "$rogue_dir"
 zone_start sequencer
 zone_wait_http sequencer 120
-say "rogue: data dir copied from the sequencer ($rogue_dir)"
+# zone.json names the registry it follows (the config PDA, base58) and the zone refuses a
+# REGISTRY_ID that differs: the rogue's copy is made to name the empty registry.
+jq --arg r "$(hex_to_base58 "${ROGUE_REGISTRY_ID##*:}")" '.registry = $r' "$rogue_dir/zone.json" > "$rogue_dir/zone.json.tmp" \
+    && mv "$rogue_dir/zone.json.tmp" "$rogue_dir/zone.json"
+say "rogue: data dir copied from the sequencer ($rogue_dir), zone.json pointed at $ROGUE_REGISTRY_ID"
 
 trap 'zone_stop rogue -KILL > /dev/null 2>&1 || true' EXIT
 mark_seq=$(log_mark "$(zone_role_log sequencer)")
 mark_idx=$(log_mark "$(zone_role_log indexer)")
 mark_rogue=$(log_mark "$(zone_role_log rogue)")
-zone_start rogue REBUILD_TREE=true TREE_ID="$ROGUE_TREE_ID" POLL_SEC=2
+zone_start rogue REBUILD_TREE=true REGISTRY_ID="$ROGUE_REGISTRY_ID" POLL_SEC=2
 zone_wait_http rogue 120
-zone_wait_log rogue "$mark_rogue" 'tree store dropped' 60 > /dev/null
+zone_wait_log rogue "$mark_rogue" 'the mirrored registry is dropped' 60 > /dev/null
 rogue_line=$(zone_wait_log rogue "$mark_rogue" 'correction batch \[' 300)
 read -r rogue_from rogue_to <<< "$(range_of "$rogue_line")"
 say "rogue: publishes the wrong batch [$rogue_from..$rogue_to] (root of an empty tree)"
-say "sequencer: $(zone_wait_log sequencer "$mark_seq" 'channel entry msg .* adopted on Bedrock' 300)"
+line=$(zone_wait_log sequencer "$mark_seq" 'channel entry msg .* adopted on Bedrock' 300)
+say "sequencer: $line"
 zone_stop rogue -KILL
 
 # The real sequencer's correction, from the same block; a restart if its publish was stale.
@@ -97,7 +104,27 @@ else
     say "sequencer: corrected after $restarted restart"
 fi
 
-say "indexer: $(zone_wait_log indexer "$mark_idx" 'parked' 600)"
+# The indexer parks the wrong batch when Bedrock finalizes it: at once (`parked` in the log) or,
+# when LEZ finality has not reached the batch's last block yet, at a later tick (`N batch(es)
+# decided now that LEZ finality reached them`, no verdict in the line), so the API says:
+# `parked_count` moves, or `stall` is set while the correction is not final yet.
+for i in $(seq 1 120); do
+    [ "$(zone_field indexer .parked_count)" -gt "$parked_before" ] && break
+    [ "$(zone_field indexer .stall)" != "null" ] && break
+    sleep 5
+done
+if [ "$(zone_field indexer .parked_count)" -gt "$parked_before" ]; then
+    say "indexer: parked the wrong batch (parked_count $parked_before -> $(zone_field indexer .parked_count))"
+elif [ "$(zone_field indexer .stall)" != "null" ]; then
+    say "indexer: stalled on the wrong batch: $(zone_field indexer .stall | jq -c '{error}')"
+else
+    die "the indexer neither parked the wrong batch nor stalled within 600 s"
+fi
+if zone_log_has indexer "$mark_idx" 'parked'; then
+    say "indexer: $(log_since "$(zone_role_log indexer)" "$mark_idx" | grep -E -m1 'parked' | cut -c1-200)"
+else
+    say "indexer: decided the wrong batch at a later tick (LEZ finality reached it after Bedrock did)"
+fi
 for i in $(seq 1 60); do
     [ "$(zone_field indexer .stall)" = "null" ] && [ "$(zone_field indexer .superseded_count)" -gt "$superseded_before" ] && break
     sleep 5
@@ -105,7 +132,7 @@ done
 [ "$(zone_field indexer .stall)" = "null" ] || die "the indexer stays stalled after the correction: $(zone_field indexer .stall)"
 [ "$(zone_field indexer .superseded_count)" -gt "$superseded_before" ] || die "the indexer superseded nothing"
 # The wrong batch: parked on the indexer (its error stands), superseded on the sequencer that
-# applied it unjudged, so the sequencer counts one more; neither lists its root.
+# applied it undecided, so the sequencer counts one more; neither lists its root.
 seq_delta=$(( $(zone_field sequencer .superseded_count) - seq_superseded_before ))
 idx_delta=$(( $(zone_field indexer .superseded_count) - superseded_before ))
 [ "$seq_delta" -eq $(( idx_delta + 1 )) ] \

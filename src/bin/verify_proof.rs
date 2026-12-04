@@ -1,4 +1,4 @@
-//! Verify an RLN proof (`generate_proof`'s file) against the valid-root window the Zone
+//! Verify an RLN proof (`generate_proof`'s file) against the valid-root window the zone
 //! node serves: its `GET /roots/{window_size}` answer, the newest roots (at the program's tree
 //! depth) with the batches that carried them to Bedrock, handed in as JSON (`--roots`,
 //! `ZONE_ROOTS`) or fetched from `--zone-url`. This is the validator side of a Module: the proof
@@ -24,12 +24,12 @@ use rln::prelude::{
 use serde::Deserialize;
 
 #[derive(Parser)]
-#[command(about = "Verify an RLN proof against the roots a Zone node serves")]
+#[command(about = "Verify an RLN proof against the roots a zone node serves")]
 struct Args {
-    /// The Zone's `/roots/{window_size}` answer, as JSON; fetched from `zone_url` when absent.
+    /// The zone's `/roots/{window_size}` answer, as JSON; fetched from `zone_url` when absent.
     #[arg(long, env = "ZONE_ROOTS", hide_env_values = true)]
     roots: Option<String>,
-    /// A Zone node's HTTP API (sequencer or indexer), asked when no `roots` are given.
+    /// A zone node's HTTP API (sequencer or indexer), asked when no `roots` are given.
     #[arg(long, default_value = "http://127.0.0.1:3000", env = "ZONE_URL")]
     zone_url: String,
     /// The proof file `generate_proof` wrote.
@@ -56,7 +56,7 @@ struct ProofFile {
     proof_values: String,
 }
 
-/// The Zone's `/roots/{window_size}` answer, the fields read.
+/// The zone's `/roots/{window_size}` answer, the fields read.
 #[derive(Deserialize)]
 struct Roots {
     /// The program's tree depth, the roots' depth.
@@ -126,7 +126,7 @@ fn fr_to_hex(fr: &Fr) -> String {
 }
 
 /// The root of the depth-`DEFAULT_TREE_DEPTH` tree whose only non-empty subtree at `depth` has
-/// root `root`: what a proof made from the Zone's proof carries (`generate_proof` lifts the
+/// root `root`: what a proof made from the zone's proof carries (`generate_proof` lifts the
 /// same way, as a Module does).
 fn lift_root(root: Fr, depth: usize) -> Fr {
     let mut zero = Fr::default();
@@ -223,7 +223,7 @@ async fn run(args: &Args) -> Result<bool> {
     match window.roots.iter().find(|e| lifted(e) == root) {
         Some(entry) => {
             println!(
-                "proof root {root} = the Zone's root to LEZ block {} ({})",
+                "proof root {root} = the zone's root to LEZ block {} ({})",
                 entry.to_lez_block_id,
                 entry.describe()
             );
@@ -245,12 +245,12 @@ async fn run(args: &Args) -> Result<bool> {
             == root =>
         {
             println!(
-                "proof root {root} is the Zone's root at its LEZ head, in no batch yet: the proof \
+                "proof root {root} is the zone's root at its LEZ head, in no batch yet: the proof \
              is refused until a batch carries it"
             )
         }
         None => println!(
-            "proof root {root} is not in the window (taken at the Zone's root {})",
+            "proof root {root} is not in the window (taken at the zone's root {})",
             file.zone_root
         ),
     }
@@ -289,7 +289,7 @@ async fn main() -> ExitCode {
 mod test {
     use super::*;
 
-    /// The Zone's `/roots` answer as read here: extra keys are ignored, a root counts once a
+    /// The zone's `/roots` answer as read here: extra keys are ignored, a root counts once a
     /// batch carries it, finalized when asked.
     #[test]
     fn test_root_entries_count_by_channel_status() {

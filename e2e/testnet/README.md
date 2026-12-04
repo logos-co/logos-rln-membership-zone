@@ -3,7 +3,7 @@
 } -->
 # The testnet target
 
-The Zone against the Logos testnet 0.4. Real LGO, Bedrock finality in hours. `testnet.env`
+The zone against the Logos testnet 0.4. Real LGO, Bedrock finality in hours. `testnet.env`
 names the deployment; `run.sh` runs the whole flow with a PASS/FAIL table; `provision.sh` gives
 the target a funded LEZ payer; `parity.sh` checks the zone's registry against the program's
 on-chain tree and config; the scenarios in `../scenarios/` register and prove. State lives
@@ -24,13 +24,13 @@ identity secrets of the registered memberships, back both up.
    deposit that funds the payer. `curl`, `jq`, `python3`; `yq` for `provision.sh` (it reads the
    node keystore).
 3. A `logos-lez-rln` checkout at the deployed revision, `main` at `ef874a4`, with the host bins
-   built. The old build on the box was another branch, so clean once:
+   built. A checkout built at another revision is cleaned once:
 
    ```bash
    cd ~/logos-lez-rln && git fetch && git checkout main && git pull
    git log -1 --format=%h          # ef874a4
    cargo clean
-   cd lez-rln && cargo build --release --bin mint_payer --bin register_member --bin account_balance --bin fund_account
+   cd lez-rln && cargo build --release --bin mint_payer --bin register_member --bin account_balance
    ```
 
    The host crate does not depend on the RISC0 guest, so this needs no docker. `LEZ_RLN_CHECKOUT`
@@ -114,9 +114,9 @@ PASS       root (no expired leaf at the zone)       on chain d79f0ebb.., zone d7
 INFO       head                                     zone at LEZ block 2978, LEZ sequencer at block 2978; ...
 ```
 
-(i) compares the leaf set by index and, where a batch of the zone carried the leaf, by value
-(the insert change's `rate_commitment`; a leaf no batch carries yet is compared by index only
-and listed). The zone's `live` plus `expired` leaves are the on-chain set: the zone removes an
+(i) compares the leaf set by index and by value (the membership's `rate_commitment` in
+`/memberships`, the leaf itself; the insert change in `/roots` is the fallback for an answer
+without it). The zone's `live` plus `expired` leaves are the on-chain set: the zone removes an
 expired leaf at once, the program at the `Erase`, so with an expired leaf the roots differ by
 design and the root row is `INFO`. Exit 0 when every row is `PASS`, 1 on a `FAIL`, 2 when a
 side could not be read. A transient mismatch while the zone's head trails the LEZ tip (the
@@ -128,5 +128,6 @@ whenever `inconsistencies` moves.
 
 ## Out of scope
 
-Slashing (lez-rln `main` ships no `slash_member`), extend and erase, and the one-machine stack
-`e2e/local/` (v0.3): see `../README.md`.
+Slashing (lez-rln `main` ships no `slash_member`) and extend and erase: see `../README.md`. The
+failure cases (restarts, a wrong batch, LEZ or Bedrock down) run on the one-machine stack,
+`e2e/local/`, not on the testnet.

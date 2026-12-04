@@ -30,6 +30,7 @@
 #   fund    deposit the fewest largest notes worth >= DEPOSIT_AMOUNT, wait for the credit
 #   status  the payer and its key, balances on both sides, the pending deposit, the zone
 
+set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
 . "$ROOT/testnet.env"

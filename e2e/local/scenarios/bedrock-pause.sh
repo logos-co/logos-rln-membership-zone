@@ -7,7 +7,7 @@
 # The dev node is paused for BEDROCK_PAUSE_SEC (default 90). Meanwhile the Zone sequencer
 # must keep answering. After the unpause the node's LIB slot must move again and a new
 # registration must go through end to end (the Zone SDK streams survived), with the indexer
-# agreeing. With BEDROCK_PAUSE_SEC above 780 the Zone's own silence alarm is checked too:
+# agreeing. With BEDROCK_PAUSE_SEC above 780 the zone's own silence alarm is checked too:
 # the warning after 10 min on both channels, and the recovery line afterwards.
 
 set -euo pipefail
@@ -34,8 +34,8 @@ elapsed=0
 while [ "$elapsed" -lt "$PAUSE" ]; do
     sleep 30
     elapsed=$((elapsed + 30))
-    [ "$(zone_field sequencer .mode 2>/dev/null)" = sequencer ] || die "the zone sequencer does not answer with Bedrock paused ($elapsed s)"
-    [ "$(zone_field indexer .mode 2>/dev/null)" = indexer ] || die "the zone indexer does not answer with Bedrock paused ($elapsed s)"
+    [ "$(zone_field sequencer .mode 2>/dev/null)" = sequencer ] || die "the Zone sequencer does not answer with Bedrock paused ($elapsed s)"
+    [ "$(zone_field indexer .mode 2>/dev/null)" = indexer ] || die "the Zone indexer does not answer with Bedrock paused ($elapsed s)"
     say "  $elapsed s paused: both readers answer"
 done
 trap - EXIT
@@ -43,11 +43,13 @@ bedrock_unpause
 bedrock_wait_moving 180
 
 if [ "$PAUSE" -ge 780 ]; then
-    say "zone: $(zone_wait_log sequencer "$mark" 'no Bedrock block from the Zone SDK' 60)"
-    say "zone: $(zone_wait_log sequencer "$mark" 'Bedrock blocks reach both Zone SDK streams again' 300)"
+    line=$(zone_wait_log sequencer "$mark" 'no Bedrock block from the Zone SDK' 60)
+    say "zone: $line"
+    line=$(zone_wait_log sequencer "$mark" 'Bedrock blocks reach both Zone SDK streams again' 300)
+    say "zone: $line"
 fi
-if zone_log_has sequencer "$mark" 'that stream is dead'; then
-    die "the Zone SDK stream died during the pause: $(log_since "$(zone_role_log sequencer)" "$mark" | grep -E -m1 'stream is dead')"
+if zone_log_has sequencer "$mark" 'streams? (is|are) dead'; then
+    die "the Zone SDK stream died during the pause: $(log_since "$(zone_role_log sequencer)" "$mark" | grep -E -m1 'streams? (is|are) dead')"
 fi
 
 read -r leaf_index id_commitment <<< "$(register_submit)"

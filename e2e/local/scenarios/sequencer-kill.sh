@@ -25,20 +25,23 @@ zone_wait_http sequencer 30
 zone_wait_http indexer 30
 zone_wait_agree 300
 
-read -r leaf_index id_commitment <<< "$(register_submit)"
+# The registration is watched at the indexer, so the kill lands as soon as the leaf's LEZ block
+# is adopted: before or while the sequencer publishes the batch carrying it.
+read -r leaf_index id_commitment <<< "$(ZONE_HTTP="$ZONE_INDEXER_HTTP" register_submit)"
 zone_stop sequencer -KILL
 
 mark=$(log_mark "$(zone_role_log sequencer)")
 zone_start sequencer
 zone_wait_http sequencer 120
-say "reconciled: $(zone_wait_log sequencer "$mark" 'chain: channel tip|chain: channel not on chain yet' 180)"
+line=$(zone_wait_log sequencer "$mark" 'chain: channel tip|chain: channel not on chain yet' 180)
+say "reconciled: $line"
 if zone_log_has sequencer "$mark" 'recorded in flight never chained'; then
     say "a publish recorded in flight before the kill never chained: dropped on restart"
 fi
 
 membership_wait_batched "$id_commitment" 600 > /dev/null
 inserts=$(zone_at sequencer /roots/50 | jq --argjson leaf "$leaf_index" \
-    '[.roots[].batches[] | select(.superseded == false and .error == null) | .changes[]
+    '[.roots[].batches[] | select(.superseded == false) | .changes[]
       | select(.leaf_index == $leaf and .kind == "insert")] | length')
 [ "$inserts" = 1 ] || die "leaf $leaf_index is inserted by $inserts applied batches, not one"
 if zone_log_has sequencer "$mark" 'would not apply|panicked'; then

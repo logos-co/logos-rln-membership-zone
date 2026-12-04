@@ -1,4 +1,4 @@
-//! The RLN Membership Zone node (the RLN Membership Zone LIP in logos-lips), on the Logos
+//! The RLN Membership Zone node (the RLN Membership Zone RFC in logos-lips), on the Logos
 //! testnet: one binary, two modes.
 //!
 //! Both follow two channels on Bedrock through the Zone SDK and nothing else, each kept as a

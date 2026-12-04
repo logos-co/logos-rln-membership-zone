@@ -326,6 +326,22 @@ print(n.to_bytes(32, "big").hex())
 EOF
 }
 
+# A 64-hex account id as base58 (the form the zone, parity.sh and the env files take ids in;
+# the local target needs it because lez-rln `run_setup` prints the program ids in hex).
+hex_to_base58() {
+    python3 -I - "$1" <<'EOF'
+import sys
+alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+raw = bytes.fromhex(sys.argv[1].strip().removeprefix("0x"))
+n = int.from_bytes(raw, "big")
+out = ""
+while n:
+    n, r = divmod(n, 58)
+    out = alphabet[r] + out
+print("1" * (len(raw) - len(raw.lstrip(b"\0"))) + out)
+EOF
+}
+
 # The environment the lez-rln binaries at ef874a4 read (lez-rln/src/rln/client.rs,
 # program_ids.rs; the LEZ v0.4.1 wallet crate), and the wallet config beside the storage:
 #   LEE_WALLET_HOME_DIR              the wallet dir (wallet_config.json, storage.json)

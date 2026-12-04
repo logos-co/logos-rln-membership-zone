@@ -5,8 +5,8 @@
 #   bash e2e/local/scenarios/sequencer-restart.sh e2e/local/local.env
 #
 # The sequencer is stopped (SIGTERM). A registration lands on LEZ and its block is adopted on
-# Bedrock meanwhile (the indexer sees the membership active, with no batch yet). On restart
-# the sequencer must find its channel tip as its own newest batch, apply the LEZ blocks it
+# Bedrock meanwhile (the indexer sees the membership in the tree and active, no batch yet). On
+# restart the sequencer must find its channel tip as its own newest batch, apply the LEZ blocks it
 # missed, and publish the batch carrying the registration, chained right after the old tip
 # (`from_lez_block_id` = old `to_lez_block_id` + 1). The indexer agrees afterwards.
 
@@ -30,23 +30,25 @@ old_to=$(zone_field sequencer .newest_published.to_lez_block_id)
 say "newest batch ends at LEZ block $old_to"
 
 zone_stop sequencer
-read -r leaf_index id_commitment <<< "$(register_submit)"
+# The sequencer is down, so the registration is watched at the indexer.
+read -r leaf_index id_commitment <<< "$(ZONE_HTTP="$ZONE_INDEXER_HTTP" register_submit)"
 
 say "the registration must reach Bedrock while the sequencer is down: watching the indexer"
 for i in $(seq 1 60); do
     answer=$(zone_at indexer "/merkle_proof/$id_commitment" 2>/dev/null) || answer=""
-    [ "$(printf '%s' "$answer" | jq -r '.active' 2>/dev/null)" = "true" ] && break
+    [ "$(printf '%s' "$answer" | jq -r '.in_tree == true and .status == "active"' 2>/dev/null)" = "true" ] && break
     [ $((i % 6)) -eq 0 ] && say "  $((i / 6)) min: $(membership_status "$answer")"
     sleep 10
 done
-[ "$(printf '%s' "$answer" | jq -r '.active' 2>/dev/null)" = "true" ] || die "the indexer did not see leaf $leaf_index active within 10 min"
+[ "$(printf '%s' "$answer" | jq -r '.in_tree == true and .status == "active"' 2>/dev/null)" = "true" ] || die "the indexer did not see leaf $leaf_index active within 10 min"
 [ "$(printf '%s' "$answer" | jq -r '.proof')" = "null" ] || die "the indexer has a path for leaf $leaf_index while the sequencer is down"
 say "indexer: leaf $leaf_index active on Bedrock, no batch carries it (the sequencer is down)"
 
 mark=$(log_mark "$(zone_role_log sequencer)")
 zone_start sequencer
 zone_wait_http sequencer 120
-say "reconciled: $(zone_wait_log sequencer "$mark" 'chain: channel tip .* is our (newest|last landed) batch' 180)"
+line=$(zone_wait_log sequencer "$mark" 'chain: channel tip .* is our (newest|last landed) batch' 180)
+say "reconciled: $line"
 
 membership=$(membership_wait_batched "$id_commitment" 600)
 to=$(printf '%s' "$membership" | jq -r '.proof.to_lez_block_id')

@@ -1,8 +1,8 @@
-//! Generate an RLN proof for a membership a Zone node serves: the Merkle proof path is
-//! the Zone's `GET /merkle_proof/{id_commitment}` answer, handed in as JSON (`--merkle-proof`,
+//! Generate an RLN proof for a membership a zone node serves: the Merkle proof path is
+//! the zone's `GET /merkle_proof/{id_commitment}` answer, handed in as JSON (`--merkle-proof`,
 //! `ZONE_MERKLE_PROOF`) or fetched from `--zone-url`; the identity secret comes from the caller
 //! (`register_member` prints it as `IDENTITY_SECRET_HASH`); the proof goes to a JSON file for
-//! `verify_proof`. This is what a Module does with the Zone's answer, minus the libp2p hop.
+//! `verify_proof`. This is what a Module does with the zone's answer, minus the libp2p hop.
 //!
 //! ```bash
 //! ZONE_MERKLE_PROOF=$(curl -s localhost:3000/merkle_proof/<id_commitment>) \
@@ -22,13 +22,13 @@ use rln::prelude::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
-#[command(about = "RLN proof for a membership a Zone node serves")]
+#[command(about = "RLN proof for a membership a zone node serves")]
 struct Args {
-    /// The Zone's `/merkle_proof/{id_commitment}` answer, as JSON; fetched from `zone_url`
+    /// The zone's `/merkle_proof/{id_commitment}` answer, as JSON; fetched from `zone_url`
     /// when absent.
     #[arg(long, env = "ZONE_MERKLE_PROOF", hide_env_values = true)]
     merkle_proof: Option<String>,
-    /// A Zone node's HTTP API (sequencer or indexer), asked when no `merkle_proof` is given.
+    /// A zone node's HTTP API (sequencer or indexer), asked when no `merkle_proof` is given.
     #[arg(long, default_value = "http://127.0.0.1:3000", env = "ZONE_URL")]
     zone_url: String,
     /// The identity secret, 32 bytes little-endian in hex (`IDENTITY_SECRET_HASH` of
@@ -38,7 +38,7 @@ struct Args {
     /// The identity commitment, 32 bytes little-endian in hex; must be `poseidon(secret)`.
     #[arg(long, env = "RLN_ID_COMMITMENT")]
     id_commitment: String,
-    /// The membership's rate limit; the Zone's `rate_commitment` must be
+    /// The membership's rate limit; the zone's `rate_commitment` must be
     /// `poseidon(id_commitment, user_message_limit)`.
     #[arg(long, default_value_t = 100)]
     user_message_limit: u64,
@@ -59,7 +59,7 @@ struct Args {
     out: PathBuf,
 }
 
-/// The Zone's `/merkle_proof/{id}` answer, the fields the proof needs.
+/// The zone's `/merkle_proof/{id}` answer, the fields the proof needs.
 #[derive(Deserialize)]
 struct Membership {
     leaf_index: u64,
@@ -91,7 +91,7 @@ struct ProofFile {
     user_message_limit: u64,
     id_commitment: String,
     leaf_index: u64,
-    /// The Zone's root the proof was taken at (the program's depth), its depth, and the LEZ
+    /// The zone's root the proof was taken at (the program's depth), its depth, and the LEZ
     /// block.
     zone_root: String,
     zone_depth: usize,
@@ -178,7 +178,7 @@ async fn main() -> Result<()> {
     let rate_commitment = Hasher::<PoseidonHash>::hash_pair(id_commitment, user_message_limit);
     if fr_to_hex(&rate_commitment) != path.rate_commitment {
         bail!(
-            "the Zone's rate_commitment is not poseidon(id_commitment, {}): another rate limit",
+            "the zone's rate_commitment is not poseidon(id_commitment, {}): another rate limit",
             args.user_message_limit
         );
     }
@@ -190,7 +190,7 @@ async fn main() -> Result<()> {
     let mut identity_path_index = path.identity_path_index.clone();
     if path_elements.len() != path.depth || identity_path_index.len() != path.depth {
         bail!(
-            "the Zone's proof has {} elements for depth {}",
+            "the zone's proof has {} elements for depth {}",
             path_elements.len(),
             path.depth
         );
@@ -232,7 +232,7 @@ async fn main() -> Result<()> {
     let lifted = lift_root(fr_from_hex(&path.root, "root")?, path.depth);
     if values.root() != lifted {
         bail!(
-            "the proof's root {} is not the Zone's root {} lifted to depth {DEFAULT_TREE_DEPTH}: \
+            "the proof's root {} is not the zone's root {} lifted to depth {DEFAULT_TREE_DEPTH}: \
              the path does not match the tree",
             fr_to_hex(&values.root()),
             path.root
@@ -282,7 +282,7 @@ async fn main() -> Result<()> {
 mod test {
     use super::*;
 
-    /// The Zone's `/merkle_proof` answers as read here: a membership a batch carries, with its
+    /// The zone's `/merkle_proof` answers as read here: a membership a batch carries, with its
     /// proof at the newest valid root; one in the tree no batch carries yet (no proof); and the
     /// lift of a root to Zerokit's depth is the root of the tree with that subtree alone.
     #[test]

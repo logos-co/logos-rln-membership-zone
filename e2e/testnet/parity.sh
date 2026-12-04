@@ -179,7 +179,7 @@ rows = []
 def row(check, ok, detail):
     rows.append(("PASS" if ok else "FAIL", check, detail))
 
-# (i) leaves: the same index set, the same value where the zone's batches say it.
+# (i) leaves: the same index set, the same value at every index.
 only_chain = sorted(set(chain_leaves) - set(zone_leaves))
 only_zone = sorted(set(zone_leaves) - set(chain_leaves))
 both = set(chain_leaves) & set(zone_leaves)
@@ -193,7 +193,7 @@ if only_zone:
 if differ:
     detail += f"; value differs at: {differ}"
 if unknown:
-    detail += f"; index only, no batch carries them yet: {unknown}"
+    detail += f"; index only, the zone serves no value for: {unknown}"
 row("(i)   leaves (index, value)", not (only_chain or only_zone or differ), detail)
 
 # (ii) next_index, and the depth
