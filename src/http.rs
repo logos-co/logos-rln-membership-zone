@@ -20,7 +20,7 @@ use axum::{
     routing::get,
 };
 use lee::AccountId;
-use rln_layouts::{TREE_DEPTH, TREE_LEAVES};
+use rln_layouts::{LEAF_CAPACITY, MEMBERSHIP_TREE_DEPTH};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -297,7 +297,6 @@ fn root_ref(entry: Option<EntryView>) -> Value {
 fn config_view(head: &Registry) -> Value {
     match head.config() {
         Some(c) => json!({
-            "merkle_program_id": hex::encode(c.merkle_program_id),
             "tree_id": hex::encode(c.tree_id),
             "price_per_unit": c.price_per_unit.to_string(),
             "treasury_account_id": hex::encode(c.treasury_account_id),
@@ -309,6 +308,7 @@ fn config_view(head: &Registry) -> Value {
                 c.grace_period_duration_for_new_memberships_sec,
             "min_rate_limit": c.min_rate_limit,
             "max_rate_limit": c.max_rate_limit,
+            "next_index": c.next_index,
         }),
         None => Value::Null,
     }
@@ -327,9 +327,9 @@ async fn summary(State(app): State<AppState>) -> Json<Value> {
         "mode": app.mode,
         "config": config_view(head),
         "tree": {
-            "depth": TREE_DEPTH,
+            "depth": MEMBERSHIP_TREE_DEPTH,
             "next_index": head.next_index(),
-            "capacity": TREE_LEAVES,
+            "capacity": LEAF_CAPACITY,
             "live_leaf_count": head.live().len(),
             "expired_leaf_count": head.expired().len(),
         },
@@ -386,7 +386,7 @@ async fn roots(State(app): State<AppState>, Path(window_size): Path<usize>) -> J
             json!({
                 "id_commitment": hex::encode(id_commitment),
                 "identity_secret": m.identity_secret.map(hex::encode),
-                "leaf_index": m.leaf_index,
+                "leaf_index": m.leaf_index(),
                 "lez_block_id": m.ended.map(|(_, at)| at.lez_block_id),
                 "lez_tx_hash": m.ended.map(|(_, at)| at.lez_tx_hash.to_string()),
             })
@@ -394,7 +394,7 @@ async fn roots(State(app): State<AppState>, Path(window_size): Path<usize>) -> J
         .collect();
     with_head(
         &state,
-        json!({ "depth": TREE_DEPTH, "roots": roots, "slashed": slashed }),
+        json!({ "depth": MEMBERSHIP_TREE_DEPTH, "roots": roots, "slashed": slashed }),
     )
 }
 
@@ -405,7 +405,7 @@ async fn roots(State(app): State<AppState>, Path(window_size): Path<usize>) -> J
 fn membership_view(id_commitment: [u8; 32], m: &Membership, now_ms: u64) -> Value {
     json!({
         "id_commitment": hex::encode(id_commitment),
-        "leaf_index": m.leaf_index,
+        "leaf_index": m.leaf_index(),
         "rate_limit": m.state.rate_limit,
         "rate_commitment": hex::encode(m.rate_commitment),
         "grace_period_start_timestamp_ms": m.state.grace_period_start_timestamp_ms,
@@ -463,11 +463,11 @@ async fn merkle_proof(
     let proof = state
         .zone
         .head_state()
-        .proof(membership.leaf_index)
+        .proof(membership.leaf_index())
         .filter(|(leaf, _)| membership.in_tree && *leaf == membership.rate_commitment)
         .map(|(leaf, proof)| {
             json!({
-                "depth": TREE_DEPTH,
+                "depth": MEMBERSHIP_TREE_DEPTH,
                 "rate_commitment": hex::encode(leaf),
                 "path_elements": proof
                     .path_elements()
@@ -583,7 +583,6 @@ mod test {
             tree_id: tree_id(),
             id_commitment: fr_to_bytes_le(&keys.id_commitment()),
             identity_secret: fr_to_bytes_le(&keys.identity_secret()),
-            leaf_index: 0,
         };
         RegistryMessage {
             tx_hash: HashType([tx; 32]),
@@ -695,7 +694,7 @@ mod test {
         };
         assert_eq!(carried["proof"]["root"], json!(first_root));
         assert_eq!(carried["proof"]["to_lez_block_id"], 3);
-        assert_eq!(carried["proof"]["depth"], TREE_DEPTH);
+        assert_eq!(carried["proof"]["depth"], MEMBERSHIP_TREE_DEPTH);
         assert_eq!(carried["rate_limit"], 100);
         assert_eq!(carried["status"], json!("active"));
         assert_eq!(carried["in_tree"], true);
@@ -730,7 +729,7 @@ mod test {
         assert_eq!(batched["proof"]["to_lez_block_id"], 4);
         assert_eq!(
             batched["proof"]["path_elements"].as_array().unwrap().len(),
-            TREE_DEPTH
+            MEMBERSHIP_TREE_DEPTH
         );
         // Slashed in block 5: out of the tree, no proof, the transaction named; /memberships
         // agrees.
@@ -873,14 +872,16 @@ mod test {
         assert_eq!(overview["tree_id"], json!(hex::encode(tree_id())));
         assert_eq!(overview["config"]["total_registrations"], 1);
         assert_eq!(overview["config"]["current_total_rate_limit"], 100);
+        assert_eq!(overview["config"]["next_index"], 1);
+        assert!(overview["config"].get("merkle_program_id").is_none());
         assert_eq!(overview["config"]["price_per_unit"], json!("10000"));
-        assert_eq!(overview["tree"]["depth"], TREE_DEPTH);
+        assert_eq!(overview["tree"]["depth"], MEMBERSHIP_TREE_DEPTH);
         assert_eq!(overview["tree"]["next_index"], 1);
         assert_eq!(overview["messages"]["register"], 1);
         assert_eq!(overview["inconsistencies"], 0);
         let Json(roots) = roots(State(app.clone()), Path(5)).await;
         assert_eq!(roots["roots"].as_array().unwrap().len(), 1);
-        assert_eq!(roots["depth"], TREE_DEPTH);
+        assert_eq!(roots["depth"], MEMBERSHIP_TREE_DEPTH);
         let (code, _) = merkle_proof(State(app.clone()), Path(hex::encode([9; 32])))
             .await
             .unwrap_err();
@@ -958,7 +959,7 @@ mod test {
         assert_eq!(overview["lez"]["adopted_block_id"], 3);
         assert_eq!(overview["lez"]["finalized_block_id"], 0);
         assert_eq!(overview["tree"]["live_leaf_count"], 1);
-        assert_eq!(overview["tree"]["capacity"], TREE_LEAVES);
+        assert_eq!(overview["tree"]["capacity"], LEAF_CAPACITY);
         assert!(overview["stall"].is_null());
         assert_eq!(overview["head"]["lez_block_id"], 3);
         assert_eq!(overview["newest_finalized"]["to_lez_block_id"], 1);
@@ -990,7 +991,7 @@ mod test {
         );
         assert_eq!(
             by_index["proof"]["path_elements"].as_array().unwrap().len(),
-            TREE_DEPTH
+            MEMBERSHIP_TREE_DEPTH
         );
         let Json(by_id) = merkle_proof(State(app.clone()), Path(id)).await.unwrap();
         assert_eq!(by_id["leaf_index"], 0);

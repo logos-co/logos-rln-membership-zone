@@ -12,37 +12,15 @@ messages: anyone who reads the LEZ blocks computes the same tree. This zone comp
 publishes the roots as batches on Bedrock; Zone indexers compute it too, check every batch, and
 serve the registry to the RLN Modules ([RLN-API](https://lip.logos.co/anoncomms/raw/rln-api.html)).
 Deposits, refunds and slashing stay in the registration program; the Module holds no tree. The
-zone mirrors the program's own tree: depth 9, 512 leaves, the same leaf at the same index, so
-every leaf compares one to one with the on-chain tree; on top of it the zone removes a leaf when
-its membership expires, so no valid root ever holds an expired member.
-
-## Status
-
-Prototype on the Logos testnet 0.4: the registration program is deployed on LEZ v0.4.1 (live
-since 2026-12-01), the sequencer publishes on the channel `rln-membership-zone:testnet:v0.4-1`
-and an indexer decides every batch. The L1 hard fork to 0.4 activates at Bedrock slot 5,100,000
-(2026-12-07 15:10 UTC); the node must run 0.4.0 and the zone's pins follow it. The Module side is
-not written.
-
-- **Specification**: the RLN Membership Zone RFC,
-  [logos-lips PR #548](https://github.com/logos-co/logos-lips/pull/548)
-  ([`docs/anoncomms/raw/rln-membership-zone.md`](https://github.com/logos-co/logos-lips/blob/docs/rln-membership-zone/docs/anoncomms/raw/rln-membership-zone.md)
-  on the branch; `https://lip.logos.co/anoncomms/raw/rln-membership-zone.html` once merged):
-  the design, its decisions, the deployment parameters and what comes later.
-- **Node** (`src/`, bin `zone`): one binary, two modes, the same HTTP registry API. Both read
-  two channels on Bedrock through the Zone SDK and nothing else: the LEZ channel, whose
-  inscriptions are the LEZ blocks, and the zone channel, whose inscriptions are the batches.
-  The **sequencer** mirrors the registry from the LEZ blocks adopted on Bedrock, publishes
-  batches on the zone channel and follows them to finality. The **indexer** decides each batch
-  against the tree of the LEZ blocks finalized on Bedrock: the watchdog of the sequencer, no
-  accredited key, no funds.
-- **Not yet written**: the Module side, and the program redesign (no on-chain tree, depth 20)
-  planned for v0.5.
+zone derives the depth-20 membership tree (`MEMBERSHIP_TREE_DEPTH = 20`, 2^20 = 1,048,576 leaves)
+from the registration program's LEZ transactions, with each leaf at the `next_index` assigned on
+chain; on top of it the zone removes a leaf when its membership expires, so no valid root ever
+holds an expired member.
 
 ## How it works
 
 ```text
-Module --Register / Extend / Slash / Erase--> LEZ registration program  (deposit, config, membership PDAs, on-chain tree)
+Module --Register / Extend / Slash / Erase--> LEZ registration program  (deposit, config, membership PDAs)
                                                    |
                                                    v  LEZ blocks, from the LEZ channel on Bedrock (adopted / finalized)
                           Zone sequencer --batch--> Bedrock             (changes + root_after, on the zone channel)
@@ -64,8 +42,8 @@ Module --Register / Extend / Slash / Erase--> LEZ registration program  (deposit
 4. The Module reads its registry access (a node's API, the zone channel through its own node,
    or its own indexer): the valid roots, its Merkle proof at the newest one, its membership and
    the LEZ clock. It proves against the newest valid root and accepts proofs against any root in
-   the window, as RLN-API specifies. The proof is made at depth 9; the Module lifts it to the
-   depth of the Zerokit circuit with the zero ladder of the same hash.
+   the window, as RLN-API specifies. The proof is made at depth 20, matching the Zerokit circuit
+   directly (no lifting required).
 
 The zone holds no funds. A sequencer can omit a change, which is provable censorship, but that
 only pauses the registry at the indexers until a correct batch arrives.
@@ -120,7 +98,7 @@ the transaction hash, counted (`inconsistencies` in `/`), and skipped.
 src/                              the node: sequencer and indexer (MODE), HTTP registry API; src/bin/ the proof tools
   src/main.rs                     configuration, the two Zone SDK readers (LEZ channel, zone channel), the loop
   src/lez.rs                      the LEZ channel adapter: LEZ's borsh Block hash-checked, the registry's messages of its successful transactions (root call, deliveries, receipts)
-  src/registry.rs                 the registry as the zone mirrors it: ConfigState, memberships, the depth-9 tree, the derivation rules; the LEZ chain as two tiers (final + head)
+  src/registry.rs                 the registry as the zone mirrors it: ConfigState, memberships, the depth-20 tree, the derivation rules; the LEZ chain as two tiers (final + head)
   src/batch.rs                    batch wire format (protobuf)
   src/channel.rs                  the zone channel as a consumer keeps it: final tier, view, replay, corrections, supersession
   src/publish.rs                  the zone channel through the Zone SDK: start-up checks, extension, conflict, finality, the finality scan, the sequencer's tick, publish, the L1 watchdog
@@ -138,7 +116,7 @@ systemd/                          user units to run the sequencer and an indexer
 Pins, all in `Cargo.toml`: the `logos-blockchain` crates at the node tag `0.4.0`; the Zone SDK
 (`logos-blockchain-zone-sdk`, its own repository) at `v0.2.1`, the pair LEZ v0.4.1 uses; LEZ's
 `common`, `lee` and `lee_core` at the LEZ tag `v0.4.1`; the program's layouts (`rln-layouts`) at
-`logos-lez-rln` commit `ef874a4`, the revision the testnet 0.4 programs were deployed from;
+`logos-lez-rln` (`rln-layouts` at commit `5fc14a9`: depth 20, no on-chain merkle program);
 Zerokit (`rln`, `zerokit_utils`) `3.1.0` from crates.io.
 
 ## Run it
@@ -195,7 +173,7 @@ sets the testnet 0.4 values where they differ.
 | `FUNDING_PK` | | Node wallet key paying the batches (`PoWClaim`); the sequencer needs it, an indexer ignores it |
 | `MAX_TX_FEE` | 1000000 | Fee cap per publish, atomic units |
 | `PRIORITY_FEE_PERCENT` | 12 | Reserve over the mandatory fee, the excess is a tip; block builders take the mempool FIFO, so it buys nothing on the testnet |
-| `ZONE_CHANNEL_NAME` | `rln-membership-zone:testnet:v0.4-1` | Zone channel id = `sha256(ZONE_CHANNEL_NAME)`; the default is the testnet 0.4 channel |
+| `ZONE_CHANNEL_NAME` | `rln-membership-zone:testnet:v0.5-1` | Zone channel id = `sha256(ZONE_CHANNEL_NAME)`; the default is the testnet 0.5 channel |
 | `ZONE_CHANNEL_ID` | | Zone channel id (64 hex), overriding the name |
 | `LEZ_CHANNEL_ID` | `0404...04` | The LEZ channel on Bedrock: the LEZ blocks come from its inscriptions, through the Zone SDK; the default is the channel LEZ v0.4.1 inscribes on the testnet. The node must have it on chain or the zone refuses to start |
 | `LEZ_FIRST_SLOT` | required | Bedrock slot of the LEZ channel's genesis: a fresh store reads the LEZ channel from the first finalized Bedrock block at or after it (the registry's `Initialize` must come after it). Testnet 0.4: `4500000` (LEZ block 2 is at about slot 4,518,100, 2026-11-30 21:31 UTC) |
@@ -368,15 +346,16 @@ SDK's word for where it stands on Bedrock, `pending` (published, no Bedrock bloc
 it). 32-byte field elements and LEZ hashes are hex (field elements little-endian, RLN-API
 Appendix B), account ids base58 as LEZ prints them, the `registry_id` and the `tree_id` hex;
 counts end in `_count`; a value that does not apply is `null`, never absent. Every root and
-proof comes with the tree's `depth`, the program's (9).
+proof comes with the tree's `depth` (20).
 
 - `/` serves `registry_id`, `registration_program`, `tree_id` (`null` until the registry's
   `Initialize` was read), `lez_channel_id`, `zone_channel_id`, `mode`, `config` (the mirrored
-  `ConfigState`: `merkle_program_id`, `tree_id`, `price_per_unit` as a decimal string,
+  `ConfigState`: `tree_id`, `price_per_unit` as a decimal string,
   `treasury_account_id`, `total_registrations`, `max_total_rate_limit`,
   `current_total_rate_limit`, `active_duration_for_new_memberships_sec`,
-  `grace_period_duration_for_new_memberships_sec`, `min_rate_limit`, `max_rate_limit`; the two
-  32-byte ids in hex), `tree` (`depth`, `next_index`, `capacity`, `live_leaf_count`,
+  `grace_period_duration_for_new_memberships_sec`, `min_rate_limit`, `max_rate_limit`,
+  `next_index`; the two 32-byte ids in hex), `tree` (`depth`, `next_index`, `capacity`,
+  `live_leaf_count`,
   `expired_leaf_count`), `messages` (`register`, `extend`, `slash`, `erase`: the registry's
   messages applied), `inconsistencies`, `reverted` (transactions to the registration program
   their receipts say the program reverted: nothing applied), `clock_regressions` (LEZ blocks
@@ -411,25 +390,21 @@ proof comes with the tree's `depth`, the program's (9).
   `lez_block_id` and `lez_tx_hash`; `registered` also `payer`, the account that paid the
   `Register`, base58; `ended_at` `null` while not ended), `newest_published`,
   `newest_finalized`, and `proof` (the Merkle proof at the newest valid root, the tree of the
-  newest batch that applied: `depth`, `rate_commitment`, `path_elements` (9), `identity_path_index`
-  (9), `root`, `to_lez_block_id`; `null` while no batch carries the leaf, or once it left that
+  newest batch that applied: `depth`, `rate_commitment`, `path_elements` (20), `identity_path_index`
+  (20), `root`, `to_lez_block_id`; `null` while no batch carries the leaf, or once it left that
   tree).
 - `/memberships` lists `live` (the leaf is in the tree), `expired` (the expiry step removed the
   leaf, no `Erase` yet) and `ended` (a `Slash` or an `Erase`) memberships at the LEZ head, by
-  leaf index, with the same keys as `/merkle_proof` minus the proof. `live` plus `expired` are
-  the leaves the program's tree holds.
+  leaf index, with the same keys as `/merkle_proof` minus the proof.
 
-## Parity with the on-chain tree
+## Parity with on-chain `ConfigState`
 
-The zone and the program hold the same tree up to the expiry step, so the two are compared leaf
-by leaf: every non-empty leaf of the on-chain tree main account `(index, value)` must be the
-zone's leaf at that index among `live` plus `expired` memberships, and the zone must hold no
-other leaf; the on-chain `next_index` must be the zone's `tree.next_index`; the on-chain
-`ConfigState` counters (`total_registrations`, `current_total_rate_limit`) must be the zone's
-`config`. The roots are compared only while the zone holds no expired leaf (then they must be
-equal); with one, the zone's root lacks the expired-not-erased leaves on purpose.
-`bash e2e/testnet/parity.sh` does the check against the public LEZ sequencer JSON-RPC (the one
-place that RPC is used; the zone itself never calls it) and prints a PASS/FAIL table; see
+In RLN 0.5 there is no on-chain Merkle tree program; the registration program holds `ConfigState`
+(including `next_index`) and `MembershipState` (including `leaf_index`), while the zone derives
+the depth-20 tree from the LEZ blocks. `bash e2e/testnet/parity.sh` reads `ConfigState` from the
+public LEZ sequencer JSON-RPC (the one place that RPC is used; the zone itself never calls it)
+and checks `tree.depth` (20), `tree.capacity` (2^20), `next_index`, `total_registrations`,
+`current_total_rate_limit`, and every immutable `ConfigState` field against the zone's `/`; see
 `e2e/testnet/README.md`. Run it after a fresh replay, after every program or decoder change, and
 whenever `inconsistencies` moves.
 
@@ -443,7 +418,7 @@ curl -s localhost:8080/cryptarchia/info | jq '.cryptarchia_info | {slot, height,
 curl -s localhost:8080/wallet/$(yq .public_keys.PoWClaim ~/keystore.yaml)/balance | jq
 curl -s localhost:8080/mempool/view | jq
 echo "LEZ lag: $(( $(curl -s localhost:8080/cryptarchia/info | jq '.cryptarchia_info.slot') - $(curl -s localhost:8080/channel/0404040404040404040404040404040404040404040404040404040404040404 | jq '.tip_slot') )) slots"   # < 500 as a rule
-bash e2e/testnet/parity.sh    # the zone's leaves and counters against the on-chain tree
+bash e2e/testnet/parity.sh    # the zone's ConfigState counters and next_index against on chain
 ```
 
 Worth watching: the wallet balance before and after a batch lands (the real fee), `lib_slot`
@@ -562,16 +537,16 @@ cargo clippy --all-targets -- -D warnings
 The unit tests cover the LEZ read path (a hand-built 0.4.1 block with receipts: a reverted
 `Register` skipped, a `Register` delivered by a privacy-preserving transaction, every message
 variant told apart by registry and receiver, a forged header hash refused), the derivation rules
-(a `Register` sets the leaf at the program's index and its proof, which proves under Zerokit at
-the program's depth lifted to the circuit's; expiry removes it at the LEZ timestamp; `Extend`
-puts it back; `Slash` ends it and uncounts it), the state files surviving a reopen, a crash
-between two writes and a torn line, the LEZ chain (adopted blocks replayed over the final tier,
-a reorg replaying them, finality moving them), the zone channel (final tier, view, parked and
-waiting batches, orphaned batches published again, corrections) and the HTTP answers. They are
-the last unit tests written: from here the logic is exercised end to end on the testnet
-(`e2e/testnet/`: a replay from the LEZ channel genesis, then `parity.sh` against the on-chain
-tree) and on one machine (`e2e/local/`: the Bedrock dev node, a LEZ sequencer, the lez-rln programs
-and both zone roles; eleven scenarios, from register to a wrong batch corrected).
+(a `Register` sets the leaf at the program's index and its depth-20 proof, which proves directly
+under Zerokit; expiry removes it at the LEZ timestamp; `Extend` puts it back; `Slash` ends it and
+uncounts it), the state files surviving a reopen, a crash between two writes and a torn line, the
+LEZ chain (adopted blocks replayed over the final tier, a reorg replaying them, finality moving
+them), the zone channel (final tier, view, parked and waiting batches, orphaned batches published
+again, corrections) and the HTTP answers. They are the last unit tests written: from here the
+logic is exercised end to end on the testnet (`e2e/testnet/`: a replay from the LEZ channel
+genesis, then `parity.sh` against on-chain `ConfigState`) and on one machine (`e2e/local/`: the
+Bedrock dev node, a LEZ sequencer, the lez-rln program and both zone roles; eleven scenarios,
+from register to a wrong batch corrected).
 
 ## References
 

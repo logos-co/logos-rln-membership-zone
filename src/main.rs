@@ -43,6 +43,7 @@ use lb_zone_sdk::{
 use lee::AccountId;
 use rand::{RngCore, thread_rng};
 use reqwest::Url;
+use rln_layouts::MEMBERSHIP_TREE_DEPTH;
 use sha2::{Digest as _, Sha256};
 use tracing::{error, info, warn};
 
@@ -104,7 +105,7 @@ struct Args {
     /// Name of the zone channel: its id is `sha256(name)`.
     #[arg(
         long,
-        default_value = "rln-membership-zone:testnet:v0.4-1",
+        default_value = "rln-membership-zone:testnet:v0.5-1",
         env = "ZONE_CHANNEL_NAME"
     )]
     zone_channel_name: String,
@@ -420,7 +421,7 @@ async fn main() -> Result<()> {
             )
         );
         info!(
-            "registry: {} on program {registration}, tree_id {}",
+            "registry: {} on program {registration}, tree_id {}, depth {MEMBERSHIP_TREE_DEPTH}",
             registry_id.canonical(),
             state
                 .head()

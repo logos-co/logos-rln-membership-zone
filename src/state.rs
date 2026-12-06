@@ -21,6 +21,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use lb_core::mantle::ops::channel::MsgId;
 use lee::AccountId;
 use prost::Message as _;
+use rln_layouts::MEMBERSHIP_TREE_DEPTH;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -99,6 +100,10 @@ struct PendingChangeRecord {
 struct ZoneState {
     /// The registry's config PDA, base58: another registry's store is refused.
     registry: String,
+    /// Depth of the Merkle tree whose roots the zone channel carries; a mismatch (or a legacy
+    /// file without one) is refused on start.
+    #[serde(default)]
+    tree_depth: Option<usize>,
     /// The view in its persisted form (`ZoneChain::encode_view`), hex.
     view: String,
     scan_cursor: Option<FinalityScanCursor>,
@@ -314,14 +319,22 @@ impl NodeState {
 
     fn from_parts(final_registry: Registry, files: StateFiles, indexer: bool) -> Result<Self> {
         let registry_id = final_registry.config_account().to_string();
-        if let Some(zone) = &files.zone
-            && zone.registry != registry_id
-        {
-            bail!(
-                "{ZONE_FILE} follows registry {}, REGISTRY_ID says {registry_id}: another \
-                 registry, or another data dir",
-                zone.registry
-            );
+        if let Some(zone) = &files.zone {
+            if zone.registry != registry_id {
+                bail!(
+                    "{ZONE_FILE} follows registry {}, REGISTRY_ID says {registry_id}: another \
+                     registry, or another data dir",
+                    zone.registry
+                );
+            }
+            if zone.tree_depth != Some(MEMBERSHIP_TREE_DEPTH) {
+                bail!(
+                    "{ZONE_FILE} follows a depth-{} zone channel (expected \
+                     {MEMBERSHIP_TREE_DEPTH}): use a fresh DATA_DIR and ZONE_CHANNEL_NAME",
+                    zone.tree_depth
+                        .map_or_else(|| "unknown (legacy)".into(), |d| d.to_string())
+                );
+            }
         }
         let mut lez = LezChain::new(final_registry);
         // The adopted LEZ blocks of the last run: the SDK reports them again from the LEZ
@@ -410,6 +423,7 @@ impl NodeState {
         self.save_final(&dir)?;
         let zone = ZoneState {
             registry: self.lez.final_registry().config_account().to_string(),
+            tree_depth: Some(MEMBERSHIP_TREE_DEPTH),
             view: hex::encode(self.zone.encode_view()),
             scan_cursor: self.scan_cursor,
             own_pending: self.own_pending.iter().map(hex::encode).collect(),
@@ -2131,5 +2145,37 @@ mod test {
         assert_eq!((whole.from_lez_block_id, whole.to_lez_block_id), (2, 3));
         assert_eq!(whole.changes.len(), 4);
         assert!(state.would_apply(&whole).is_ok());
+    }
+
+    /// `zone.json` records `tree_depth` and refuses a file written for another depth (or a legacy
+    /// file without one).
+    #[test]
+    fn test_zone_json_refuses_mismatched_or_missing_tree_depth() {
+        use crate::lez::test_blocks::{REGISTRATION, config_account};
+
+        let dir = std::env::temp_dir().join(format!("zone-depth-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let mut state =
+                NodeState::open(&dir, REGISTRATION, config_account(), false, false).unwrap();
+            state
+                .apply_lez_finalized(&block(1, vec![registered(1)]))
+                .unwrap();
+            state.save().unwrap();
+        }
+        let path = dir.join(ZONE_FILE);
+        let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["tree_depth"], MEMBERSHIP_TREE_DEPTH);
+        // Round-trips cleanly at the matching depth.
+        NodeState::open(&dir, REGISTRATION, config_account(), false, false).unwrap();
+        // Refuses another depth.
+        raw["tree_depth"] = json!(9);
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(NodeState::open(&dir, REGISTRATION, config_account(), false, false).is_err());
+        // Refuses a legacy file without `tree_depth`.
+        raw.as_object_mut().unwrap().remove("tree_depth");
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(NodeState::open(&dir, REGISTRATION, config_account(), false, false).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

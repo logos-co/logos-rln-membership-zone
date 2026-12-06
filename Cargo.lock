@@ -6419,11 +6419,10 @@ dependencies = [
 
 [[package]]
 name = "rln-layouts"
-version = "0.1.0"
-source = "git+https://github.com/logos-co/logos-lez-rln?rev=ef874a4#ef874a42016ed97287e1a23fc8b1ef43fd7f0caa"
+version = "0.2.0"
+source = "git+https://github.com/logos-co/logos-lez-rln?rev=5fc14a9d869e86a0afde21a79316e41b288af7d6#5fc14a9d869e86a0afde21a79316e41b288af7d6"
 dependencies = [
  "borsh",
- "bytemuck",
  "serde",
  "sha2 0.10.9",
 ]

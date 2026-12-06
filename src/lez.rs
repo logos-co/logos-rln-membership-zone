@@ -68,7 +68,6 @@ impl From<Message> for RegistryMessage {
 pub fn variant_name(message: &Message) -> &'static str {
     match message {
         Message::Initialize { .. } => "Initialize",
-        Message::InitializeMerkleTree { .. } => "InitializeMerkleTree",
         Message::Register { .. } => "Register",
         Message::Slash { .. } => "Slash",
         Message::Extend { .. } => "Extend",
@@ -89,7 +88,7 @@ pub fn id_commitment_of(message: &Message) -> Option<&[u8; 32]> {
         | Message::Release { id_commitment, .. }
         | Message::ChargeRenewal { id_commitment, .. } => Some(id_commitment),
         Message::InitMembership { state, .. } => Some(&state.id_commitment),
-        Message::Initialize { .. } | Message::InitializeMerkleTree { .. } => None,
+        Message::Initialize { .. } => None,
     }
 }
 
@@ -256,22 +255,20 @@ fn classify(to: &Actor, bytes: &[u8], registration: &AccountId, config: &Account
                 Call::Other
             }
         }
-        Message::InitializeMerkleTree { tree_id } | Message::Register { tree_id, .. } => {
-            match (ours(tree_id), to.account_id == *config) {
-                (true, true) => Call::Ours(message),
-                (false, false) => Call::Other,
-                (true, false) => Call::Inconsistent(format!(
-                    "{} for the registry sent to {}, not to its config {config}",
-                    variant_name(&message),
-                    to.account_id
-                )),
-                (false, true) => Call::Inconsistent(format!(
-                    "{} to the config carries another tree_id {}",
-                    variant_name(&message),
-                    hex::encode(tree_id)
-                )),
-            }
-        }
+        Message::Register { tree_id, .. } => match (ours(tree_id), to.account_id == *config) {
+            (true, true) => Call::Ours(message),
+            (false, false) => Call::Other,
+            (true, false) => Call::Inconsistent(format!(
+                "{} for the registry sent to {}, not to its config {config}",
+                variant_name(&message),
+                to.account_id
+            )),
+            (false, true) => Call::Inconsistent(format!(
+                "{} to the config carries another tree_id {}",
+                variant_name(&message),
+                hex::encode(tree_id)
+            )),
+        },
         Message::Slash {
             tree_id,
             id_commitment,
@@ -528,7 +525,6 @@ pub(crate) mod test_blocks {
     /// The `Initialize` of the registry: 2 s active, 1 s grace, rates 1..=1000.
     pub(crate) fn initialize() -> Message {
         Message::Initialize {
-            merkle_program_id: [2; 32],
             tree_label: label_seed("relay"),
             price_per_unit: 10_000,
             treasury_account_id: [3; 32],
@@ -687,7 +683,6 @@ mod test {
         let id = fr_to_bytes_le(&keys.id_commitment());
         let ours = vec![
             initialize(),
-            Message::InitializeMerkleTree { tree_id: tree_id() },
             register(id),
             Message::Extend {
                 tree_id: tree_id(),
@@ -699,12 +694,10 @@ mod test {
                 tree_id: tree_id(),
                 id_commitment: id,
                 identity_secret: fr_to_bytes_le(&keys.identity_secret()),
-                leaf_index: 0,
             },
             Message::Erase {
                 tree_id: tree_id(),
                 id_commitment: id,
-                leaf_index: 0,
                 now_ms: 7_000,
             },
         ];
@@ -721,14 +714,11 @@ mod test {
             tree_id: tree_id(),
             id_commitment: id,
             identity_secret: [0; 32],
-            leaf_index: 0,
         };
         let internal = Message::Release {
             tree_id: tree_id(),
             id_commitment: id,
             rate_limit: 100,
-            leaf_index: 0,
-            leaf: [0; 32],
         };
         let mut transactions: Vec<LeeTransaction> = ours.iter().map(registry_tx).collect();
         transactions.push(public_tx(
@@ -857,7 +847,6 @@ mod test {
                     tree_id: tree_id(),
                     id_commitment: [5; 32],
                     identity_secret: [6; 32],
-                    leaf_index: 0,
                 },
             ),
         ];
@@ -887,7 +876,7 @@ mod test {
         );
     }
 
-    /// The 0.4 read path end to end: a hand-built 0.4.1 block carries the registry's
+    /// The read path end to end: a hand-built LEZ v0.4.1 block carries the registry's
     /// `Initialize`, a `Register` the program reverted (`receipts[i].success == false`) and a
     /// `Register` it applied; the decoder skips the reverted one without an inconsistency and
     /// the mirror gives the next leaf index to the successful one alone.
@@ -927,7 +916,7 @@ mod test {
         assert_eq!(registry.counts.inconsistencies, 0);
         assert_eq!(registry.counts.reverted, 1);
         assert!(registry.membership(&reverted_id).is_none());
-        assert_eq!(registry.membership(&applied_id).unwrap().leaf_index, 0);
+        assert_eq!(registry.membership(&applied_id).unwrap().leaf_index(), 0);
         assert_eq!(registry.config().unwrap().total_registrations, 1);
     }
 
@@ -956,7 +945,7 @@ mod test {
         let changes = registry.apply_block(&block).unwrap();
         assert_eq!(changes.len(), 1);
         let membership = registry.membership(&id).unwrap();
-        assert_eq!((membership.leaf_index, membership.in_tree), (0, true));
+        assert_eq!((membership.leaf_index(), membership.in_tree), (0, true));
         assert_eq!(membership.registered.lez_block_id, 2);
         assert_eq!(membership.registered.lez_tx_hash, block.messages[1].tx_hash);
         // The sender of the delivery (a private actor) is not part of the stored block.
