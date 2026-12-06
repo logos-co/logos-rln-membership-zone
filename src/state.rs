@@ -1079,6 +1079,7 @@ mod test {
             },
             messages: all,
             inconsistencies: 0,
+            reverted: 0,
         }
     }
 

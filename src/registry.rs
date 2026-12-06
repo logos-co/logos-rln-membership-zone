@@ -223,8 +223,14 @@ pub struct Membership {
     pub in_tree: bool,
     /// The `Register` that made it.
     pub registered: Provenance,
+    /// The `payer` of that `Register`: who holds the membership.
+    #[serde(default)]
+    pub payer: Option<[u8; 32]>,
     /// The `Slash` or `Erase` that ended it, once one did.
     pub ended: Option<(Ended, Provenance)>,
+    /// The identity secret its `Slash` revealed, once one did: public from then on.
+    #[serde(default)]
+    pub identity_secret: Option<[u8; 32]>,
 }
 
 impl Membership {
@@ -256,8 +262,9 @@ impl Membership {
     }
 }
 
-/// The registry's messages applied, by variant, and the inconsistencies met (the decoder's and
-/// the rules').
+/// The registry's messages applied, by variant, the inconsistencies met (the decoder's and the
+/// rules'), the transactions to the registration program its receipts say were reverted, and
+/// the LEZ blocks whose timestamp was before the previous block's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Counts {
@@ -266,6 +273,8 @@ pub struct Counts {
     pub slash: u64,
     pub erase: u64,
     pub inconsistencies: u64,
+    pub reverted: u64,
+    pub clock_regressions: u64,
 }
 
 /// The mirror's state as `registry.json` keeps it: the registry, where it is, its config, every
@@ -505,6 +514,16 @@ impl Registry {
         self.select(|m| m.is_ended())
     }
 
+    /// Memberships a `Slash` ended in a LEZ block after `lez_block_id`, by `leaf_index`: a root
+    /// up to that block can still hold their leaf, and their identity secret is public.
+    pub fn slashed_after(&self, lez_block_id: u64) -> Vec<([u8; 32], &Membership)> {
+        self.select(|m| {
+            m.identity_secret.is_some()
+                && m.ended
+                    .is_some_and(|(_, at)| at.lez_block_id > lez_block_id)
+        })
+    }
+
     fn select(&self, keep: impl Fn(&Membership) -> bool) -> Vec<([u8; 32], &Membership)> {
         let mut selected: Vec<_> = self
             .memberships
@@ -566,6 +585,17 @@ impl Registry {
         let mut changes = vec![];
         let block_id = block.block_id();
         self.counts.inconsistencies += block.inconsistencies;
+        self.counts.reverted += block.reverted;
+        // The registry takes the LEZ clock as given (RFC "Assumptions"): a block dated before
+        // the previous one is applied like any other, and counted.
+        if block.timestamp_ms() < self.lez_timestamp_ms {
+            self.counts.clock_regressions += 1;
+            warn!(
+                "LEZ block {block_id}: timestamp {} is before the previous block's {}",
+                block.timestamp_ms(),
+                self.lez_timestamp_ms
+            );
+        }
         for RegistryMessage {
             tx_hash,
             to,
@@ -610,6 +640,7 @@ impl Registry {
                 Message::Register {
                     id_commitment,
                     rate_limit,
+                    payer,
                     now_ms,
                     ..
                 } => {
@@ -679,7 +710,9 @@ impl Registry {
                                 lez_block_id: block_id,
                                 lez_tx_hash: *tx_hash,
                             },
+                            payer: Some(*payer),
                             ended: None,
+                            identity_secret: None,
                         },
                     );
                     changes.push(Change::insert(leaf_index, fr_to_bytes_le(&leaf).to_vec()));
@@ -744,6 +777,9 @@ impl Registry {
                     {
                         self.counts.slash += 1;
                         changes.extend(change);
+                        if let Some(membership) = self.memberships.get_mut(id_commitment) {
+                            membership.identity_secret = Some(*identity_secret);
+                        }
                     }
                 }
                 Message::Erase {
@@ -1137,6 +1173,7 @@ mod test {
             },
             messages,
             inconsistencies: 0,
+            reverted: 0,
         }
     }
 
@@ -1793,6 +1830,14 @@ mod test {
         .into();
         registry.apply_block(&block(4, 4_600, vec![slash])).unwrap();
         assert_eq!(counters(&registry), (1, 200));
+        // The secret the `Slash` revealed is kept, for the roots from before block 4.
+        assert_eq!(
+            registry.membership(&slashed).unwrap().identity_secret,
+            Some(fr_to_bytes_le(&keys.identity_secret()))
+        );
+        assert_eq!(registry.slashed_after(3).len(), 1);
+        assert!(registry.slashed_after(4).is_empty());
+        assert!(registry.membership(&erased).unwrap().payer.is_some());
         // Leaf 1 expires at 5_000; the Erase lands after.
         let erase: RegistryMessage = Message::Erase {
             tree_id: tree_id(),
@@ -1805,6 +1850,11 @@ mod test {
         assert_eq!(changes, vec![Change::remove(1)]);
         assert_eq!(counters(&registry), (0, 0));
         assert_eq!(registry.counts.inconsistencies, 0);
+        // A block dated before the previous one is applied all the same, and counted.
+        assert_eq!(registry.counts.clock_regressions, 0);
+        registry.apply_block(&block(6, 5_400, vec![])).unwrap();
+        assert_eq!(registry.counts.clock_regressions, 1);
+        assert_eq!(registry.lez_timestamp_ms, 5_400);
     }
 
     /// A `Slash` whose `leaf_index` hint is not the zone's removes the leaf at the zone's

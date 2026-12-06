@@ -19,6 +19,7 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
+use lee::AccountId;
 use rln_layouts::{TREE_DEPTH, TREE_LEAVES};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -339,6 +340,8 @@ async fn summary(State(app): State<AppState>) -> Json<Value> {
             "erase": head.counts.erase,
         },
         "inconsistencies": head.counts.inconsistencies,
+        "reverted": head.counts.reverted,
+        "clock_regressions": head.counts.clock_regressions,
         "pending_change_count": state.pending_changes.len(),
         "batch_count": applied,
         "stall": state.zone.stall(),
@@ -363,16 +366,36 @@ async fn summary(State(app): State<AppState>) -> Json<Value> {
 }
 
 /// The newest `window_size` roots a batch carries, newest first, each with every batch of its
-/// run (the head's own root, ahead of the batches while changes wait, is `head.root`). A
-/// validator reads its policy off the producing batch's `changes`: the roots back to the
-/// newest one that removes a leaf, say, are the ones no removed member can still prove under.
+/// run (the head's own root, ahead of the batches while changes wait, is `head.root`), and
+/// `slashed`: the memberships a `Slash` ended in a LEZ block after the oldest root served,
+/// with the identity secret it revealed. A root from before a `Slash` still holds the slashed
+/// leaf, so a validator refuses the proofs made with one of these secrets (RFC "Slashed before
+/// removed").
 async fn roots(State(app): State<AppState>, Path(window_size): Path<usize>) -> Json<Value> {
     let state = app.state.read().expect("state lock");
     let roots: Vec<_> = roots_of(&state, window_size)
         .into_iter()
         .map(RootWindowEntry::new)
         .collect();
-    with_head(&state, json!({ "depth": TREE_DEPTH, "roots": roots }))
+    let oldest_to_lez_block_id = roots.last().map_or(0, |root| root.to_lez_block_id);
+    let slashed: Vec<_> = state
+        .head()
+        .slashed_after(oldest_to_lez_block_id)
+        .into_iter()
+        .map(|(id_commitment, m)| {
+            json!({
+                "id_commitment": hex::encode(id_commitment),
+                "identity_secret": m.identity_secret.map(hex::encode),
+                "leaf_index": m.leaf_index,
+                "lez_block_id": m.ended.map(|(_, at)| at.lez_block_id),
+                "lez_tx_hash": m.ended.map(|(_, at)| at.lez_tx_hash.to_string()),
+            })
+        })
+        .collect();
+    with_head(
+        &state,
+        json!({ "depth": TREE_DEPTH, "roots": roots, "slashed": slashed }),
+    )
 }
 
 /// A membership as the API shows it: the program's `MembershipState` fields, its leaf value
@@ -395,6 +418,7 @@ fn membership_view(id_commitment: [u8; 32], m: &Membership, now_ms: u64) -> Valu
         "registered": {
             "lez_block_id": m.registered.lez_block_id,
             "lez_tx_hash": m.registered.lez_tx_hash.to_string(),
+            "payer": m.payer.map(|payer| AccountId::new(payer).to_string()),
         },
         "ended_at": m.ended.map(|(_, p)| json!({
             "lez_block_id": p.lez_block_id,
@@ -527,6 +551,7 @@ mod test {
             },
             messages: all,
             inconsistencies: 0,
+            reverted: 0,
         }
     }
 
@@ -944,6 +969,9 @@ mod test {
         assert_eq!(roots["roots"][0]["from_lez_block_id"], 1);
         assert_eq!(roots["roots"][0]["to_lez_block_id"], 3);
         assert_eq!(roots["roots"][0]["root"], overview["head"]["root"]);
+        assert_eq!(roots["slashed"], json!([]));
+        assert_eq!(overview["reverted"], 0);
+        assert_eq!(overview["clock_regressions"], 0);
         assert_eq!(
             roots["roots"][0]["batches"][0]["channel_status"],
             "finalized"
@@ -969,6 +997,7 @@ mod test {
         assert!(by_id["ended"].is_null());
         assert_eq!(by_id["registered"]["lez_tx_hash"], json!("00".repeat(32)));
         assert_eq!(by_id["registered"]["lez_block_id"], 1);
+        assert!(by_id["registered"]["payer"].is_string());
         let (code, _) = merkle_proof(State(app.clone()), Path("7".into()))
             .await
             .unwrap_err();

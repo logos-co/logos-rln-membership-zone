@@ -103,13 +103,15 @@ pub fn describe_messages(messages: &[RegistryMessage]) -> String {
 }
 
 /// A LEZ block as the zone keeps it: LEZ's own header (id, hashes, the LEZ clock in ms), the
-/// registry's messages of its successful transactions in transaction order, and how many
-/// inconsistencies the decoder met in it (counted, never fatal).
+/// registry's messages of its successful transactions in transaction order, how many
+/// inconsistencies the decoder met in it (counted, never fatal) and how many transactions to
+/// the registration program its receipts say were reverted.
 #[derive(Debug, Clone)]
 pub struct Block {
     pub header: BlockHeader,
     pub messages: Vec<RegistryMessage>,
     pub inconsistencies: u64,
+    pub reverted: u64,
 }
 
 impl Block {
@@ -137,6 +139,7 @@ impl Block {
             timestamp: self.timestamp_ms(),
             messages: self.messages.clone(),
             inconsistencies: self.inconsistencies,
+            reverted: self.reverted,
         }
     }
 
@@ -150,6 +153,7 @@ impl Block {
             },
             messages: stored.messages.clone(),
             inconsistencies: stored.inconsistencies,
+            reverted: stored.reverted,
         }
     }
 }
@@ -165,6 +169,8 @@ pub struct StoredBlock {
     messages: Vec<RegistryMessage>,
     #[serde(default)]
     inconsistencies: u64,
+    #[serde(default)]
+    reverted: u64,
 }
 
 /// The account id of a public PDA of `program` under `seed`.
@@ -319,10 +325,11 @@ pub fn registry_messages(
     block: &LezBlock,
     registration: &AccountId,
     config: &AccountId,
-) -> (Vec<RegistryMessage>, u64) {
+) -> (Vec<RegistryMessage>, u64, u64) {
     let block_id = block.header.block_id;
     let mut messages = vec![];
     let mut inconsistencies = 0;
+    let mut reverted = 0;
     for (position, tx) in block.body.transactions.iter().enumerate() {
         let calls: Vec<_> = calls(tx)
             .into_iter()
@@ -343,6 +350,7 @@ pub fn registry_messages(
                 "LEZ block {block_id} tx {tx_hash}: reverted by the program (gas_exec \
                  {gas_exec}); nothing applied"
             );
+            reverted += 1;
             continue;
         }
         let mut decoded = 0;
@@ -373,18 +381,19 @@ pub fn registry_messages(
             );
         }
     }
-    (messages, inconsistencies)
+    (messages, inconsistencies, reverted)
 }
 
 /// A LEZ channel payload as the zone keeps it: decoded, hash-checked, the registry's messages
 /// read.
 pub fn read_block(payload: &[u8], registration: &AccountId, config: &AccountId) -> Result<Block> {
     let block = decode_block(payload)?;
-    let (messages, inconsistencies) = registry_messages(&block, registration, config);
+    let (messages, inconsistencies, reverted) = registry_messages(&block, registration, config);
     Ok(Block {
         header: block.header,
         messages,
         inconsistencies,
+        reverted,
     })
 }
 
@@ -741,8 +750,9 @@ mod test {
         ));
         let receipts = transactions.iter().map(|_| receipt(true)).collect();
         let block = lez_block(3, HashType([0; 32]), 2_345, transactions, receipts);
-        let (messages, inconsistencies) =
+        let (messages, inconsistencies, reverted) =
             registry_messages(&block, &REGISTRATION, &config_account());
+        assert_eq!(reverted, 0);
         assert_eq!(
             messages
                 .iter()
@@ -776,7 +786,7 @@ mod test {
         );
         assert_eq!(
             registry_messages(&block, &REGISTRATION, &config_account()),
-            (vec![], 1)
+            (vec![], 1, 0)
         );
     }
 
@@ -860,6 +870,7 @@ mod test {
             },
             messages: messages.clone(),
             inconsistencies: 2,
+            reverted: 1,
         };
         let json = serde_json::to_vec(&block.to_stored()).unwrap();
         let stored: StoredBlock = serde_json::from_slice(&json).unwrap();
@@ -898,6 +909,7 @@ mod test {
         )
         .unwrap();
         assert_eq!(block.inconsistencies, 0);
+        assert_eq!(block.reverted, 1);
         assert_eq!(block.messages.len(), 2);
         assert!(matches!(
             block.messages[0].message,
@@ -913,6 +925,7 @@ mod test {
         assert_eq!(registry.next_index(), 1);
         assert_eq!(registry.counts.register, 1);
         assert_eq!(registry.counts.inconsistencies, 0);
+        assert_eq!(registry.counts.reverted, 1);
         assert!(registry.membership(&reverted_id).is_none());
         assert_eq!(registry.membership(&applied_id).unwrap().leaf_index, 0);
         assert_eq!(registry.config().unwrap().total_registrations, 1);

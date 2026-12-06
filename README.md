@@ -378,8 +378,10 @@ proof comes with the tree's `depth`, the program's (9).
   `grace_period_duration_for_new_memberships_sec`, `min_rate_limit`, `max_rate_limit`; the two
   32-byte ids in hex), `tree` (`depth`, `next_index`, `capacity`, `live_leaf_count`,
   `expired_leaf_count`), `messages` (`register`, `extend`, `slash`, `erase`: the registry's
-  messages applied), `inconsistencies`, `pending_change_count`, `batch_count` (applied and not
-  superseded), `stall` (`msg`, `l1_slot`, `error` with its `kind`, `orphans_since`; or `null`),
+  messages applied), `inconsistencies`, `reverted` (transactions to the registration program
+  their receipts say the program reverted: nothing applied), `clock_regressions` (LEZ blocks
+  dated before the previous one: applied all the same), `pending_change_count`, `batch_count`
+  (applied and not superseded), `stall` (`msg`, `l1_slot`, `error` with its `kind`, `orphans_since`; or `null`),
   `in_flight` (our batch no Bedrock block holds yet), `lez` (`adopted_block_id`,
   `finalized_block_id`), `orphaned_count` (publishes of ours a reorg orphaned, published again;
   cumulative), `superseded_count` (batches a correction superseded), `parked_count` (batches
@@ -392,9 +394,12 @@ proof comes with the tree's `depth`, the program's (9).
   `batches` (the producing one first), each with `msg_id`, `parent_msg`, the range, `root`,
   `changes` (`kind` `insert` with the `rate_commitment` or `remove`, `leaf_index`,
   `lez_tx_hash`: the `Register`, `Slash` or `Erase` behind it, `null` for an expiry),
-  `channel_status`, `l1_slot`, `superseded`. A root the tree comes back to is a new entry. A
-  validator reads its policy off the producing batch's `changes`: the roots from the newest back
-  to the newest that removes a leaf are the ones no removed member can still prove under.
+  `channel_status`, `l1_slot`, `superseded`. A root the tree comes back to is a new entry.
+  `slashed` lists the memberships a `Slash` ended in a LEZ block after the oldest root served:
+  `id_commitment`, `identity_secret` (the secret the `Slash` revealed), `leaf_index`,
+  `lez_block_id`, `lez_tx_hash`. A root from before a `Slash` still holds the slashed leaf, so a
+  validator refuses a proof made with one of these secrets: with the proof's `x`, `y` and
+  nullifier, `poseidon((y - identity_secret) / x)` equals the nullifier (`verify_proof` does).
 - `/merkle_proof/{leaf_index or id_commitment}` answers 404 for a leaf or commitment the
   registry does not know, 400 for a path that is neither a decimal leaf index nor 32 hex bytes.
   It carries the membership as the LEZ head knows it: `id_commitment`, `leaf_index`,
@@ -403,7 +408,8 @@ proof comes with the tree's `depth`, the program's (9).
   `grace_period_duration_sec` (the program's `MembershipState`), `expires_at_ms` (the end of the
   grace period), `status` (`active`, `grace_period` or `expired`, on the head's clock),
   `in_tree`, `ended` (`slash`, `erase` or `null`), `registered` and `ended_at` (each
-  `lez_block_id` and `lez_tx_hash`; `ended_at` `null` while not ended), `newest_published`,
+  `lez_block_id` and `lez_tx_hash`; `registered` also `payer`, the account that paid the
+  `Register`, base58; `ended_at` `null` while not ended), `newest_published`,
   `newest_finalized`, and `proof` (the Merkle proof at the newest valid root, the tree of the
   newest batch that applied: `depth`, `rate_commitment`, `path_elements` (9), `identity_path_index`
   (9), `root`, `to_lez_block_id`; `null` while no batch carries the leaf, or once it left that

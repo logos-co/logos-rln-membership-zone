@@ -63,6 +63,15 @@ struct Roots {
     depth: usize,
     head: Head,
     roots: Vec<RootEntry>,
+    /// The memberships slashed since the oldest root served.
+    #[serde(default)]
+    slashed: Vec<Slashed>,
+}
+
+#[derive(Deserialize)]
+struct Slashed {
+    /// The identity secret the `Slash` revealed, hex little-endian.
+    identity_secret: String,
 }
 
 #[derive(Deserialize)]
@@ -253,6 +262,33 @@ async fn run(args: &Args) -> Result<bool> {
             "proof root {root} is not in the window (taken at the zone's root {})",
             file.zone_root
         ),
+    }
+
+    // RFC "Slashed before removed": a root from before a `Slash` still holds the slashed leaf.
+    // `y = identity_secret + x * a_1` and the nullifier is `poseidon(a_1)`, so one hash per
+    // revealed secret tells whether the proof was made with it.
+    let shares: Vec<(Fr, Fr)> = match (values.y(), values.nullifier()) {
+        (Some(y), Some(nullifier)) => vec![(y, nullifier)],
+        _ => values
+            .ys()
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .zip(values.nullifiers().unwrap_or_default().iter().copied())
+            .collect(),
+    };
+    if x == Fr::from(0u64) {
+        println!("the signal hashes to zero: no share can be checked");
+        return Ok(false);
+    }
+    for slashed in &window.slashed {
+        let identity_secret = fr_from_hex(&slashed.identity_secret, "identity secret")?;
+        for (y, nullifier) in &shares {
+            if Hasher::<PoseidonHash>::hash_single((*y - identity_secret) / x) == *nullifier {
+                println!("the proof was made with the identity secret of a slashed membership");
+                return Ok(false);
+            }
+        }
     }
 
     let rln = RLNBuilder::stateless()

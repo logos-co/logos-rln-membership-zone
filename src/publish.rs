@@ -998,6 +998,7 @@ mod test {
             },
             messages: vec![],
             inconsistencies: 0,
+            reverted: 0,
         }
     }
 
