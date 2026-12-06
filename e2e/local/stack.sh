@@ -8,21 +8,21 @@
 # a LEZ v0.4.1 sequencer in bedrock mode (`sequencer_service`, built from the checkout) that
 # creates and inscribes into the channel 0101..01 on that node (the local network config with
 # the payer funded at genesis by its INITIAL KEY and a short block time, RISC0_DEV_MODE=1: no
-# proving), the lez-rln registration and merkle programs deployed on it with one registry
+# proving), the lez-rln 0.5 registration program deployed on it with one registry
 # (lez-rln `run_setup`), and the zone node reading all of it from the LEZ channel on Bedrock.
 # Every step checks before it acts, so a re-run resumes; the scenarios (register.sh, proof.sh,
 # parity.sh and e2e/local/scenarios/) then take e2e/local/local.env like any target.
 #
 # Steps, in order (`all` runs the first six):
 #   check     the tools, the LEZ checkout (v0.4.1: bedrock/, the local network config), the
-#             lez-rln bins and the two guest binaries run_setup deploys, the zone bins
+#             lez-rln bins and the guest binary run_setup deploys, the zone bins
 #   bedrock   the dev node: resolve its binary, `docker compose up`, wait for `Following`
 #   payer     mint the LEZ payer wallet (it is funded at the LEZ genesis by `lez`)
 #   lez       the LEZ sequencer in the background (log under the state dir): `setup` the home
 #             from the patched config once, then `start`; records the Bedrock slot the channel
 #             is created at (LEZ_FIRST_SLOT). Builds sequencer_service if run.sh has not.
-#   program   deploy both programs and initialize the registry from the payer (run_setup);
-#             records the programs, the registry id, the config PDA, the tree in state.json
+#   program   deploy the registration program and initialize the registry from the payer
+#             (run_setup); records the program, registry id, config PDA and tree id in state.json
 #   zone-env  write zone.env for the zone node and print how to run it
 #   status    what runs where
 #   down      stop the LEZ sequencer and the dev node; `down -v` also wipes the chain, the
@@ -87,7 +87,7 @@ step_check() {
     for name in mint_payer run_setup register_member account_balance; do
         lez_rln_bin "$name" >/dev/null
     done
-    for name in rln_registration incremental_merkle_tree; do
+    for name in rln_registration; do
         [ -f "$GUEST_DIR/$name.bin" ] \
             || die "no guest binary $GUEST_DIR/$name.bin: run.sh build makes it (cargo risczero build in docker, then the strip)"
     done
@@ -198,12 +198,12 @@ step_lez() {
     say "lez: block $(lez_last_block), channel tip at slot $(lez_channel_tip)"
 }
 
-# run_setup deploys both programs (the guest .bin files, read by a path relative to lez-rln/)
-# and initializes the registry the payer owns under LEZ_RLN_TREE_LABEL; it records the program
-# ids under $HOME/.logos-lez-rln, so HOME is the payer wallet dir here. It prints the ids in
-# hex (programs) and base58 (the accounts); state.json keeps both forms.
+# run_setup deploys the registration program (the guest .bin file, read by a path relative to
+# lez-rln/) and initializes the registry the payer owns under LEZ_RLN_TREE_LABEL; it records the
+# program id under $HOME/.logos-lez-rln, so HOME is the payer wallet dir here. It prints the ids
+# in hex (program) and base58 (the accounts); state.json keeps both forms.
 step_program() {
-    local payer run_setup out program merkle tree owner tree_main config_pda config_hex
+    local payer run_setup out program tree owner config_pda config_hex
     if [ -n "$(state_get registry_id)" ]; then
         say "program: $(state_get registration_program) (registry $(state_get registry_id), tree $(state_get tree_id))"
         return 0
@@ -214,7 +214,7 @@ step_program() {
     ge "$(lez_balance "$payer")" "$PAYER_MIN" || die "payer $payer holds $(lez_balance "$payer"): not in this chain's genesis (down -v, then all)"
     run_setup=$(lez_rln_bin run_setup)
     write_wallet_config
-    say "program: deploying both programs and initializing the registry '$LEZ_RLN_TREE_LABEL' from $payer"
+    say "program: deploying the registration program and initializing the registry '$LEZ_RLN_TREE_LABEL' from $payer"
     out=$(cd "$LEZ_RLN_CHECKOUT/lez-rln" \
         && HOME="$PAYER_WALLET" LEE_WALLET_HOME_DIR="$PAYER_WALLET" LEE_WALLET_PASSWORD="" \
            LEZ_RLN_PAYER="$payer" LEZ_RLN_TREE_LABEL="$LEZ_RLN_TREE_LABEL" LEZ_RLN_GAS_LIMIT="$LEZ_RLN_GAS_LIMIT" \
@@ -223,25 +223,22 @@ step_program() {
            "$run_setup" 2>&1) || { printf '%s\n' "$out" > "$E2E_STATE/run_setup.log"; die "run_setup failed: see $E2E_STATE/run_setup.log"; }
     # The whole output (it dumps every transaction, megabytes) goes to a file; the summary here.
     printf '%s\n' "$out" > "$E2E_STATE/run_setup.log"
-    printf '%s\n' "$out" | grep -E '^(Setup Step|  [A-Z][A-Za-z ]*:|Payer public key|Registry owner|Tree id|Registration program|Merkle program|Tree main account|Config account):?' \
+    printf '%s\n' "$out" | grep -E '^(Setup Step|  [A-Z][A-Za-z ]*:|Payer public key|Registry owner|Tree id|Registration program|Config account):?' \
         | grep -v -E 'tx hash' >&2 || true
     field() { printf '%s\n' "$out" | sed -n "s/^$1: *//p" | tail -n 1; }
-    program=$(field 'Registration program'); merkle=$(field 'Merkle program'); tree=$(field 'Tree id')
-    owner=$(field 'Registry owner'); tree_main=$(field 'Tree main account'); config_pda=$(field 'Config account')
-    [ -n "$program" ] && [ -n "$merkle" ] && [ -n "$tree" ] && [ -n "$config_pda" ] && [ -n "$tree_main" ] \
-        || die "run_setup did not print the program, merkle, tree id, config and tree main lines"
+    program=$(field 'Registration program'); tree=$(field 'Tree id')
+    owner=$(field 'Registry owner'); config_pda=$(field 'Config account')
+    [ -n "$program" ] && [ -n "$tree" ] && [ -n "$config_pda" ] \
+        || die "run_setup did not print the program, tree id and config lines"
     config_hex=$(base58_to_hex "$config_pda")
     state_set registration_program_hex "$program"
     state_set registration_program "$(hex_to_base58 "$program")"
-    state_set merkle_program_hex "$merkle"
-    state_set merkle_program "$(hex_to_base58 "$merkle")"
     state_set tree_id "$tree"
     state_set registry_owner "$owner"
-    state_set tree_main "$tree_main"
     state_set config_pda "$config_pda"
     state_set registry_id "logos:local:$config_hex"
-    say "program: registration $(state_get registration_program), merkle $(state_get merkle_program), tree $tree"
-    say "program: registry $(state_get registry_id) (config PDA $config_pda, tree main $tree_main, owner $owner)"
+    say "program: registration $(state_get registration_program), tree $tree"
+    say "program: registry $(state_get registry_id) (config PDA $config_pda, owner $owner)"
 }
 
 step_zone_env() {

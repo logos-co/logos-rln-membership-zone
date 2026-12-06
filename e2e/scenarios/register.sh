@@ -31,8 +31,8 @@ say "leaf $leaf_index active, registered in LEZ block $(printf '%s' "$membership
 
 say "waiting for a batch to carry leaf $leaf_index (a proof path appears)"
 membership=$(membership_wait_batched "$leaf_index" 1200)
-[ "$(printf '%s' "$membership" | jq -r '.proof.path_elements | length')" = "9" ] \
-    || die "the proof path does not have 9 elements (the program's depth)"
+[ "$(printf '%s' "$membership" | jq -r '.proof.path_elements | length')" = "20" ] \
+    || die "the proof path does not have 20 elements (the membership tree's depth)"
 say "leaf $leaf_index in a batch to LEZ block $(printf '%s' "$membership" | jq -r '.proof.to_lez_block_id'), path at root $(printf '%s' "$membership" | jq -r '.proof.root')"
 
 say "the batch inserting leaf $leaf_index on /roots"

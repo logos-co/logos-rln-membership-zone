@@ -7,7 +7,7 @@
 #
 #   bash e2e/local/run.sh all              clean-logs, prepare, build, bedrock, up, zone, scenarios, logs (the stack stays up)
 #   bash e2e/local/run.sh clean-logs       empty e2e/local/logs/ (the zone logs append across runs otherwise)
-#   bash e2e/local/run.sh prepare          check the tools; clone LEZ v0.4.1 and lez-rln ef874a4 into e2e/local/
+#   bash e2e/local/run.sh prepare          check the tools; clone LEZ v0.4.1 and lez-rln 0.5 into e2e/local/
 #   bash e2e/local/run.sh build            lez-rln guest (docker) + strip + host bins, LEZ sequencer_service, the zone release bins
 #   bash e2e/local/run.sh bedrock          the Bedrock dev node (docker), via stack.sh
 #   bash e2e/local/run.sh up               stack.sh: payer, LEZ sequencer, program, zone.env
@@ -25,8 +25,8 @@
 # (their defaults already).
 #
 # Knobs (environment): LEZ_SRC and LEZ_RLN_SRC (where to clone from: a URL or a local checkout;
-# default GitHub), LEZ_REF (default v0.4.1) and LEZ_RLN_REV (default ef874a4, the deployed
-# program), LEZ_RLN_RISC0_IMAGE (the docker image tag cargo risczero builds the guest with,
+# default GitHub), LEZ_REF (default v0.4.1) and LEZ_RLN_REV (default 5fc14a9, the
+# registration program), LEZ_RLN_RISC0_IMAGE (the docker image tag cargo risczero builds the guest with,
 # default r0.1.88.0: the one the repo pins, newer rustc cannot compile its Poseidon crate),
 # RUSTUP_TOOLCHAIN (both repos pin rustc 1.98.1; name an installed toolchain to build with it
 # instead), BEDROCK_PAUSE_SEC (bedrock-pause scenario, default 90; 780 or more exercises the
@@ -51,7 +51,7 @@ ZONE_REPO="$(cd "$E2E/.." && pwd)"
 LEZ_SRC="${LEZ_SRC:-https://github.com/logos-blockchain/logos-execution-zone.git}"
 LEZ_REF="${LEZ_REF:-v0.4.1}"
 LEZ_RLN_SRC="${LEZ_RLN_SRC:-https://github.com/logos-co/logos-lez-rln.git}"
-LEZ_RLN_REV="${LEZ_RLN_REV:-ef874a4}"
+LEZ_RLN_REV="${LEZ_RLN_REV:-5fc14a9}"
 LEZ_RLN_RISC0_IMAGE="${LEZ_RLN_RISC0_IMAGE:-r0.1.88.0}"
 
 export LEZ_CHECKOUT="$HERE/lez"
@@ -166,8 +166,8 @@ step_prepare() {
 # user ELF alone, in segments; lez-rln README "Build").
 build_guest() {
     local export_dir
-    if [ -f "$GUEST_DIR/rln_registration.bin" ] && [ -f "$GUEST_DIR/incremental_merkle_tree.bin" ]; then
-        say "lez-rln guest: present ($(wc -c < "$GUEST_DIR/rln_registration.bin" | tr -d ' ') + $(wc -c < "$GUEST_DIR/incremental_merkle_tree.bin" | tr -d ' ') bytes)"
+    if [ -f "$GUEST_DIR/rln_registration.bin" ]; then
+        say "lez-rln guest: present ($(wc -c < "$GUEST_DIR/rln_registration.bin" | tr -d ' ') bytes)"
         return 0
     fi
     docker info >/dev/null 2>&1 || die "docker is not running: the guest build needs it (cargo risczero build)"

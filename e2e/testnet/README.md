@@ -23,12 +23,12 @@ identity secrets of the registered memberships, back both up.
 2. The Bedrock node 0.4.0 on the box, synced and `Online` (`BEDROCK_HTTP`): its wallet pays the
    deposit that funds the payer. `curl`, `jq`, `python3`; `yq` for `provision.sh` (it reads the
    node keystore).
-3. A `logos-lez-rln` checkout at the deployed revision, `main` at `ef874a4`, with the host bins
+3. A `logos-lez-rln` checkout at the 0.5 revision with the host bins
    built. A checkout built at another revision is cleaned once:
 
    ```bash
    cd ~/logos-lez-rln && git fetch && git checkout main && git pull
-   git log -1 --format=%h          # ef874a4
+   git log -1 --format=%h          # 5fc14a9
    cargo clean
    cd lez-rln && cargo build --release --bin mint_payer --bin register_member --bin account_balance
    ```
@@ -43,7 +43,7 @@ identity secrets of the registered memberships, back both up.
    fee reserve of about 182e6, refunded down to the ~73e6 really paid), `PAYER_MIN` 183e6 is
    what `register.sh` wants the payer to hold. `lib.sh` `lez_rln_env` exports what the lez-rln
    tools read (`LEE_WALLET_HOME_DIR`, `LEE_WALLET_PASSWORD`, `LEZ_RLN_PAYER`,
-   `LEZ_RLN_TREE_ID_HEX`, `LEZ_RLN_REGISTRATION_PROGRAM_ID`, `LEZ_RLN_MERKLE_PROGRAM_ID`,
+   `LEZ_RLN_TREE_ID_HEX`, `LEZ_RLN_REGISTRATION_PROGRAM_ID`,
    `LEZ_RLN_GAS_LIMIT`) and writes the payer's `wallet_config.json` for the LEZ v0.4.1 wallet
    crate, pointing at `LEZ_SEQUENCER_URL`.
 
@@ -90,38 +90,34 @@ followed by the payer's 66-hex initial key (`mint_payer` prints it; recorded as
 mined tx too) is reported, not re-sent: `DEPOSIT_RESEND=1` deposits again, only when the wallet
 still holds the notes it spent.
 
-## Parity with the on-chain tree
+## Parity with on-chain `ConfigState`
 
 ```bash
 bash e2e/testnet/parity.sh                      # e2e/testnet/testnet.env
-bash e2e/testnet/parity.sh path/to/other.env    # another registry or zone node (CONFIG_PDA, TREE_MAIN, ZONE_HTTP)
+bash e2e/testnet/parity.sh path/to/other.env    # another registry or zone node (CONFIG_PDA, ZONE_HTTP)
 ```
 
-It reads the tree main account (`TREE_MAIN`, under `MERKLE_PROGRAM`) and the config PDA
-(`CONFIG_PDA`, under `REGISTRATION_PROGRAM`) with `getAccountView` on the public LEZ sequencer
-JSON-RPC (`LEZ_SEQUENCER_URL`; the zone itself never calls it), decodes `TreeMainLayout` (depth,
-`next_index`, root) and the sparse leaves after it, and the 160-byte borsh `ConfigState`; then
-reads the zone's `/`, `/memberships` and `/roots` and prints one line per check:
+It reads the config PDA (`CONFIG_PDA`, under `REGISTRATION_PROGRAM`) with `getAccountView` on the
+public LEZ sequencer JSON-RPC (`LEZ_SEQUENCER_URL`; the zone itself never calls it), decodes the
+136-byte 0.5 borsh `ConfigState` (including `next_index`), then reads the zone's `/` and
+`/memberships` and prints one line per check:
 
 ```text
-PASS (i)   leaves (index, value)                    17 on chain, 17 at the zone (17 live + 0 expired)
-PASS (ii)  tree.next_index                          on chain 18, zone 18
-PASS       tree.depth                               on chain 9, zone 9
-PASS (iii) config.total_registrations               on chain 17, zone 17
-PASS (iii) config.current_total_rate_limit          on chain 8300, zone 8300
-PASS       config (immutable fields)                all equal
-PASS       root (no expired leaf at the zone)       on chain d79f0ebb.., zone d79f0ebb..
-INFO       head                                     zone at LEZ block 2978, LEZ sequencer at block 2978; ...
+PASS (i)   tree.depth                        expected 20, zone 20
+PASS       tree.capacity                     expected 1048576, zone 1048576
+PASS (ii)  tree.next_index                   on chain 18, zone 18
+PASS (iii) config.total_registrations        on chain 17, zone 17
+PASS (iii) config.current_total_rate_limit   on chain 8300, zone 8300
+PASS (iii) config.next_index                 on chain 18, zone 18
+PASS       config (immutable fields)         all equal
+INFO       memberships                       17 live, 0 expired, 1 ended; head root d79f0ebb..
+INFO       head                              zone at LEZ block 2978, LEZ sequencer at block 2978; ...
 ```
 
-(i) compares the leaf set by index and by value (the membership's `rate_commitment` in
-`/memberships`, the leaf itself; the insert change in `/roots` is the fallback for an answer
-without it). The zone's `live` plus `expired` leaves are the on-chain set: the zone removes an
-expired leaf at once, the program at the `Erase`, so with an expired leaf the roots differ by
-design and the root row is `INFO`. Exit 0 when every row is `PASS`, 1 on a `FAIL`, 2 when a
-side could not be read. A transient mismatch while the zone's head trails the LEZ tip (the
-`head` row) clears within minutes; a lasting one is an inconsistency (the zone's ERROR log names
-the block and the transaction, `/` counts it) or a derivation bug.
+Exit 0 when every row is `PASS`, 1 on a `FAIL`, 2 when a side could not be read. A transient
+mismatch while the zone's head trails the LEZ tip (the `head` row) clears within minutes; a
+lasting one is an inconsistency (the zone's ERROR log names the block and the transaction, `/`
+counts it) or a derivation bug.
 
 Run it after a fresh replay from `LEZ_FIRST_SLOT`, after a program or decoder change, and
 whenever `inconsistencies` moves.

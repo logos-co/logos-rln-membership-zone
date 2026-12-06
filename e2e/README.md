@@ -18,8 +18,8 @@ e2e/
 
 | Target | Bedrock | LEZ | Program | Zone | Use |
 | --- | --- | --- | --- | --- | --- |
-| `testnet/` | the node 0.4.0 on the box (synced, `Online`) | LEZ v0.4.1, read from its Bedrock channel; `https://testnet.lez.logos.co` for the scripts and the lez-rln tools | deployed (lez-rln `main`, `ef874a4`) | the sequencer on the box, an indexer beside it | the 0.4 verification: `run.sh all` = payer, funding, one registration, one proof, parity |
-| `local/` | a dev node in docker (the LEZ checkout's compose) | LEZ v0.4.1 built from source, bedrock mode, no proving | deployed by `stack.sh` (lez-rln `ef874a4` `run_setup`, one registry) | own, fresh, plus an indexer (and a rogue for one scenario) | the same flow plus parity and the failure cases (`local/scenarios/`), minutes, no LGO |
+| `testnet/` | the node 0.4.0 on the box (synced, `Online`) | LEZ v0.4.1, read from its Bedrock channel; `https://testnet.lez.logos.co` for the scripts and the lez-rln tools | deployed (lez-rln 0.5) | the sequencer on the box, an indexer beside it | the verification flow: `run.sh all` = payer, funding, one registration, one proof, parity |
+| `local/` | a dev node in docker (the LEZ checkout's compose) | LEZ v0.4.1 built from source, bedrock mode, no proving | deployed by `stack.sh` (lez-rln 0.5 `run_setup`, one registry) | own, fresh, plus an indexer (and a rogue for one scenario) | the same flow plus parity and the failure cases (`local/scenarios/`), minutes, no LGO |
 
 Everything that holds funds or state lives under `E2E_STATE` (default `e2e/<target>/state`,
 gitignored): the testnet payer wallet holds real funds, and `state.json` holds the identity
@@ -41,23 +41,22 @@ and the commands.
   alone: `/merkle_proof/<leaf_index>` serves the leaf with its `id_commitment` and
   `rate_commitment`, `in_tree` and `status` `active`, then a proof path once a batch carries its
   root, and `/roots` lists a batch whose `changes` insert that leaf. The leaf index is the one
-  the program gave, the path has 9 elements (the program's depth).
+  the program gave, the path has 20 elements (the membership tree's depth).
 - `scenarios/proof.sh`: the zone's answer is enough to prove and to verify, as a Module would:
   `generate_proof` (the zone bin) takes the identity secret `register_member` printed and the
-  zone's path and makes a zerokit proof whose root is the zone's root lifted to the circuit's
-  depth; `verify_proof` accepts it against the roots of `/roots/5` (every root a batch carries)
-  and refuses the same proof over another signal.
-- `testnet/parity.sh`: the zone's leaf set, `next_index` and `ConfigState` counters equal the
-  program's on-chain tree and config, read with `getAccountView` on the public LEZ RPC (the
-  zone itself never calls it), and so do the roots while the zone holds no expired leaf. The
-  local target runs it too, against its own LEZ sequencer.
+  zone's depth-20 path and makes a zerokit proof directly against the zone's root; `verify_proof`
+  accepts it against the roots of `/roots/5` (every root a batch carries) and refuses the same
+  proof over another signal.
+- `testnet/parity.sh`: the zone's tree depth (20), capacity (2^20), `next_index` and `ConfigState`
+  counters/immutable fields equal the on-chain `ConfigState`, read with `getAccountView` on the
+  public LEZ RPC (the zone itself never calls it). The local target runs it too, against its own
+  LEZ sequencer.
 - `local/scenarios/`: the failure cases (sequencer restart and kill, indexer rebuild, an
   unfunded publisher, LEZ stopped, Bedrock paused, a wrong batch corrected), each ending with
   the indexer agreeing with the sequencer; `local/README.md` has the table.
 
 ## Out of scope
 
-- Slashing: lez-rln `main` at `ef874a4` ships no `slash_member`, so no scenario slashes; the
-  zone's `ended` = `slash` path is covered by its unit tests only.
-- Extend and erase: no scenario yet; the zone reads both from the channel like a register.
+- Slashing, extend and erase: no e2e scenario yet; the zone's `Extend`, `Slash` and `Erase`
+  paths are covered by its unit tests.
 - A Bedrock reorg: not reproducible with the local stack's one validator; unit-tested only.

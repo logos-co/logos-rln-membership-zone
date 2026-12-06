@@ -34,7 +34,7 @@ state_del() {
 # Every registration this harness made, by leaf index: `memberships.<leaf>` =
 # {leaf_index, identity_secret, id_commitment}. The secret is born in `register_member` and
 # cannot be read back from anywhere, so it lives here; the id_commitment is what the zone
-# serves for that leaf (`register_member` at ef874a4 prints none).
+# serves for that leaf (cross-checked against `register_member`'s `ID_COMMITMENT=`).
 
 membership_set() {
     jq --arg leaf "$1" --arg id "$2" --arg secret "$3" \
@@ -51,14 +51,12 @@ membership_pick() {
 }
 
 # register_submit: one registration from the payer (lez-rln `register_member`, rate limit 100,
-# its `USER_MESSAGE_LIMIT`). The tool prints `CONFIG_ACCOUNT=`, `LEAF_INDEX=` and
-# `IDENTITY_SECRET_HASH=`; despite its name the last one IS the identity secret (32 bytes
-# little-endian in hex, `create_identity` in lez-rln `client.rs`). It prints no id_commitment:
-# that is read from the zone once it serves `/merkle_proof/<leaf>` (the LEZ block adopted on
-# Bedrock, minutes). Records {leaf_index, identity_secret, id_commitment}; prints
-# "<leaf> <id_commitment>". Needs lez_rln_env.
+# its `USER_MESSAGE_LIMIT`). The tool prints `CONFIG_ACCOUNT=`, `LEAF_INDEX=`,
+# `IDENTITY_SECRET_HASH=` (the identity secret, 32 bytes little-endian in hex) and
+# `ID_COMMITMENT=`. Cross-checks with the zone once it serves `/merkle_proof/<leaf>`. Records
+# {leaf_index, identity_secret, id_commitment}; prints "<leaf> <id_commitment>". Needs lez_rln_env.
 register_submit() {
-    local register_member out config_account leaf_index identity_secret before after answer id_commitment
+    local register_member out config_account leaf_index identity_secret printed_id before after answer id_commitment
     register_member=$(lez_rln_bin register_member)
     before=$(lez_balance "$LEZ_RLN_PAYER")
     [ -n "$before" ] || die "cannot read the payer's balance from $LEZ_SEQUENCER_URL"
@@ -71,16 +69,19 @@ register_submit() {
     config_account=$(printf '%s\n' "$out" | sed -n 's/^CONFIG_ACCOUNT=//p')
     leaf_index=$(printf '%s\n' "$out" | sed -n 's/^LEAF_INDEX=//p')
     identity_secret=$(printf '%s\n' "$out" | sed -n 's/^IDENTITY_SECRET_HASH=//p')
+    printed_id=$(printf '%s\n' "$out" | sed -n 's/^ID_COMMITMENT=//p')
     [ -n "$leaf_index" ] && [ -n "$identity_secret" ] || die "register_member printed no LEAF_INDEX / IDENTITY_SECRET_HASH"
     [ "$config_account" = "$CONFIG_PDA" ] \
         || say "warning: register_member's CONFIG_ACCOUNT $config_account is not CONFIG_PDA $CONFIG_PDA of the env"
     # The secret is on record before anything else can fail.
-    membership_set "$leaf_index" "" "$identity_secret"
+    membership_set "$leaf_index" "$printed_id" "$identity_secret"
 
     say "waiting for the zone to serve leaf $leaf_index: the LEZ block must be adopted on Bedrock first"
     answer=$(membership_wait_known "$leaf_index" 1200)
     id_commitment=$(printf '%s' "$answer" | jq -r '.id_commitment')
     [ -n "$id_commitment" ] && [ "$id_commitment" != "null" ] || die "the zone serves leaf $leaf_index without an id_commitment"
+    [ -z "$printed_id" ] || [ "$printed_id" = "$id_commitment" ] \
+        || die "the zone serves id_commitment $id_commitment for leaf $leaf_index, register_member printed $printed_id"
     membership_set "$leaf_index" "$id_commitment" "$identity_secret"
     say "leaf $leaf_index: $(membership_status "$answer")"
     echo "$leaf_index $id_commitment"
@@ -164,7 +165,7 @@ lez_l1_lag() {
     echo $((now - tip))
 }
 
-# One line on where a membership stands, from the zone's /merkle_proof answer (0.4 keys: the
+# One line on where a membership stands, from the zone's /merkle_proof answer (the
 # leaf `in_tree` or not, `status` active / grace_period / expired, `ended` slash / erase), or
 # unknown; always with how long LEZ has not inscribed.
 membership_status() {
@@ -241,7 +242,7 @@ write_wallet_config() {
 # The LEZ payer: minted once into PAYER_WALLET (lez-rln `mint_payer`) and recorded as `payer`
 # (its account id, base58) and `payer_public_key` (its initial key, 66 hex: the key type byte,
 # then the key commitment; what a LEZ 0.4 deposit names); an existing one is kept, its wallet
-# config refreshed. `mint_payer` at ef874a4 prints the id on line 1 and the key on line 2
+# config refreshed. `mint_payer` prints the id on line 1 and the key on line 2
 # (`--public-key`: the key alone). The storage is unencrypted (`LEE_WALLET_PASSWORD` empty).
 payer_mint() {
     local mint_payer out payer key
@@ -342,16 +343,14 @@ print("1" * (len(raw) - len(raw.lstrip(b"\0"))) + out)
 EOF
 }
 
-# The environment the lez-rln binaries at ef874a4 read (lez-rln/src/rln/client.rs,
+# The environment the lez-rln 0.5 binaries read (lez-rln/src/rln/client.rs,
 # program_ids.rs; the LEZ v0.4.1 wallet crate), and the wallet config beside the storage:
 #   LEE_WALLET_HOME_DIR              the wallet dir (wallet_config.json, storage.json)
 #   LEE_WALLET_PASSWORD              the storage password; empty = unencrypted, never prompts
 #   LEZ_RLN_PAYER                    the account that signs and pays (base58 or 64 hex)
 #   LEZ_RLN_TREE_ID_HEX              the registry's tree id, 64 hex
 #   LEZ_RLN_REGISTRATION_PROGRAM_ID  the registration program's account id, 64 hex
-#   LEZ_RLN_MERKLE_PROGRAM_ID        the merkle program's account id, 64 hex
-#   LEZ_RLN_GAS_LIMIT                the execution gas a transaction declares (default and
-#                                    ceiling 10,000,000; a Register runs ~9.1M, less reverts)
+#   LEZ_RLN_GAS_LIMIT                the execution gas cap a transaction declares (2,000,000 for 0.5)
 lez_rln_env() {
     [ -d "$PAYER_WALLET" ] || die "no payer wallet under $PAYER_WALLET: run the payer step"
     export LEE_WALLET_HOME_DIR="$PAYER_WALLET"
@@ -363,7 +362,5 @@ lez_rln_env() {
     export LEZ_RLN_TREE_ID_HEX="$TREE_ID"
     LEZ_RLN_REGISTRATION_PROGRAM_ID="$(base58_to_hex "$REGISTRATION_PROGRAM")"
     export LEZ_RLN_REGISTRATION_PROGRAM_ID
-    LEZ_RLN_MERKLE_PROGRAM_ID="$(base58_to_hex "$MERKLE_PROGRAM")"
-    export LEZ_RLN_MERKLE_PROGRAM_ID
-    export LEZ_RLN_GAS_LIMIT="${LEZ_RLN_GAS_LIMIT:-10000000}"
+    export LEZ_RLN_GAS_LIMIT="${LEZ_RLN_GAS_LIMIT:-2000000}"
 }
