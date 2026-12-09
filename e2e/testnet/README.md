@@ -28,8 +28,8 @@ identity secrets of the registered memberships, back both up.
    revision is cleaned once:
 
    ```bash
-   cd ~/logos-lez-rln && git fetch && git checkout 3026ab0
-   git log -1 --format=%h          # 3026ab0, the commit Cargo.toml pins for rln-layouts
+   cd ~/logos-lez-rln && git fetch && git checkout 195def0
+   git log -1 --format=%h          # 195def0, the commit Cargo.toml pins for rln-layouts
    cargo clean
    cd lez-rln && cargo build --release --bin mint_payer --bin register_member --bin account_balance
    ```
@@ -39,17 +39,14 @@ identity secrets of the registered memberships, back both up.
    first, a debug one second.
 
 4. The env: `testnet.env` names the deployment; its program and registry ids are replaced once
-   the program of the pinned commit is deployed on the testnet, its relay registry initialized
-   for the Zone channel `ZONE_CHANNEL_NAME` names (the zone refuses a registry that names
-   another channel). `LEZ_RLN_GAS_LIMIT` is 2,000,000 (a Register runs about 48K gas);
-   `DEPOSIT_AMOUNT` 50e6 covers the price 1e6 plus the fee reserve the lez-rln client declares
-   at that limit (about 38e6 at the floor base fee, refunded down to the ~317K really paid),
-   `PAYER_MIN` 50e6 is what `register.sh` wants the payer to hold. `lib.sh` `lez_rln_env`
-   exports what the lez-rln tools read (`LEE_WALLET_HOME_DIR`, `LEE_WALLET_PASSWORD`,
-   `LEZ_RLN_PAYER`, `LEZ_RLN_TREE_ID_HEX`, `LEZ_RLN_REGISTRATION_PROGRAM_ID`,
-   `LEZ_RLN_ZONE_CHANNEL_ID_HEX` = `sha256` of `ZONE_CHANNEL_NAME`, `LEZ_RLN_GAS_LIMIT`) and
-   writes the payer's `wallet_config.json` for the LEZ v0.4.1 wallet crate, pointing at
-   `LEZ_SEQUENCER_URL`.
+   the program of the pinned commit is deployed on the testnet. `LEZ_RLN_GAS_LIMIT` is 2,000,000
+   (a Register runs about 48K gas); `DEPOSIT_AMOUNT` 50e6 covers the price 1e6 plus the fee
+   reserve the lez-rln client declares at that limit (about 38e6 at the floor base fee, refunded
+   down to the ~317K really paid), `PAYER_MIN` 50e6 is what `register.sh` wants the payer to
+   hold. `lib.sh` `lez_rln_env` exports what the lez-rln tools read (`LEE_WALLET_HOME_DIR`,
+   `LEE_WALLET_PASSWORD`, `LEZ_RLN_PAYER`, `LEZ_RLN_TREE_ID_HEX`,
+   `LEZ_RLN_REGISTRATION_PROGRAM_ID`, `LEZ_RLN_GAS_LIMIT`) and writes the payer's
+   `wallet_config.json` for the LEZ v0.4.1 wallet crate, pointing at `LEZ_SEQUENCER_URL`.
 
 ## Run the flow
 
@@ -69,7 +66,7 @@ line. The steps:
 | `fund` | `provision.sh fund` | deposits the fewest largest node-wallet notes worth at least `DEPOSIT_AMOUNT` into the LEZ channel for the payer's key, then waits for the credit: a deposit is credited on LEZ once its L1 block is final, hours on the testnet (`DEPOSIT_WAIT_S`, default 12 h; Ctrl-C and re-run to keep waiting) |
 | `register` | `scenarios/register.sh` | one `register_member`; waits for the zone to serve the leaf (its LEZ block adopted on Bedrock, minutes), `in_tree` and `active` with the payer as its `holder`, a proof path (a batch carries it), and the inserting batch on `/roots`; prints `LEAF_INDEX ID_COMMITMENT ROOT BATCH` |
 | `proof` | `scenarios/proof.sh` | `generate_proof` over the zone's path with the recorded secret, `verify_proof` against `/roots/5`, the same proof over another signal refused |
-| `parity` | `parity.sh` | the zone's tree depth and capacity, `next_index`, config counters, immutable config fields and Zone channel against the on-chain `ConfigState` |
+| `parity` | `parity.sh` | the zone's tree depth and capacity, `next_index`, config counters and immutable config fields against the on-chain `ConfigState` |
 
 The funding wait is the long part: run `run.sh all` (or `fund`), leave it, come back once the
 credit landed; `provision.sh status` shows both sides meanwhile.
@@ -103,9 +100,9 @@ bash e2e/testnet/parity.sh path/to/other.env    # another registry or zone node 
 
 It reads the config PDA (`CONFIG_PDA`, under `REGISTRATION_PROGRAM`) with `getAccountView` on the
 public LEZ sequencer JSON-RPC (`LEZ_SEQUENCER_URL`; the zone itself never calls it), decodes the
-168-byte borsh `ConfigState` (with `next_index` and `zone_channel_id`; a state of another size
-is a program of other layouts and stops the script), then reads the zone's `/` and
-`/memberships` and prints one line per check:
+136-byte borsh `ConfigState` (with `next_index`; a state of another size is a program of other
+layouts and stops the script), then reads the zone's `/` and `/memberships` and prints one line
+per check:
 
 ```text
 PASS (i)   tree.depth                        expected 20, zone 20
@@ -115,7 +112,6 @@ PASS (iii) config.total_registrations        on chain 17, zone 17
 PASS (iii) config.current_total_rate_limit   on chain 8300, zone 8300
 PASS (iii) config.next_index                 on chain 18, zone 18
 PASS       config (immutable fields)         all equal
-PASS       zone_channel_id                   on chain dba0272c06f5f20c.., zone publishes on dba0272c06f5f20c..
 INFO       memberships                       17 live, 0 expired, 1 ended; head root d79f0ebb..
 INFO       head                              zone at LEZ block 2978, LEZ sequencer at block 2978; ...
 ```

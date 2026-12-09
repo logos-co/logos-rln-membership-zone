@@ -24,11 +24,7 @@ use rln_layouts::{Message, config_seed, membership_seed, owner_tree_id};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
-use crate::{
-    http::Shared,
-    publish::inscriptions_of,
-    registry::{AnotherZoneChannel, short},
-};
+use crate::{http::Shared, publish::inscriptions_of, registry::short};
 
 /// One message of the registration program with the LEZ transaction that carried it and the
 /// actor it was sent to (`RootCall.to`, `MessageEnvelope.to`: the registry owner's account for
@@ -398,17 +394,6 @@ pub fn read_block(payload: &[u8], registration: &AccountId, config: &AccountId) 
     })
 }
 
-/// An adopted LEZ block the head did not take. One that does not chain is said and left to the
-/// SDK, which reports the lineage again; a registry that names another Zone channel is a
-/// configuration error and stops the node, as it does on the final tier.
-fn adopted_refused(e: anyhow::Error) -> Result<()> {
-    if e.is::<AnotherZoneChannel>() {
-        return Err(e);
-    }
-    warn!("{e}");
-    Ok(())
-}
-
 /// One `BlocksProcessed` block of the Zone SDK on the LEZ channel, in the order the SDK itself
 /// installs them: the finalized LEZ blocks onto the final tier FIRST (one block may carry both
 /// the finality of blocks N..M and the adoption of M+1.. on top of them, as the first live
@@ -473,7 +458,7 @@ pub fn on_lez_blocks_processed(
                     );
                 }
                 if let Err(e) = state.apply_lez_adopted(&block) {
-                    adopted_refused(e)?;
+                    warn!("{e}");
                 }
             }
         }
@@ -488,7 +473,7 @@ pub fn on_lez_blocks_processed(
             state.apply_lez_conflict();
             for block in &canonical {
                 if let Err(e) = state.apply_lez_adopted(block) {
-                    adopted_refused(e)?;
+                    warn!("{e}");
                     break;
                 }
             }
@@ -525,11 +510,9 @@ pub(crate) mod test_blocks {
 
     use super::pda;
 
-    /// The registration program of the tests, the owner of the registry, and the Zone channel
-    /// the registry names: the one the tests' nodes follow.
+    /// The registration program of the tests, and the owner of the registry.
     pub(crate) const REGISTRATION: AccountId = AccountId::new([1; 32]);
     pub(crate) const OWNER: AccountId = AccountId::new([6; 32]);
-    pub(crate) const ZONE_CHANNEL: [u8; 32] = [0x2a; 32];
 
     pub(crate) fn tree_id() -> [u8; 32] {
         owner_tree_id(OWNER.value(), &label_seed("relay"))
@@ -539,14 +522,8 @@ pub(crate) mod test_blocks {
         pda(&REGISTRATION, rln_layouts::config_seed(&tree_id()))
     }
 
-    /// The `Initialize` of the registry: 2 s active, 1 s grace, rates 1..=1000, on the tests'
-    /// Zone channel.
+    /// The `Initialize` of the registry: 2 s active, 1 s grace, rates 1..=1000.
     pub(crate) fn initialize() -> Message {
-        initialize_on(ZONE_CHANNEL)
-    }
-
-    /// The same `Initialize` naming the Zone channel `zone_channel_id`.
-    pub(crate) fn initialize_on(zone_channel_id: [u8; 32]) -> Message {
         Message::Initialize {
             tree_label: label_seed("relay"),
             price_per_unit: 10_000,
@@ -556,7 +533,6 @@ pub(crate) mod test_blocks {
             grace_period_duration_for_new_memberships_sec: 1,
             min_rate_limit: 1,
             max_rate_limit: 1_000,
-            zone_channel_id,
         }
     }
 
@@ -638,8 +614,8 @@ mod test {
 
     use super::{
         test_blocks::{
-            REGISTRATION, ZONE_CHANNEL, config_account, initialize, lez_block, public_tx, receipt,
-            receiver, registry_tx, tree_id,
+            REGISTRATION, config_account, initialize, lez_block, public_tx, receipt, receiver,
+            registry_tx, tree_id,
         },
         *,
     };
@@ -932,7 +908,7 @@ mod test {
             block.messages[1].message,
             Message::Register { id_commitment, .. } if id_commitment == applied_id
         ));
-        let mut registry = Registry::new(REGISTRATION, config_account(), ZONE_CHANNEL);
+        let mut registry = Registry::new(REGISTRATION, config_account());
         let changes = registry.apply_block(&block).unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(registry.next_index(), 1);
@@ -965,7 +941,7 @@ mod test {
         .unwrap();
         assert_eq!(block.messages.len(), 2);
         assert_eq!(block.messages[1].to, config);
-        let mut registry = Registry::new(REGISTRATION, config_account(), ZONE_CHANNEL);
+        let mut registry = Registry::new(REGISTRATION, config_account());
         let changes = registry.apply_block(&block).unwrap();
         assert_eq!(changes.len(), 1);
         let membership = registry.membership(&id).unwrap();
@@ -1013,26 +989,13 @@ mod test {
         .unwrap();
         assert_eq!(block.messages.len(), 1);
         assert_eq!(block.inconsistencies, 1);
-        let mut registry = Registry::new(REGISTRATION, config_account(), ZONE_CHANNEL);
+        let mut registry = Registry::new(REGISTRATION, config_account());
         let changes = registry.apply_block(&block).unwrap();
         assert!(changes.is_empty());
         assert_eq!(registry.counts.inconsistencies, 1);
         assert_eq!(registry.next_index(), 0);
         assert_eq!(registry.root(), crate::registry::EMPTY_ROOT.clone());
         assert_eq!(registry.config().unwrap().total_registrations, 0);
-    }
-
-    /// An adopted block the head refuses for its lineage is said and nothing more; a registry
-    /// that names another Zone channel is handed on, to stop the node.
-    #[test]
-    fn test_an_adopted_block_of_another_zone_channel_is_not_just_said() {
-        assert!(adopted_refused(anyhow::anyhow!("does not chain on the head")).is_ok());
-        let another = AnotherZoneChannel {
-            read_from: "LEZ block 1 tx 00".into(),
-            registry_channel: [7; 32],
-            node_channel: ZONE_CHANNEL,
-        };
-        assert!(adopted_refused(another.into()).is_err_and(|e| e.is::<AnotherZoneChannel>()));
     }
 
     /// A `Register` for another registry's `tree_id` under the same program (sent to that
@@ -1073,7 +1036,7 @@ mod test {
             Message::Initialize { .. }
         ));
         assert_eq!(block.inconsistencies, 0);
-        let mut registry = Registry::new(REGISTRATION, config_account(), ZONE_CHANNEL);
+        let mut registry = Registry::new(REGISTRATION, config_account());
         assert!(registry.apply_block(&block).unwrap().is_empty());
         assert_eq!(registry.next_index(), 0);
         assert_eq!(registry.live().len(), 0);

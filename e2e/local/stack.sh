@@ -9,8 +9,7 @@
 # creates and inscribes into the channel 0101..01 on that node (the local network config with
 # the payer funded at genesis by its INITIAL KEY and a short block time, RISC0_DEV_MODE=1: no
 # proving), the lez-rln 0.5 registration program deployed on it with one registry
-# (lez-rln `run_setup`, initialized for the Zone channel ZONE_CHANNEL_NAME of local.env), and the
-# zone node reading all of it from the LEZ channel on Bedrock.
+# (lez-rln `run_setup`), and the zone node reading all of it from the LEZ channel on Bedrock.
 # Every step checks before it acts, so a re-run resumes; the scenarios (register.sh, proof.sh,
 # parity.sh and e2e/local/scenarios/) then take e2e/local/local.env like any target.
 #
@@ -22,9 +21,8 @@
 #   lez       the LEZ sequencer in the background (log under the state dir): `setup` the home
 #             from the patched config once, then `start`; records the Bedrock slot the channel
 #             is created at (LEZ_FIRST_SLOT). Builds sequencer_service if run.sh has not.
-#   program   deploy the registration program and initialize the registry from the payer for
-#             the Zone channel (run_setup); records the program, registry id, config PDA, tree
-#             id and Zone channel id in state.json
+#   program   deploy the registration program and initialize the registry from the payer
+#             (run_setup); records the program, registry id, config PDA and tree id in state.json
 #   zone-env  write zone.env for the zone node and print how to run it
 #   status    what runs where
 #   down      stop the LEZ sequencer and the dev node; `down -v` also wipes the chain, the
@@ -199,13 +197,11 @@ step_lez() {
 }
 
 # run_setup deploys the registration program (the guest .bin file, read by a path relative to
-# lez-rln/) and initializes the registry the payer owns under LEZ_RLN_TREE_LABEL for the Zone
-# channel of this stack (LEZ_RLN_ZONE_CHANNEL_ID_HEX, sha256 of ZONE_CHANNEL_NAME: the channel
-# zone.env gives the zone node); it records the program id under $HOME/.logos-lez-rln, so HOME is
-# the payer wallet dir here. It prints the ids in hex (program) and base58 (the accounts);
-# state.json keeps both forms.
+# lez-rln/) and initializes the registry the payer owns under LEZ_RLN_TREE_LABEL; it records the
+# program id under $HOME/.logos-lez-rln, so HOME is the payer wallet dir here. It prints the ids
+# in hex (program) and base58 (the accounts); state.json keeps both forms.
 step_program() {
-    local payer run_setup out program tree owner config_pda config_hex zone_channel
+    local payer run_setup out program tree owner config_pda config_hex
     if [ -n "$(state_get registry_id)" ]; then
         say "program: $(state_get registration_program) (registry $(state_get registry_id), tree $(state_get tree_id))"
         return 0
@@ -215,13 +211,11 @@ step_program() {
     [ -n "$(lez_last_block)" ] || die "no LEZ sequencer on $LEZ_SEQUENCER_URL: run the lez step"
     ge "$(lez_balance "$payer")" "$PAYER_MIN" || die "payer $payer holds $(lez_balance "$payer"): not in this chain's genesis (down -v, then all)"
     run_setup=$(lez_rln_bin run_setup)
-    zone_channel=$(zone_channel_id)
     write_wallet_config
-    say "program: deploying the registration program and initializing the registry '$LEZ_RLN_TREE_LABEL' from $payer for the Zone channel $zone_channel ($ZONE_CHANNEL_NAME)"
+    say "program: deploying the registration program and initializing the registry '$LEZ_RLN_TREE_LABEL' from $payer"
     out=$(cd "$LEZ_RLN_CHECKOUT/lez-rln" \
         && HOME="$PAYER_WALLET" LEE_WALLET_HOME_DIR="$PAYER_WALLET" LEE_WALLET_PASSWORD="" \
            LEZ_RLN_PAYER="$payer" LEZ_RLN_TREE_LABEL="$LEZ_RLN_TREE_LABEL" LEZ_RLN_GAS_LIMIT="$LEZ_RLN_GAS_LIMIT" \
-           LEZ_RLN_ZONE_CHANNEL_ID_HEX="$zone_channel" \
            LEZ_RLN_ACTIVE_DURATION_SECS="${LEZ_RLN_ACTIVE_DURATION_SECS:-3600}" \
            LEZ_RLN_GRACE_PERIOD_DURATION_SECS="${LEZ_RLN_GRACE_PERIOD_DURATION_SECS:-600}" \
            "$run_setup" 2>&1) || { printf '%s\n' "$out" > "$E2E_STATE/run_setup.log"; die "run_setup failed: see $E2E_STATE/run_setup.log"; }
@@ -240,20 +234,15 @@ step_program() {
     state_set tree_id "$tree"
     state_set registry_owner "$owner"
     state_set config_pda "$config_pda"
-    state_set zone_channel_id "$zone_channel"
     state_set registry_id "logos:local:$config_hex"
     say "program: registration $(state_get registration_program), tree $tree"
     say "program: registry $(state_get registry_id) (config PDA $config_pda, owner $owner)"
 }
 
 step_zone_env() {
-    local program registry first initialized
+    local program registry first
     program=$(state_get registration_program); registry=$(state_get registry_id); first=$(state_get lez_first_slot)
     [ -n "$program" ] && [ -n "$registry" ] && [ -n "$first" ] || die "no registry on record: run the program step"
-    # The registry names its Zone channel for good: the zone must publish on that one.
-    initialized=$(state_get zone_channel_id)
-    [ "$initialized" = "$(zone_channel_id)" ] \
-        || die "the registry was initialized for the Zone channel ${initialized:-(none on record)}, ZONE_CHANNEL_NAME $ZONE_CHANNEL_NAME is $(zone_channel_id): the zone would refuse it (down -v, then all)"
     cat > "$ZONE_ENV" <<EOF
 # The zone node on the local stack, written by e2e/local/stack.sh zone-env (the keys of
 # .env.example). STALE_REFUND_SLOTS is short here: the dev node's epoch rotates often enough that
@@ -264,7 +253,7 @@ FUNDING_PK=$ZONE_FUNDING_PK
 MAX_TX_FEE=1000000
 PRIORITY_FEE_PERCENT=12
 STALE_REFUND_SLOTS=30
-ZONE_CHANNEL_NAME=$ZONE_CHANNEL_NAME
+ZONE_CHANNEL_NAME=rln-membership-zone:local
 LEZ_CHANNEL_ID=$LEZ_CHANNEL_ID
 LEZ_FIRST_SLOT=$first
 REGISTRATION_PROGRAM=$program
@@ -285,7 +274,7 @@ step_status() {
     say "LEZ channel tip slot: $(lez_channel_tip || true)"
     say "LEZ sequencer $LEZ_SEQUENCER_URL: block $(lez_last_block || echo down) (pids $(lez_seq_pids | tr '\n' ' '))"
     say "payer: $(state_get payer) balance $(lez_balance "$(state_get payer)" 2>/dev/null || echo ?)"
-    say "program: $(state_get registration_program) registry $(state_get registry_id) tree $(state_get tree_id) zone channel $(state_get zone_channel_id) first slot $(state_get lez_first_slot)"
+    say "program: $(state_get registration_program) registry $(state_get registry_id) tree $(state_get tree_id) first slot $(state_get lez_first_slot)"
     say "zone $ZONE_HTTP: $(zone / 2>/dev/null | jq -c '{mode, batch_count, in_flight, stall, lez: .lez.adopted_block_id, head: .head.lez_block_id}' || echo down)"
 }
 

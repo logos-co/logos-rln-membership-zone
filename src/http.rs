@@ -3,8 +3,8 @@
 //! applied batch, so a validator holds the root the proof is made against), a membership's
 //! state as the LEZ head knows it. 32-byte field elements are hex, little-endian (RLN-API
 //! Appendix B); LEZ hashes, channel ids and the 32-byte fields of the program's states (the
-//! `tree_id`, the treasury, the Zone channel, a membership's `holder`) are hex; the registration
-//! program's account id is base58, as LEZ prints it. Every answer
+//! `tree_id`, the treasury, a membership's `holder`) are hex; the registration program's account
+//! id is base58, as LEZ prints it. Every answer
 //! carries `head`: `lez_block_id` and `lez_timestamp_ms`, the LEZ block the tree is at, and the
 //! tree's `root` there (ahead of the batches while changes wait). Where a batch stands on
 //! Bedrock is its `channel_status`, the Zone SDK's word: `pending` (published, no Bedrock block
@@ -293,9 +293,8 @@ fn root_ref(entry: Option<EntryView>) -> Value {
     }
 }
 
-/// The mirrored `ConfigState` as the API shows it: the program's fields, 32-byte ids in hex
-/// (its `zone_channel_id` is this node's Zone channel, or the node would not run), the price as
-/// a decimal string.
+/// The mirrored `ConfigState` as the API shows it: the program's fields, 32-byte ids in hex,
+/// the price as a decimal string.
 fn config_view(head: &Registry) -> Value {
     match head.config() {
         Some(c) => json!({
@@ -311,7 +310,6 @@ fn config_view(head: &Registry) -> Value {
             "min_rate_limit": c.min_rate_limit,
             "max_rate_limit": c.max_rate_limit,
             "next_index": c.next_index,
-            "zone_channel_id": hex::encode(c.zone_channel_id),
         }),
         None => Value::Null,
     }
@@ -530,7 +528,7 @@ mod test {
         channel::ChannelEntry,
         lez::{
             Block, RegistryMessage,
-            test_blocks::{ZONE_CHANNEL, initialize, tree_id},
+            test_blocks::{initialize, tree_id},
         },
         registry::fr_to_bytes_le,
     };
@@ -605,7 +603,7 @@ mod test {
             state: Arc::new(RwLock::new(state)),
             registry_id: "logos:test:".to_string() + &"aa".repeat(32),
             registration_program: "test".into(),
-            zone_channel_id: hex::encode(ZONE_CHANNEL),
+            zone_channel_id: "aa".repeat(32),
             lez_channel_id: "01".repeat(32),
             mode: mode.into(),
         }
@@ -879,10 +877,6 @@ mod test {
         assert_eq!(overview["config"]["total_registrations"], 1);
         assert_eq!(overview["config"]["current_total_rate_limit"], 100);
         assert_eq!(overview["config"]["next_index"], 1);
-        assert_eq!(
-            overview["config"]["zone_channel_id"],
-            json!(hex::encode(ZONE_CHANNEL))
-        );
         assert_eq!(overview["config"]["price_per_unit"], json!("10000"));
         assert_eq!(overview["tree"]["depth"], MEMBERSHIP_TREE_DEPTH);
         assert_eq!(overview["tree"]["next_index"], 1);

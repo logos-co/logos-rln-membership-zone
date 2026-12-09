@@ -30,7 +30,7 @@ lee-core = { git = "https://github.com/logos-blockchain/logos-execution-zone", t
 
 # the registration program's layouts (messages, states, PDA seeds, membership timing), from
 # the program's own repository
-rln-layouts = { git = "https://github.com/logos-co/logos-lez-rln", rev = "3026ab0b9015a1fdf8fe47101b260099c09c4917" }
+rln-layouts = { git = "https://github.com/logos-co/logos-lez-rln", rev = "195def0d4ef8d11a0cf68ea85b64f3e0a0ab3d4d" }
 
 # RLN (Zerokit, published 3.1.0: Poseidon BN254, Merkle trees, identity keys)
 rln = { default-features = false, version = "3.1.0" }

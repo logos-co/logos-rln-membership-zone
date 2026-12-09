@@ -102,8 +102,7 @@ struct Args {
     /// HTTP API bind address.
     #[arg(long, default_value = "127.0.0.1:3000", env = "HTTP_ADDR")]
     http_addr: String,
-    /// Name of the zone channel: its id is `sha256(name)`, which the registry's `Initialize`
-    /// must name as its `zone_channel_id`.
+    /// Name of the zone channel: its id is `sha256(name)`.
     #[arg(
         long,
         default_value = "rln-membership-zone:testnet:v0.4-2",
@@ -231,25 +230,21 @@ async fn main() -> Result<()> {
     let config = registry_id.config();
     let lez_channel_id = ChannelId::from(parse_32(&args.lez_channel_id, "LEZ_CHANNEL_ID")?);
 
-    // The channel id is any 32 bytes nobody has written to yet: the key signing the first
-    // inscription becomes its accredited key. A name hashes to a stable, readable choice. The
-    // registry names it in its `Initialize`: a registry of another Zone channel is refused.
-    let zone_channel_id: [u8; 32] = match &args.zone_channel_id {
-        Some(id) => parse_32(id, "ZONE_CHANNEL_ID")?,
-        None => Sha256::digest(args.zone_channel_name.as_bytes()).into(),
-    };
-    let channel_id = ChannelId::from(zone_channel_id);
-
     // The state under the data dir, with the zone channel and both checkpoints.
     let state: Shared = Arc::new(RwLock::new(NodeState::open(
         &args.data_dir,
         registration,
         config,
-        zone_channel_id,
         args.rebuild_tree,
         indexer,
     )?));
 
+    // The channel id is any 32 bytes nobody has written to yet: the key signing the first
+    // inscription becomes its accredited key. A name hashes to a stable, readable choice.
+    let channel_id = ChannelId::from(match &args.zone_channel_id {
+        Some(id) => parse_32(id, "ZONE_CHANNEL_ID")?,
+        None => Sha256::digest(args.zone_channel_name.as_bytes()).into(),
+    });
     let node_url: Url = args.bedrock_url.parse().context("invalid BEDROCK_URL")?;
     let node = NodeHttpClient::new(CommonHttpClient::new(None), node_url.clone());
     wait_for_following(&node).await?;

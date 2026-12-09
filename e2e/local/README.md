@@ -15,7 +15,7 @@ e2e/local/
   run.sh            one command for all of it; each step on its own too
   stack.sh          the stack: check, bedrock, payer, lez, program, zone-env, status, down [-v]
   ctl.sh            start, stop and watch the processes from a scenario (zone roles, LEZ sequencer, Bedrock)
-  local.env         the target: ports, payer limits, the Zone channel name, the program and the registry as deployed (from state/state.json)
+  local.env         the target: ports, payer limits, the program and the registry as deployed (from state/state.json)
   scenarios/        the failure cases, each on its own
   lez/ lez-rln/     the clones run.sh builds from        (gitignored)
   state/            payer wallet, state.json, the LEZ sequencer home, zone.env, the zone data per role (gitignored)
@@ -80,8 +80,8 @@ chain, the sequencer home, the payer and `state.json`. Every step resumes.
 | --- | --- | --- |
 | Bedrock dev node | the LEZ checkout's `bedrock/docker-compose.yml`: one validator, 4 s slots, `security_param` 3, the node binary resolved by `bedrock/tools/resolve_bedrock_node_in_docker.sh`; the epoch lengthened by `run.sh prepare` (below) | `http://127.0.0.1:18080/cryptarchia/info`, `logs/bedrock-node.log` |
 | LEZ sequencer | `sequencer_service` built from the checkout (`cargo build --release -p sequencer_service`, the default `rpc` feature only), `setup` once from the local network config patched by `stack.sh lez` (the payer's INITIAL KEY funded at genesis with 1e13, `block_create_timeout` 2 s, `stale_refund_slots` 50, the dev node as `node_url`, channel `0101..01`, `--create-channel`), then `start` with `RISC0_DEV_MODE=1`; the home under `state/lez-home` | RPC `http://127.0.0.1:3040`, `logs/lez-sequencer.log` |
-| Program and registry | lez-rln `run_setup` from the payer: registration program deployed, one registry (`LEZ_RLN_TREE_LABEL`, default `relay`; active 3600 s, grace 600 s; rate limits 100 to 600) initialized for the stack's Zone channel (`LEZ_RLN_ZONE_CHANNEL_ID_HEX` = `sha256` of `ZONE_CHANNEL_NAME` in `local.env`); the ids go to `state/state.json` (`registration_program`, `registry_id` = `logos:local:<config PDA hex>`, `config_pda`, `tree_id`, `zone_channel_id`), which `local.env` reads back | `state/state.json`, `logs/stack.log` |
-| Zone | `state/zone.env` with the 0.4 keys: `BEDROCK_URL`, `FUNDING_PK` (the dev node's wallet key `2e03..`, the one the LEZ sequencer spends too; the node's other funded key `ed26..` holds the validator's leader stake and must never be spent, see Troubleshooting), `ZONE_CHANNEL_NAME` (from `local.env`, default `rln-membership-zone:local`: the channel the registry was initialized for, or `zone-env` refuses), `LEZ_CHANNEL_ID`, `LEZ_FIRST_SLOT` (the node's LIB slot before the LEZ channel was created), `REGISTRATION_PROGRAM`, `REGISTRY_ID`, `POLL_SEC` 5, `HEARTBEAT_SEC` 300, `STALE_REFUND_SLOTS` 30 | `:3000` sequencer, `:3001` indexer, `:3002` rogue; `logs/zone-<role>.log` |
+| Program and registry | lez-rln `run_setup` from the payer: registration program deployed, one registry (`LEZ_RLN_TREE_LABEL`, default `relay`; active 3600 s, grace 600 s; rate limits 100 to 600) initialized; the ids go to `state/state.json` (`registration_program`, `registry_id` = `logos:local:<config PDA hex>`, `config_pda`, `tree_id`), which `local.env` reads back | `state/state.json`, `logs/stack.log` |
+| Zone | `state/zone.env` with the 0.4 keys: `BEDROCK_URL`, `FUNDING_PK` (the dev node's wallet key `2e03..`, the one the LEZ sequencer spends too; the node's other funded key `ed26..` holds the validator's leader stake and must never be spent, see Troubleshooting), `ZONE_CHANNEL_NAME` `rln-membership-zone:local`, `LEZ_CHANNEL_ID`, `LEZ_FIRST_SLOT` (the node's LIB slot before the LEZ channel was created), `REGISTRATION_PROGRAM`, `REGISTRY_ID`, `POLL_SEC` 5, `HEARTBEAT_SEC` 300, `STALE_REFUND_SLOTS` 30 | `:3000` sequencer, `:3001` indexer, `:3002` rogue; `logs/zone-<role>.log` |
 
 ## The failure cases (`scenarios/`)
 
@@ -133,10 +133,6 @@ minutes.
   toolchain under `~/.risc0/toolchains/`.
 - `stack.sh lez` dies with `is already set up`: the home exists from a previous chain; `down -v`
   wipes it with the chain.
-- `stack.sh zone-env` dies with `the registry was initialized for the Zone channel ...`, or a
-  zone log ends on `the registry names another Zone channel`: `ZONE_CHANNEL_NAME` changed after
-  the registry was deployed, and a registry keeps its channel. `down`, then `all`, with the name
-  wanted.
 - The LEZ sequencer's `prove` feature needs Metal and Xcode on macOS; the stack runs it with
   `RISC0_DEV_MODE=1` and the default `rpc` feature only.
 - A scenario `FAIL` names its log; the zone logs in `logs/zone-<role>.log` carry the

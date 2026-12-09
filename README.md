@@ -26,14 +26,16 @@ The specification is the RLN Membership Zone RFC, under review as
 
 This code implements the zone node in both roles, sequencer and indexer, for one registry of
 the lez-rln registration program on LEZ v0.4.1: the registry mirrored from the LEZ channel on
-Bedrock alone, the derivation rules below (the holder of a membership and the Zone channel a
-registry names among them), the depth-20 tree, the batches published and checked on the Zone
-channel with their corrections, the HTTP registry API and the two proof tools.
+Bedrock alone, the derivation rules below (the holder of a membership among them), the depth-20
+tree, the batches published and checked on the Zone channel with their corrections, the HTTP
+registry API and the two proof tools.
 
 It does not implement yet:
 
 - the RFC's batch format with one entry per tree: a batch here carries the changes and the root
   of one tree, and a node mirrors one registry;
+- the link from a registry to its Zone channel: the registry does not name its Zone channel yet,
+  so the node's configuration alone pairs `REGISTRY_ID` with a channel;
 - the valid-root window counted in batches: `/roots/{window_size}` counts roots, and the window
   size is the reader's;
 - the Module side: no RLN Module reads this node yet, `generate_proof` and `verify_proof` stand
@@ -95,9 +97,8 @@ cannot succeed today; the zone still reads the deliveries.
 
 The registry's parameters come from the channel too: the registry's `Initialize` (sent to the
 owner, whose tree id is the owner's under the label) sets the mirrored `ConfigState` with its
-counters at zero. Its `zone_channel_id` must be this node's Zone channel (see "The registry
-belongs to one Zone channel" below). Then, per LEZ block, in transaction order over the
-messages of its successful transactions:
+counters at zero. Then, per LEZ block, in transaction order over the messages of its successful
+transactions:
 
 - `Register`: the leaf `poseidon(id_commitment, rate_limit)` is inserted at `next_index`, which
   counts the successful registrations so far (never reused); the membership is the program's
@@ -126,17 +127,6 @@ undecodable message to the program, or a successful transaction naming an actor 
 without a message to it. It is never fatal: logged at ERROR with the LEZ block and the
 transaction hash, counted (`inconsistencies` in `/`), and skipped.
 
-### The registry belongs to one Zone channel
-
-A registry names, in its `Initialize`, the Zone channel on Bedrock that carries its batches
-(`ConfigState.zone_channel_id`, never changed after). A node knows its own Zone channel id
-(`sha256(ZONE_CHANNEL_NAME)`, or `ZONE_CHANNEL_ID`) and mirrors a registry of that channel only.
-When the `Initialize` it reads names another channel, the node stops with an error that gives
-both ids, whether the block is adopted or finalized, as the sequencer and as an indexer; nothing
-of that block is applied. A data dir whose mirrored registry names another channel is refused
-the same way at start. This is a configuration error, not an inconsistency: `REGISTRY_ID` and
-the Zone channel do not go together, and one of the two must change.
-
 ## Repository layout
 
 ```text
@@ -161,8 +151,8 @@ systemd/                          user units to run the sequencer and an indexer
 Pins, all in `Cargo.toml`: the `logos-blockchain` crates at the node tag `0.4.0`; the Zone SDK
 (`logos-blockchain-zone-sdk`, its own repository) at `v0.2.1`, the pair LEZ v0.4.1 uses; LEZ's
 `common`, `lee` and `lee_core` at the LEZ tag `v0.4.1`; the program's layouts (`rln-layouts`) at
-a `logos-lez-rln` commit (one program that keeps no tree, depth 20, a holder per membership, a
-Zone channel per registry); Zerokit (`rln`, `zerokit_utils`) `3.1.0` from crates.io.
+a `logos-lez-rln` commit (one program that keeps no tree, depth 20, a holder per membership);
+Zerokit (`rln`, `zerokit_utils`) `3.1.0` from crates.io.
 
 ## Run it
 
@@ -218,12 +208,12 @@ sets the testnet 0.4 values where they differ.
 | `FUNDING_PK` | | Node wallet key paying the batches (`PoWClaim`); the sequencer needs it, an indexer ignores it |
 | `MAX_TX_FEE` | 1000000 | Fee cap per publish, atomic units |
 | `PRIORITY_FEE_PERCENT` | 12 | Reserve over the mandatory fee, the excess is a tip; block builders take the mempool FIFO, so it buys nothing on the testnet |
-| `ZONE_CHANNEL_NAME` | `rln-membership-zone:testnet:v0.4-2` | Zone channel id = `sha256(ZONE_CHANNEL_NAME)`; the default is the testnet 0.4 channel. The registry's `Initialize` must name this id as its `zone_channel_id`, or the node refuses to go on |
+| `ZONE_CHANNEL_NAME` | `rln-membership-zone:testnet:v0.4-2` | Zone channel id = `sha256(ZONE_CHANNEL_NAME)`; the default is the testnet 0.4 channel |
 | `ZONE_CHANNEL_ID` | | Zone channel id (64 hex), overriding the name |
 | `LEZ_CHANNEL_ID` | `0404...04` | The LEZ channel on Bedrock: the LEZ blocks come from its inscriptions, through the Zone SDK; the default is the channel LEZ v0.4.1 inscribes on the testnet. The node must have it on chain or the zone refuses to start |
 | `LEZ_FIRST_SLOT` | required | Bedrock slot of the LEZ channel's genesis: a fresh store reads the LEZ channel from the first finalized Bedrock block at or after it (the registry's `Initialize` must come after it). Testnet 0.4: `4500000` (LEZ block 2 is at about slot 4,518,100, 2026-11-30 21:31 UTC) |
 | `REGISTRATION_PROGRAM` | `C9RfpF5iMKB9i3CuLTJiw4SxQjZgnUZjLo4wx2nbKjMD` | The registration program's account id (base58, as LEZ prints it), the testnet 0.4 deployment |
-| `REGISTRY_ID` | `logos:testnet:e72240617cdefc92...8071c834` | The registry mirrored, `logos:<reference>:<64 hex of its config PDA>` (CAIP-10 shape); the default is the testnet `relay` registry (config PDA `GZFUHLEcsGeQFXHeKJGGGWXU1meq385vXGYqnQttW26P`); the `mix` registry is `logos:testnet:2756ac22cb2497e0...c23ea185`. A registry is mirrored by the nodes of the Zone channel it names, and a batch here carries one tree, so each registry needs a channel of its own |
+| `REGISTRY_ID` | `logos:testnet:e72240617cdefc92...8071c834` | The registry mirrored, `logos:<reference>:<64 hex of its config PDA>` (CAIP-10 shape); the default is the testnet `relay` registry (config PDA `GZFUHLEcsGeQFXHeKJGGGWXU1meq385vXGYqnQttW26P`); the `mix` registry is `logos:testnet:2756ac22cb2497e0...c23ea185`. A batch here carries one tree, so each registry needs a Zone channel of its own |
 | `REBUILD_TREE` | false | Drop the mirrored registry (`registry.json`, `lez.json`) and read it again from the LEZ channel, keeping the zone channel state and its checkpoint (after a decoder change); one start |
 | `POLL_SEC` | 10 | Seconds between publish checks (the sequencer) or decisions (the indexer) |
 | `HEARTBEAT_SEC` | 3600 | Publish an empty batch over the LEZ blocks adopted since after this long without one |
@@ -251,8 +241,7 @@ The log goes to stdout through `tracing`. What happens:
 
 1. The node's `phase` is checked; the zone waits until it is `Following`.
 2. `REGISTRATION_PROGRAM` and `REGISTRY_ID` are parsed; the state under `DATA_DIR` is opened
-   (a store of another registry, or of a registry that names another Zone channel, is
-   refused). First start writes the accredited key to
+   (a store of another registry is refused). First start writes the accredited key to
    `data/key.hex`. Keep it: only this key can write the channel. There is no create step, the
    first inscription to an unused id creates the channel with this key as its only accredited
    key.
@@ -292,7 +281,7 @@ sequencer was down are picked up by the next batch, which spans the whole gap.
 
 | File | Content | Lose it and |
 | --- | --- | --- |
-| `data/key.hex` | the accredited key (sequencer only) | the channel is lost, and the registry that names it with it: start a new channel (below) |
+| `data/key.hex` | the accredited key (sequencer only) | the channel is lost: start a new channel (below) |
 | `data/registry.json` | the mirrored registry at the finalized LEZ blocks: config, memberships, the leaves, the root after every block that changed the tree, counters, the last block applied | rebuilt from the LEZ channel on a fresh start (`REBUILD_TREE=true` drops it on purpose) |
 | `data/zone.json`, `data/final.jsonl` | the zone channel: view, finality-scan cursor, in-flight publishes, pending changes, batches to publish again, the Zone SDK checkpoint on the zone channel; one line per finalized entry | the start-up check refuses to run; restore the files or start a new channel (below) |
 | `data/lez.json` | the Zone SDK checkpoint on the LEZ channel (its LIB and finalized config only: the tip at the root id, nothing pending) and the adopted LEZ blocks over the final tier | dropped with `registry.json` by `REBUILD_TREE`; alone, the SDK reads the LEZ channel again from `LEZ_FIRST_SLOT` |
@@ -313,21 +302,16 @@ not continue the channel on chain; the fix is to restore it or to start a new ch
 
 ### Start a new channel
 
-A registry names its Zone channel for good, so a new channel needs a registry initialized for
-it: another label under the same owner, or another owner (lez-rln `run_setup` takes the channel
-id as `LEZ_RLN_ZONE_CHANNEL_ID_HEX`, 64 hex). `ZONE_CHANNEL_NAME` and `REGISTRY_ID` change
-together:
+A new channel is a new `ZONE_CHANNEL_NAME` and a data dir without the old state files:
 
 ```bash
-printf %s rln-membership-zone:testnet:v0.4-x | sha256sum | cut -d' ' -f1   # the new channel id, for the registry's Initialize
 sed -i 's/^ZONE_CHANNEL_NAME=.*/ZONE_CHANNEL_NAME=rln-membership-zone:testnet:v0.4-x/' .env
-sed -i 's/^REGISTRY_ID=.*/REGISTRY_ID=logos:testnet:<config PDA hex of the new registry>/' .env
 rm -f data/*.json data/*.jsonl    # key.hex stays; the old channel costs nothing abandoned
 ```
 
 A new LEZ chain or a new deployment of the program (new program ids, new `REGISTRY_ID`) needs a
-new channel and a fresh data dir too: there is no state-file migration, and state files written
-for other layouts of the program are not read.
+new channel and a fresh data dir: there is no state-file migration, and state files written for
+other layouts of the program are not read.
 
 ### Indexer
 
@@ -400,18 +384,17 @@ SDK's word for where it stands on Bedrock, `pending` (published, no Bedrock bloc
 `adopted` (in a block on the current branch) or `finalized` (`l1_slot` the slot that finalized
 it). 32-byte field elements and LEZ hashes are hex (field elements little-endian, RLN-API
 Appendix B), and so are the channel ids, the `registry_id` and the 32-byte fields of the
-program's states (`tree_id`, `treasury_account_id`, `zone_channel_id`, `holder`); the
-`registration_program` is base58, as LEZ prints it; counts end in `_count`; a value that does
-not apply is `null`, never absent. Every root and proof comes with the tree's `depth` (20).
+program's states (`tree_id`, `treasury_account_id`, `holder`); the `registration_program` is
+base58, as LEZ prints it; counts end in `_count`; a value that does not apply is `null`, never
+absent. Every root and proof comes with the tree's `depth` (20).
 
 - `/` serves `registry_id`, `registration_program`, `tree_id` (`null` until the registry's
-  `Initialize` was read), `lez_channel_id`, `zone_channel_id` (the channel this node follows),
-  `mode`, `config` (the mirrored `ConfigState`: `tree_id`, `price_per_unit` as a decimal string,
+  `Initialize` was read), `lez_channel_id`, `zone_channel_id`, `mode`, `config` (the mirrored
+  `ConfigState`: `tree_id`, `price_per_unit` as a decimal string,
   `treasury_account_id`, `total_registrations`, `max_total_rate_limit`,
   `current_total_rate_limit`, `active_duration_for_new_memberships_sec`,
   `grace_period_duration_for_new_memberships_sec`, `min_rate_limit`, `max_rate_limit`,
-  `next_index`, `zone_channel_id`, the channel the registry names, which is this node's; `null`
-  until the `Initialize` was read), `tree` (`depth`, `next_index`, `capacity`,
+  `next_index`; `null` until the `Initialize` was read), `tree` (`depth`, `next_index`, `capacity`,
   `live_leaf_count`, `expired_leaf_count`), `messages` (`register`, `extend`, `slash`, `erase`:
   the registry's messages applied), `inconsistencies`, `reverted` (transactions to the
   registration program their receipts say the program reverted: nothing applied),
@@ -456,14 +439,14 @@ not apply is `null`, never absent. Every root and proof comes with the tree's `d
 
 ## Parity with on-chain `ConfigState`
 
-The registration program keeps no Merkle tree: it holds `ConfigState` (with `next_index` and
-`zone_channel_id`) and one `MembershipState` per membership (with `leaf_index` and `holder`),
-while the zone derives the depth-20 tree from the LEZ blocks. `bash e2e/testnet/parity.sh` reads
-`ConfigState` from the public LEZ sequencer JSON-RPC (the one place that RPC is used; the zone
-itself never calls it) and checks `tree.depth` (20), `tree.capacity` (2^20), `next_index`,
-`total_registrations`, `current_total_rate_limit`, every immutable `ConfigState` field and the
-Zone channel against the zone's `/`; see `e2e/testnet/README.md`. Run it after a fresh replay,
-after every program or decoder change, and whenever `inconsistencies` moves.
+The registration program keeps no Merkle tree: it holds `ConfigState` (with `next_index`) and
+one `MembershipState` per membership (with `leaf_index` and `holder`), while the zone derives
+the depth-20 tree from the LEZ blocks. `bash e2e/testnet/parity.sh` reads `ConfigState` from the
+public LEZ sequencer JSON-RPC (the one place that RPC is used; the zone itself never calls it)
+and checks `tree.depth` (20), `tree.capacity` (2^20), `next_index`, `total_registrations`,
+`current_total_rate_limit` and every immutable `ConfigState` field against the zone's `/`; see
+`e2e/testnet/README.md`. Run it after a fresh replay, after every program or decoder change, and
+whenever `inconsistencies` moves.
 
 ## Monitoring
 
@@ -501,12 +484,6 @@ Start-up refusals, each with the store intact:
   store from another configuration; nothing reaches Bedrock.
 - `zone.json follows registry X, REGISTRY_ID says Y`, `registry.json mirrors registry X of
   program P, not Y of Q`: the data dir belongs to another registry; use another `DATA_DIR`.
-- `the registry names another Zone channel: its Initialize (...) sets zone_channel_id A, this
-  node follows Zone channel B` (fatal, at start from `registry.json` or `lez.json`, or while
-  running at the LEZ block that carries the `Initialize`; the service restarts into it until
-  the configuration changes): `REGISTRY_ID` and `ZONE_CHANNEL_NAME` do not go together. Give
-  the node the registry's channel (A is `sha256` of its name) with a data dir of that channel,
-  or a registry initialized for B; see "The registry belongs to one Zone channel".
 - `Error: data/registry.json` (or `config`, or `lez.json`) with `Caused by: missing field ...`
   or `Unexpected length of input` at start: state files written for other layouts of the
   program; use a fresh `DATA_DIR`.
@@ -605,8 +582,7 @@ The unit tests cover the LEZ read path (a hand-built 0.4.1 block with receipts: 
 variant told apart by registry and receiver, a forged header hash refused), the derivation rules
 (a `Register` sets the leaf at the program's index, its holder and its depth-20 proof, which
 proves under Zerokit as it is; expiry removes it at the LEZ timestamp; the holder's `Extend` puts
-it back, another payer's is an inconsistency; `Slash` ends it and uncounts it), the registry of
-another Zone channel refused on both tiers, in both modes and at a restart, the state files
+it back, another payer's is an inconsistency; `Slash` ends it and uncounts it), the state files
 surviving a reopen, a crash between two writes and a torn line, the
 LEZ chain (adopted blocks replayed over the final tier, a reorg replaying them, finality moving
 them), the zone channel (final tier, view, parked and waiting batches, orphaned batches published
