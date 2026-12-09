@@ -26,7 +26,7 @@
 # (their defaults already).
 #
 # Knobs (environment): LEZ_SRC and LEZ_RLN_SRC (where to clone from: a URL or a local checkout;
-# default GitHub), LEZ_REF (default v0.4.1) and LEZ_RLN_REV (default 5fc14a9, the
+# default GitHub), LEZ_REF (default v0.4.1) and LEZ_RLN_REV (default 3026ab0, the
 # registration program), LEZ_RLN_RISC0_IMAGE (the docker image tag cargo risczero builds the guest with,
 # default r0.1.88.0: the one the repo pins, newer rustc cannot compile its Poseidon crate),
 # RUSTUP_TOOLCHAIN (both repos pin rustc 1.98.1; name an installed toolchain to build with it
@@ -54,8 +54,8 @@ ZONE_REPO="$(cd "$E2E/.." && pwd)"
 LEZ_SRC="${LEZ_SRC:-https://github.com/logos-blockchain/logos-execution-zone.git}"
 LEZ_REF="${LEZ_REF:-v0.4.1}"
 LEZ_RLN_SRC="${LEZ_RLN_SRC:-https://github.com/logos-co/logos-lez-rln.git}"
-# FIXME BEFORE COMMIT: the lez-rln commit Cargo.toml pins for rln-layouts (here, in the header above and in e2e/testnet/README.md)
-LEZ_RLN_REV="${LEZ_RLN_REV:-5fc14a9}"
+# The lez-rln commit Cargo.toml pins for rln-layouts: the program and the layouts go together.
+LEZ_RLN_REV="${LEZ_RLN_REV:-3026ab0}"
 LEZ_RLN_RISC0_IMAGE="${LEZ_RLN_RISC0_IMAGE:-r0.1.88.0}"
 
 export LEZ_CHECKOUT="$HERE/lez"

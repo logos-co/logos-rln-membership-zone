@@ -28,8 +28,8 @@ identity secrets of the registered memberships, back both up.
    revision is cleaned once:
 
    ```bash
-   cd ~/logos-lez-rln && git fetch && git checkout <the pinned commit>
-   git log -1 --format=%h
+   cd ~/logos-lez-rln && git fetch && git checkout 3026ab0
+   git log -1 --format=%h          # 3026ab0, the commit Cargo.toml pins for rln-layouts
    cargo clean
    cd lez-rln && cargo build --release --bin mint_payer --bin register_member --bin account_balance
    ```
