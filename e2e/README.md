@@ -5,13 +5,13 @@
 
 Scripts that check the zone against a running chain: on the Logos testnet 0.4, a funded LEZ
 payer, one registration seen end to end, an RLN proof over the zone's answer, and the parity
-check of the zone's registry against the program's on-chain tree. Bash + curl + jq + python3,
-one env file per target.
+check of the zone's registry against the program's on-chain `ConfigState`. Bash + curl + jq +
+python3, one env file per target.
 
 ```text
 e2e/
   lib.sh                 shared: state.json, the LEZ payer (mint, initial key, 0.4 deposit metadata), the lez-rln env and bins, the zone API waits
-  testnet/               the Logos testnet 0.4: testnet.env, run.sh (the whole flow), provision.sh (payer, funding), parity.sh (zone vs on-chain tree), README.md
+  testnet/               the Logos testnet 0.4: testnet.env, run.sh (the whole flow), provision.sh (payer, funding), parity.sh (zone vs on-chain ConfigState), README.md
   scenarios/             the flow scenarios register.sh and proof.sh, run by testnet/run.sh against testnet.env
   local/                 the whole stack on one machine: run.sh (clones, builds, runs, every scenario), stack.sh, ctl.sh, local.env, scenarios/ (the failure cases), README.md
 ```
@@ -28,11 +28,10 @@ secrets of the memberships the harness registered. Back both up.
 ## The testnet target (`testnet/`)
 
 `testnet.env` names the deployment (the LEZ channel `0404...04` and its first slot, the
-registration program, the relay registry with its config PDA, tree id, merkle program and tree
-main account) and the funding numbers; `run.sh` runs the flow; `provision.sh` gives it a funded
-LEZ payer (a Bedrock deposit whose metadata names the payer's initial key, the LEZ 0.4 form);
-`parity.sh` compares the zone with the chain. See `testnet/README.md` for the box preparation
-and the commands.
+registration program, the relay registry with its config PDA and tree id) and the funding
+numbers; `run.sh` runs the flow; `provision.sh` gives it a funded LEZ payer (a Bedrock deposit
+whose metadata names the payer's initial key, the LEZ 0.4 form); `parity.sh` compares the zone
+with the chain. See `testnet/README.md` for the box preparation and the commands.
 
 ## What each scenario proves
 

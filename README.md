@@ -76,18 +76,16 @@ transactions:
   the zone had already removed the leaf at expiry (the program accepts a `now_ms` a little behind
   the block's clock), in which case the leaf goes back where it was.
 - `Slash` (its `identity_secret` must hash to the `id_commitment`) and `Erase` end the
-  membership for good, uncount it, and remove its leaf if it is still in the tree. The
-  `leaf_index` they carry is a hint, checked against the zone's own index.
+  membership for good, uncount it, and remove its leaf if it is still in the tree.
 - The expiry step: after the block's messages, every leaf whose grace period ended at the
   block's timestamp is removed, in leaf order; the membership stays `expired` until an `Erase`
-  ends it. The on-chain tree keeps such a leaf until the `Erase`, so the two trees differ by
-  exactly the expired-not-ended set (see "Parity with the on-chain tree").
+  ends it.
 
 An **inconsistency** is a successful message the rules cannot apply: a second `Initialize`, a
 `Register` of a commitment whose membership is not over, a `Register` with the tree full, an
-`Extend`, `Slash` or `Erase` without a live membership, a `Slash` whose secret does not match, a
-`leaf_index` hint that is not the zone's, an internal message (`InitMembership`, `Release`,
-`ChargeRenewal`) submitted by a transaction, a message for the registry sent to the wrong
+`Extend`, `Slash` or `Erase` without a live membership, a `Slash` whose secret does not match,
+an internal message (`InitMembership`, `Release`, `ChargeRenewal`) submitted by a transaction, a
+message for the registry sent to the wrong
 account, an undecodable message to the program, or a successful transaction naming an actor of
 the program without a message to it. It is never fatal: logged at ERROR with the LEZ block and
 the transaction hash, counted (`inconsistencies` in `/`), and skipped.
@@ -107,7 +105,7 @@ src/                              the node: sequencer and indexer (MODE), HTTP r
   src/bin/generate_proof.rs       an RLN proof over the zone's /merkle_proof answer (the Module's prover side)
   src/bin/verify_proof.rs         the proof against the zone's /roots window (the validator side)
 e2e/                              end to end: lib.sh, the flow scenarios register.sh and proof.sh, the testnet target (run.sh)
-  e2e/testnet/                    the Logos testnet: testnet.env, provision.sh (a funded LEZ payer), parity.sh (the zone against the on-chain tree)
+  e2e/testnet/                    the Logos testnet: testnet.env, provision.sh (a funded LEZ payer), parity.sh (the zone against the on-chain ConfigState)
   e2e/local/                      the whole stack on one machine: run.sh, stack.sh, ctl.sh, local.env, the fault scenarios
 systemd/                          user units to run the sequencer and an indexer as services
 .env.example                      the node's configuration, every env var with the testnet values
@@ -116,7 +114,7 @@ systemd/                          user units to run the sequencer and an indexer
 Pins, all in `Cargo.toml`: the `logos-blockchain` crates at the node tag `0.4.0`; the Zone SDK
 (`logos-blockchain-zone-sdk`, its own repository) at `v0.2.1`, the pair LEZ v0.4.1 uses; LEZ's
 `common`, `lee` and `lee_core` at the LEZ tag `v0.4.1`; the program's layouts (`rln-layouts`) at
-`logos-lez-rln` (`rln-layouts` at commit `5fc14a9`: depth 20, no on-chain merkle program);
+`logos-lez-rln` commit `5fc14a9` (one program, no on-chain tree, depth 20);
 Zerokit (`rln`, `zerokit_utils`) `3.1.0` from crates.io.
 
 ## Run it
@@ -188,9 +186,7 @@ sets the testnet 0.4 values where they differ.
 | `RUST_LOG` | `warn,zone=info,logos_blockchain=error` | The `tracing` filter; `logos_blockchain=info` shows the Zone SDK at work |
 
 The testnet `relay` registry, for reference: `tree_id`
-`1902c28c9b3e2072224c4c9954b524985da6f97ab591c4a036ecb47d6c1def55`, tree main account
-`Dpq6jRThnsZb2erBJDE3qP9kxFUiwmnCzCzrhNQzzNnA` under the merkle program
-`7egwFHJdkckH7hMEWfNTEuq2fnTniWdGoJiF5c68xFcW` (the zone never reads them; `parity.sh` does),
+`1902c28c9b3e2072224c4c9954b524985da6f97ab591c4a036ecb47d6c1def55`,
 price 10,000 atomic per unit of rate limit, active 7,776,000 s (90 days), grace 604,800 s
 (7 days), rate limit 100 to 600. `/` serves the whole mirrored `config`.
 
@@ -355,12 +351,12 @@ proof comes with the tree's `depth` (20).
   `current_total_rate_limit`, `active_duration_for_new_memberships_sec`,
   `grace_period_duration_for_new_memberships_sec`, `min_rate_limit`, `max_rate_limit`,
   `next_index`; the two 32-byte ids in hex), `tree` (`depth`, `next_index`, `capacity`,
-  `live_leaf_count`,
-  `expired_leaf_count`), `messages` (`register`, `extend`, `slash`, `erase`: the registry's
-  messages applied), `inconsistencies`, `reverted` (transactions to the registration program
-  their receipts say the program reverted: nothing applied), `clock_regressions` (LEZ blocks
-  dated before the previous one: applied all the same), `pending_change_count`, `batch_count`
-  (applied and not superseded), `stall` (`msg`, `l1_slot`, `error` with its `kind`, `orphans_since`; or `null`),
+  `live_leaf_count`, `expired_leaf_count`), `messages` (`register`, `extend`, `slash`, `erase`:
+  the registry's messages applied), `inconsistencies`, `reverted` (transactions to the
+  registration program their receipts say the program reverted: nothing applied),
+  `clock_regressions` (LEZ blocks dated before the previous one: applied all the same),
+  `pending_change_count`, `batch_count` (applied and not superseded), `stall` (`msg`,
+  `l1_slot`, `error` with its `kind`, `orphans_since`; or `null`),
   `in_flight` (our batch no Bedrock block holds yet), `lez` (`adopted_block_id`,
   `finalized_block_id`), `orphaned_count` (publishes of ours a reorg orphaned, published again;
   cumulative), `superseded_count` (batches a correction superseded), `parked_count` (batches

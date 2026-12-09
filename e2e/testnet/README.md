@@ -6,7 +6,7 @@
 The zone against the Logos testnet 0.4. Real LGO, Bedrock finality in hours. `testnet.env`
 names the deployment; `run.sh` runs the whole flow with a PASS/FAIL table; `provision.sh` gives
 the target a funded LEZ payer; `parity.sh` checks the zone's registry against the program's
-on-chain tree and config; the scenarios in `../scenarios/` register and prove. State lives
+on-chain `ConfigState`; the scenarios in `../scenarios/` register and prove. State lives
 under `e2e/testnet/state/` (gitignored): the payer wallet holds real funds and `state.json` the
 identity secrets of the registered memberships, back both up.
 
@@ -37,11 +37,12 @@ identity secrets of the registered memberships, back both up.
    in `testnet.env` points to the checkout, default `~/logos-lez-rln`; a release build is found
    first, a debug one second.
 
-4. The env: `testnet.env` already holds the testnet 0.4 values. `LEZ_RLN_GAS_LIMIT` stays at the
-   10,000,000 ceiling (a Register runs about 9.1M gas; less reverts with the fee charged);
-   `DEPOSIT_AMOUNT` 190e6 funds one registration at the floor base fee (the price 1e6 plus the
-   fee reserve of about 182e6, refunded down to the ~73e6 really paid), `PAYER_MIN` 183e6 is
-   what `register.sh` wants the payer to hold. `lib.sh` `lez_rln_env` exports what the lez-rln
+4. The env: `testnet.env` names the deployment; its program and registry ids are replaced once
+   the 0.5 program is deployed on the testnet. `LEZ_RLN_GAS_LIMIT` is 2,000,000 (a Register
+   runs about 48K gas); `DEPOSIT_AMOUNT` 50e6 covers the price 1e6 plus the fee reserve the
+   lez-rln client declares at that limit (about 38e6 at the floor base fee, refunded down to
+   the ~317K really paid), `PAYER_MIN` 50e6 is what `register.sh` wants the payer to hold.
+   `lib.sh` `lez_rln_env` exports what the lez-rln
    tools read (`LEE_WALLET_HOME_DIR`, `LEE_WALLET_PASSWORD`, `LEZ_RLN_PAYER`,
    `LEZ_RLN_TREE_ID_HEX`, `LEZ_RLN_REGISTRATION_PROGRAM_ID`,
    `LEZ_RLN_GAS_LIMIT`) and writes the payer's `wallet_config.json` for the LEZ v0.4.1 wallet
@@ -65,7 +66,7 @@ line. The steps:
 | `fund` | `provision.sh fund` | deposits the fewest largest node-wallet notes worth at least `DEPOSIT_AMOUNT` into the LEZ channel for the payer's key, then waits for the credit: a deposit is credited on LEZ once its L1 block is final, hours on the testnet (`DEPOSIT_WAIT_S`, default 12 h; Ctrl-C and re-run to keep waiting) |
 | `register` | `scenarios/register.sh` | one `register_member`; waits for the zone to serve the leaf (its LEZ block adopted on Bedrock, minutes), `in_tree` and `active`, a proof path (a batch carries it), and the inserting batch on `/roots`; prints `LEAF_INDEX ID_COMMITMENT ROOT BATCH` |
 | `proof` | `scenarios/proof.sh` | `generate_proof` over the zone's path with the recorded secret, `verify_proof` against `/roots/5`, the same proof over another signal refused |
-| `parity` | `parity.sh` | the zone's leaves, `next_index` and config counters against the on-chain tree and `ConfigState` |
+| `parity` | `parity.sh` | the zone's tree depth and capacity, `next_index`, config counters and immutable config fields against the on-chain `ConfigState` |
 
 The funding wait is the long part: run `run.sh all` (or `fund`), leave it, come back once the
 credit landed; `provision.sh status` shows both sides meanwhile.
