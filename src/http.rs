@@ -2,7 +2,9 @@
 //! that carry them, the Merkle proof of a leaf at the newest valid root (the tree of the newest
 //! applied batch, so a validator holds the root the proof is made against), a membership's
 //! state as the LEZ head knows it. 32-byte field elements are hex, little-endian (RLN-API
-//! Appendix B); LEZ hashes are hex; account ids are base58, as LEZ prints them. Every answer
+//! Appendix B); LEZ hashes, channel ids and the 32-byte fields of the program's states (the
+//! `tree_id`, the treasury, the Zone channel, a membership's `holder`) are hex; the registration
+//! program's account id is base58, as LEZ prints it. Every answer
 //! carries `head`: `lez_block_id` and `lez_timestamp_ms`, the LEZ block the tree is at, and the
 //! tree's `root` there (ahead of the batches while changes wait). Where a batch stands on
 //! Bedrock is its `channel_status`, the Zone SDK's word: `pending` (published, no Bedrock block
@@ -19,8 +21,7 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
-use lee::AccountId;
-use rln_layouts::{TREE_DEPTH, TREE_LEAVES};
+use rln_layouts::{LEAF_CAPACITY, MEMBERSHIP_TREE_DEPTH};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -292,12 +293,12 @@ fn root_ref(entry: Option<EntryView>) -> Value {
     }
 }
 
-/// The mirrored `ConfigState` as the API shows it: the program's fields, 32-byte ids in hex,
-/// the price as a decimal string.
+/// The mirrored `ConfigState` as the API shows it: the program's fields, 32-byte ids in hex
+/// (its `zone_channel_id` is this node's Zone channel, or the node would not run), the price as
+/// a decimal string.
 fn config_view(head: &Registry) -> Value {
     match head.config() {
         Some(c) => json!({
-            "merkle_program_id": hex::encode(c.merkle_program_id),
             "tree_id": hex::encode(c.tree_id),
             "price_per_unit": c.price_per_unit.to_string(),
             "treasury_account_id": hex::encode(c.treasury_account_id),
@@ -309,6 +310,8 @@ fn config_view(head: &Registry) -> Value {
                 c.grace_period_duration_for_new_memberships_sec,
             "min_rate_limit": c.min_rate_limit,
             "max_rate_limit": c.max_rate_limit,
+            "next_index": c.next_index,
+            "zone_channel_id": hex::encode(c.zone_channel_id),
         }),
         None => Value::Null,
     }
@@ -327,9 +330,9 @@ async fn summary(State(app): State<AppState>) -> Json<Value> {
         "mode": app.mode,
         "config": config_view(head),
         "tree": {
-            "depth": TREE_DEPTH,
+            "depth": MEMBERSHIP_TREE_DEPTH,
             "next_index": head.next_index(),
-            "capacity": TREE_LEAVES,
+            "capacity": LEAF_CAPACITY,
             "live_leaf_count": head.live().len(),
             "expired_leaf_count": head.expired().len(),
         },
@@ -386,7 +389,7 @@ async fn roots(State(app): State<AppState>, Path(window_size): Path<usize>) -> J
             json!({
                 "id_commitment": hex::encode(id_commitment),
                 "identity_secret": m.identity_secret.map(hex::encode),
-                "leaf_index": m.leaf_index,
+                "leaf_index": m.leaf_index(),
                 "lez_block_id": m.ended.map(|(_, at)| at.lez_block_id),
                 "lez_tx_hash": m.ended.map(|(_, at)| at.lez_tx_hash.to_string()),
             })
@@ -394,18 +397,20 @@ async fn roots(State(app): State<AppState>, Path(window_size): Path<usize>) -> J
         .collect();
     with_head(
         &state,
-        json!({ "depth": TREE_DEPTH, "roots": roots, "slashed": slashed }),
+        json!({ "depth": MEMBERSHIP_TREE_DEPTH, "roots": roots, "slashed": slashed }),
     )
 }
 
-/// A membership as the API shows it: the program's `MembershipState` fields, its leaf value
-/// (`rate_commitment`, so a reader compares leaves without `/roots`), where it stands on the
-/// LEZ clock the tree is at, whether its leaf is in the tree, what ended it, and where it came
-/// from.
+/// A membership as the API shows it: the program's `MembershipState` fields (its `holder`, the
+/// payer of its `Register`, in hex like the other 32-byte fields of the program's states), its
+/// leaf value (`rate_commitment`, so a reader compares leaves without `/roots`), where it stands
+/// on the LEZ clock the tree is at, whether its leaf is in the tree, what ended it, and where
+/// it came from.
 fn membership_view(id_commitment: [u8; 32], m: &Membership, now_ms: u64) -> Value {
     json!({
         "id_commitment": hex::encode(id_commitment),
-        "leaf_index": m.leaf_index,
+        "leaf_index": m.leaf_index(),
+        "holder": hex::encode(m.state.holder),
         "rate_limit": m.state.rate_limit,
         "rate_commitment": hex::encode(m.rate_commitment),
         "grace_period_start_timestamp_ms": m.state.grace_period_start_timestamp_ms,
@@ -418,7 +423,6 @@ fn membership_view(id_commitment: [u8; 32], m: &Membership, now_ms: u64) -> Valu
         "registered": {
             "lez_block_id": m.registered.lez_block_id,
             "lez_tx_hash": m.registered.lez_tx_hash.to_string(),
-            "payer": m.payer.map(|payer| AccountId::new(payer).to_string()),
         },
         "ended_at": m.ended.map(|(_, p)| json!({
             "lez_block_id": p.lez_block_id,
@@ -463,11 +467,11 @@ async fn merkle_proof(
     let proof = state
         .zone
         .head_state()
-        .proof(membership.leaf_index)
+        .proof(membership.leaf_index())
         .filter(|(leaf, _)| membership.in_tree && *leaf == membership.rate_commitment)
         .map(|(leaf, proof)| {
             json!({
-                "depth": TREE_DEPTH,
+                "depth": MEMBERSHIP_TREE_DEPTH,
                 "rate_commitment": hex::encode(leaf),
                 "path_elements": proof
                     .path_elements()
@@ -488,8 +492,8 @@ async fn merkle_proof(
 }
 
 /// Every membership at the LEZ head: `live` (the leaf is in the tree), `expired` (the expiry
-/// step removed the leaf, no `Erase` yet: with `live`, the leaves the program's tree holds) and
-/// `ended` (a `Slash` or an `Erase`), the same keys per membership, by leaf index.
+/// step removed the leaf, no `Erase` yet: with `live`, the memberships the program still holds)
+/// and `ended` (a `Slash` or an `Erase`), the same keys per membership, by leaf index.
 async fn memberships(State(app): State<AppState>) -> Json<Value> {
     let state = app.state.read().expect("state lock");
     let head = state.head();
@@ -526,13 +530,15 @@ mod test {
         channel::ChannelEntry,
         lez::{
             Block, RegistryMessage,
-            test_blocks::{initialize, tree_id},
+            test_blocks::{ZONE_CHANNEL, initialize, tree_id},
         },
         registry::fr_to_bytes_le,
     };
 
     /// No inscription bound in the tests: every batch fits.
     const MAX: usize = usize::MAX;
+    /// The payer of every registration here, and so the holder of every membership.
+    const PAYER: [u8; 32] = [4; 32];
 
     /// Block `block_id` at `1_000 * block_id` ms; block 1 carries the registry's `Initialize`
     /// first.
@@ -567,7 +573,7 @@ mod test {
             tree_id: tree_id(),
             id_commitment,
             rate_limit: 100,
-            payer: [4; 32],
+            payer: PAYER,
             now_ms: u64::MAX / 2,
         }
         .into()
@@ -583,7 +589,6 @@ mod test {
             tree_id: tree_id(),
             id_commitment: fr_to_bytes_le(&keys.id_commitment()),
             identity_secret: fr_to_bytes_le(&keys.identity_secret()),
-            leaf_index: 0,
         };
         RegistryMessage {
             tx_hash: HashType([tx; 32]),
@@ -600,7 +605,7 @@ mod test {
             state: Arc::new(RwLock::new(state)),
             registry_id: "logos:test:".to_string() + &"aa".repeat(32),
             registration_program: "test".into(),
-            zone_channel_id: "aa".repeat(32),
+            zone_channel_id: hex::encode(ZONE_CHANNEL),
             lez_channel_id: "01".repeat(32),
             mode: mode.into(),
         }
@@ -695,7 +700,7 @@ mod test {
         };
         assert_eq!(carried["proof"]["root"], json!(first_root));
         assert_eq!(carried["proof"]["to_lez_block_id"], 3);
-        assert_eq!(carried["proof"]["depth"], TREE_DEPTH);
+        assert_eq!(carried["proof"]["depth"], MEMBERSHIP_TREE_DEPTH);
         assert_eq!(carried["rate_limit"], 100);
         assert_eq!(carried["status"], json!("active"));
         assert_eq!(carried["in_tree"], true);
@@ -730,7 +735,7 @@ mod test {
         assert_eq!(batched["proof"]["to_lez_block_id"], 4);
         assert_eq!(
             batched["proof"]["path_elements"].as_array().unwrap().len(),
-            TREE_DEPTH
+            MEMBERSHIP_TREE_DEPTH
         );
         // Slashed in block 5: out of the tree, no proof, the transaction named; /memberships
         // agrees.
@@ -873,14 +878,19 @@ mod test {
         assert_eq!(overview["tree_id"], json!(hex::encode(tree_id())));
         assert_eq!(overview["config"]["total_registrations"], 1);
         assert_eq!(overview["config"]["current_total_rate_limit"], 100);
+        assert_eq!(overview["config"]["next_index"], 1);
+        assert_eq!(
+            overview["config"]["zone_channel_id"],
+            json!(hex::encode(ZONE_CHANNEL))
+        );
         assert_eq!(overview["config"]["price_per_unit"], json!("10000"));
-        assert_eq!(overview["tree"]["depth"], TREE_DEPTH);
+        assert_eq!(overview["tree"]["depth"], MEMBERSHIP_TREE_DEPTH);
         assert_eq!(overview["tree"]["next_index"], 1);
         assert_eq!(overview["messages"]["register"], 1);
         assert_eq!(overview["inconsistencies"], 0);
         let Json(roots) = roots(State(app.clone()), Path(5)).await;
         assert_eq!(roots["roots"].as_array().unwrap().len(), 1);
-        assert_eq!(roots["depth"], TREE_DEPTH);
+        assert_eq!(roots["depth"], MEMBERSHIP_TREE_DEPTH);
         let (code, _) = merkle_proof(State(app.clone()), Path(hex::encode([9; 32])))
             .await
             .unwrap_err();
@@ -958,7 +968,7 @@ mod test {
         assert_eq!(overview["lez"]["adopted_block_id"], 3);
         assert_eq!(overview["lez"]["finalized_block_id"], 0);
         assert_eq!(overview["tree"]["live_leaf_count"], 1);
-        assert_eq!(overview["tree"]["capacity"], TREE_LEAVES);
+        assert_eq!(overview["tree"]["capacity"], LEAF_CAPACITY);
         assert!(overview["stall"].is_null());
         assert_eq!(overview["head"]["lez_block_id"], 3);
         assert_eq!(overview["newest_finalized"]["to_lez_block_id"], 1);
@@ -990,14 +1000,16 @@ mod test {
         );
         assert_eq!(
             by_index["proof"]["path_elements"].as_array().unwrap().len(),
-            TREE_DEPTH
+            MEMBERSHIP_TREE_DEPTH
         );
         let Json(by_id) = merkle_proof(State(app.clone()), Path(id)).await.unwrap();
         assert_eq!(by_id["leaf_index"], 0);
         assert!(by_id["ended"].is_null());
         assert_eq!(by_id["registered"]["lez_tx_hash"], json!("00".repeat(32)));
         assert_eq!(by_id["registered"]["lez_block_id"], 1);
-        assert!(by_id["registered"]["payer"].is_string());
+        // The holder is the payer of the `Register`, in hex; `/memberships` serves it too.
+        assert_eq!(by_id["holder"], json!(hex::encode(PAYER)));
+        assert!(by_id["registered"].get("payer").is_none());
         let (code, _) = merkle_proof(State(app.clone()), Path("7".into()))
             .await
             .unwrap_err();
@@ -1009,6 +1021,7 @@ mod test {
 
         let Json(all) = memberships(State(app.clone())).await;
         assert_eq!(all["live"].as_array().unwrap().len(), 1);
+        assert_eq!(all["live"][0]["holder"], json!(hex::encode(PAYER)));
         assert_eq!(all["expired"].as_array().unwrap().len(), 0);
         assert_eq!(all["ended"].as_array().unwrap().len(), 0);
 
@@ -1018,7 +1031,7 @@ mod test {
             tree_id: tree_id(),
             id_commitment: fr_to_bytes_le(&Fr::from(5u64)),
             rate_limit: 100,
-            payer: [4; 32],
+            payer: PAYER,
             now_ms: 1_000,
         }
         .into();

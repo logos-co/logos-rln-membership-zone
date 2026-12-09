@@ -10,11 +10,11 @@
 #   register  scenarios/register.sh  one registration, seen at the zone and in a batch on /roots
 #   proof     scenarios/proof.sh     an RLN proof over the zone's path, verified against /roots,
 #                                    and a tampered one refused
-#   parity    parity.sh              the zone's registry against the program's on-chain tree
+#   parity    parity.sh              the zone's registry against on-chain ConfigState
 #
-# Builds nothing: the lez-rln bins (LEZ_RLN_CHECKOUT, main at ef874a4: mint_payer,
-# register_member, account_balance) and the zone bins (target/release: generate_proof,
-# verify_proof) must exist; README.md says how. Reads testnet.env; state under e2e/testnet/state.
+# Builds nothing: the lez-rln 0.5 bins (LEZ_RLN_CHECKOUT: mint_payer, register_member,
+# account_balance) and the zone bins (target/release: generate_proof, verify_proof) must exist;
+# README.md says how. Reads testnet.env; state under e2e/testnet/state.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

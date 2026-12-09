@@ -1,10 +1,10 @@
 //! Verify an RLN proof (`generate_proof`'s file) against the valid-root window the zone
-//! node serves: its `GET /roots/{window_size}` answer, the newest roots (at the program's tree
-//! depth) with the batches that carried them to Bedrock, handed in as JSON (`--roots`,
+//! node serves: its `GET /roots/{window_size}` answer, the newest roots (at the membership
+//! tree's depth) with the batches that carried them to Bedrock, handed in as JSON (`--roots`,
 //! `ZONE_ROOTS`) or fetched from `--zone-url`. This is the validator side of a Module: the proof
-//! is valid when the zkSNARK verifies and its root is one of the window, each root lifted to
-//! Zerokit's circuit depth as the Module does. A root counts once a batch carries it; with
-//! `--finalized-only`, once that batch is finalized on Bedrock.
+//! is valid when the zkSNARK verifies and its root is one of the window (the tree is at the
+//! depth of Zerokit's circuit, so the zone's roots are the proofs' roots). A root counts once a
+//! batch carries it; with `--finalized-only`, once that batch is finalized on Bedrock.
 //!
 //! ```bash
 //! ZONE_ROOTS=$(curl -s localhost:3000/roots/5) \
@@ -59,7 +59,7 @@ struct ProofFile {
 /// The zone's `/roots/{window_size}` answer, the fields read.
 #[derive(Deserialize)]
 struct Roots {
-    /// The program's tree depth, the roots' depth.
+    /// The membership tree's depth, the roots' depth.
     depth: usize,
     head: Head,
     roots: Vec<RootEntry>,
@@ -134,22 +134,6 @@ fn fr_to_hex(fr: &Fr) -> String {
     hex::encode(out)
 }
 
-/// The root of the depth-`DEFAULT_TREE_DEPTH` tree whose only non-empty subtree at `depth` has
-/// root `root`: what a proof made from the zone's proof carries (`generate_proof` lifts the
-/// same way, as a Module does).
-fn lift_root(root: Fr, depth: usize) -> Fr {
-    let mut zero = Fr::default();
-    for _ in 0..depth {
-        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
-    }
-    let mut lifted = root;
-    for _ in depth..DEFAULT_TREE_DEPTH {
-        lifted = Hasher::<PoseidonHash>::hash_pair(lifted, zero);
-        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
-    }
-    lifted
-}
-
 async fn run(args: &Args) -> Result<bool> {
     let file: ProofFile = serde_json::from_slice(
         &fs::read(&args.proof).with_context(|| format!("read {}", args.proof.display()))?,
@@ -203,14 +187,18 @@ async fn run(args: &Args) -> Result<bool> {
                 .with_context(|| format!("{url}: unexpected answer"))?
         }
     };
-    let mut valid_roots = vec![];
-    for entry in window
+    if window.depth != DEFAULT_TREE_DEPTH {
+        bail!(
+            "the zone's tree is of depth {}, the circuit's of depth {DEFAULT_TREE_DEPTH}",
+            window.depth
+        );
+    }
+    let valid_roots = window
         .roots
         .iter()
         .filter(|e| e.counts(args.finalized_only))
-    {
-        valid_roots.push(lift_root(fr_from_hex(&entry.root, "root")?, window.depth));
-    }
+        .map(|e| fr_from_hex(&e.root, "root"))
+        .collect::<Result<Vec<_>>>()?;
     println!(
         "zone at LEZ block {}: {} root(s) in the window, {} carried by a batch{}",
         window.head.lez_block_id,
@@ -224,12 +212,7 @@ async fn run(args: &Args) -> Result<bool> {
     );
     // Where the proof's root stands, said before the outcome so a refusal reads with its cause.
     let root = fr_to_hex(&values.root());
-    let lifted = |e: &RootEntry| {
-        fr_from_hex(&e.root, "root")
-            .map(|r| fr_to_hex(&lift_root(r, window.depth)))
-            .unwrap_or_default()
-    };
-    match window.roots.iter().find(|e| lifted(e) == root) {
+    match window.roots.iter().find(|e| e.root == root) {
         Some(entry) => {
             println!(
                 "proof root {root} = the zone's root to LEZ block {} ({})",
@@ -248,11 +231,7 @@ async fn run(args: &Args) -> Result<bool> {
                 );
             }
         }
-        None if fr_from_hex(&window.head.root, "head root")
-            .map(|r| fr_to_hex(&lift_root(r, window.depth)))
-            .unwrap_or_default()
-            == root =>
-        {
+        None if window.head.root == root => {
             println!(
                 "proof root {root} is the zone's root at its LEZ head, in no batch yet: the proof \
              is refused until a batch carries it"
@@ -330,7 +309,7 @@ mod test {
     #[test]
     fn test_root_entries_count_by_channel_status() {
         let window: Roots = serde_json::from_str(
-            r#"{"depth": 9, "head": {"lez_block_id": 9, "root": "aa", "lez_timestamp_ms": 1},
+            r#"{"depth": 20, "head": {"lez_block_id": 9, "root": "aa", "lez_timestamp_ms": 1},
                 "roots": [
                   {"root": "r1", "from_lez_block_id": 3, "to_lez_block_id": 4,
                    "batches": [{"channel_status": "pending", "msg_id": "m1"}]},
@@ -340,7 +319,7 @@ mod test {
                 ]}"#,
         )
         .unwrap();
-        assert_eq!((window.depth, window.head.lez_block_id), (9, 9));
+        assert_eq!((window.depth, window.head.lez_block_id), (20, 9));
         assert_eq!(
             window
                 .roots
