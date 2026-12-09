@@ -8,13 +8,17 @@
 //!
 //! Rules, per LEZ block, over the registry's messages of its successful transactions:
 //! - `Initialize` sets the `ConfigState` (counters and `next_index` at zero); a second one is an
-//!   inconsistency.
+//!   inconsistency. Its `zone_channel_id` must be the Zone channel this node follows: a registry
+//!   that names another Zone channel is not an inconsistency but a configuration error, and it
+//!   stops the node (`AnotherZoneChannel`).
 //! - `Register` inserts `poseidon(id_commitment, rate_limit)` at `next_index` (the count of
 //!   successful registrations so far, matching `ConfigState::next_index`) with the membership the
-//!   program writes: the grace period starts `active_duration` after the submitter's `now_ms`.
+//!   program writes: the grace period starts `active_duration` after the submitter's `now_ms`,
+//!   and the `payer` is its holder.
 //! - `Extend` moves the grace period start by `grace + active`; the tree does not change, unless
 //!   the zone had already expired the leaf (the program accepts a `now_ms` a little behind the
-//!   block's clock), in which case the leaf goes back where it was.
+//!   block's clock), in which case the leaf goes back where it was. The program accepts an
+//!   `Extend` from the holder alone, so one whose `payer` is not the holder is an inconsistency.
 //! - `Slash` and `Erase` end the membership and remove its leaf if it is still in the tree.
 //! - After a block's messages, every leaf whose grace period ended at the block's timestamp is
 //!   removed, in leaf order; the membership stays `expired` until an `Erase` ends it.
@@ -70,6 +74,24 @@ pub enum BlockIngestError {
         expected_prev: [u8; 32],
         got_prev: [u8; 32],
     },
+}
+
+/// The registry names another Zone channel than the one this node follows: its `Initialize`
+/// set a `zone_channel_id` that is not this node's. A configuration error (`REGISTRY_ID` and the
+/// Zone channel do not go together), never an inconsistency to count and skip: it stops the node.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the registry names another Zone channel: its Initialize ({read_from}) sets zone_channel_id \
+     {}, this node follows Zone channel {}; give REGISTRY_ID a registry of this channel, or \
+     ZONE_CHANNEL_NAME (ZONE_CHANNEL_ID) the registry's channel",
+    hex::encode(registry_channel),
+    hex::encode(node_channel)
+)]
+pub struct AnotherZoneChannel {
+    /// Where the `Initialize` was read: the LEZ block and transaction, or the state file.
+    pub read_from: String,
+    pub registry_channel: [u8; 32],
+    pub node_channel: [u8; 32],
 }
 
 /// The first four bytes of a hash in hex with `..`, for logs: `ab12cd34..`.
@@ -211,8 +233,8 @@ pub enum Status {
 }
 
 /// A membership as the zone tracks it: the program's own `MembershipState` (which carries its
-/// `leaf_index`), its leaf value, whether the leaf is in the tree, and where it came from and
-/// ended.
+/// `leaf_index` and its `holder`, the payer of its `Register`), its leaf value, whether the leaf
+/// is in the tree, and where it came from and ended.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Membership {
     pub state: MembershipState,
@@ -223,9 +245,6 @@ pub struct Membership {
     pub in_tree: bool,
     /// The `Register` that made it.
     pub registered: Provenance,
-    /// The `payer` of that `Register`: who holds the membership.
-    #[serde(default)]
-    pub payer: Option<[u8; 32]>,
     /// The `Slash` or `Erase` that ended it, once one did.
     pub ended: Option<(Ended, Provenance)>,
     /// The identity secret its `Slash` revealed, once one did: public from then on.
@@ -317,6 +336,8 @@ pub const REGISTRY_FILE: &str = "registry.json";
 pub struct Registry {
     registration: AccountId,
     config_account: AccountId,
+    /// The Zone channel this node follows: the registry's `Initialize` must name it.
+    zone_channel_id: [u8; 32],
     /// The program's config, from its `Initialize`; counters and `next_index` kept in step with
     /// the program.
     config: Option<ConfigState>,
@@ -340,11 +361,17 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// A fresh mirror of the registry whose config PDA is `config_account`, in memory.
-    pub fn new(registration: AccountId, config_account: AccountId) -> Self {
+    /// A fresh mirror of the registry whose config PDA is `config_account`, in memory, for a
+    /// node on the Zone channel `zone_channel_id`.
+    pub fn new(
+        registration: AccountId,
+        config_account: AccountId,
+        zone_channel_id: [u8; 32],
+    ) -> Self {
         Self {
             registration,
             config_account,
+            zone_channel_id,
             config: None,
             tree: empty_tree(),
             memberships: HashMap::new(),
@@ -359,14 +386,15 @@ impl Registry {
     }
 
     /// Open the mirror's state `data_dir/registry.json` (fresh when missing). A file of another
-    /// registry is refused.
+    /// registry is refused, and so is one whose registry names another Zone channel.
     pub fn open(
         data_dir: &Path,
         registration: AccountId,
         config_account: AccountId,
+        zone_channel_id: [u8; 32],
     ) -> Result<Self> {
         let state_path = data_dir.join(REGISTRY_FILE);
-        let mut registry = Self::new(registration, config_account);
+        let mut registry = Self::new(registration, config_account, zone_channel_id);
         if state_path.exists() {
             let bytes =
                 fs::read(&state_path).with_context(|| format!("read {}", state_path.display()))?;
@@ -395,8 +423,8 @@ impl Registry {
         }
         if state.tree_depth != Some(MEMBERSHIP_TREE_DEPTH) {
             bail!(
-                "{} holds a tree of depth {} (expected {MEMBERSHIP_TREE_DEPTH}): start with \
-                 --rebuild-tree or a fresh DATA_DIR",
+                "{} holds a tree of depth {} (expected {MEMBERSHIP_TREE_DEPTH}): start once with \
+                 REBUILD_TREE=true, or use a fresh DATA_DIR",
                 path.display(),
                 state
                     .tree_depth
@@ -411,6 +439,9 @@ impl Registry {
                 borsh::from_slice(&bytes).context("config")
             })
             .transpose()?;
+        if let Some(config) = &self.config {
+            self.check_zone_channel(config.zone_channel_id, || path.display().to_string())?;
+        }
         for (id, membership) in state.memberships {
             self.memberships
                 .insert(parse_32(&id, "membership id_commitment")?, membership);
@@ -494,7 +525,7 @@ impl Registry {
         self.config.as_ref().map(|c| c.tree_id)
     }
 
-    /// The program's tree cursor: successful registrations so far, the next leaf index.
+    /// The program's `next_index`: successful registrations so far, the next leaf index.
     pub fn next_index(&self) -> u64 {
         self.config.as_ref().map_or(0, |c| c.next_index)
     }
@@ -586,6 +617,23 @@ impl Registry {
         self.last_block_hash
     }
 
+    /// The registry belongs to this Zone: the `zone_channel_id` its `Initialize` set is the
+    /// channel this node follows. `read_from` says where that `Initialize` was read.
+    fn check_zone_channel(
+        &self,
+        registry_channel: [u8; 32],
+        read_from: impl FnOnce() -> String,
+    ) -> Result<(), AnotherZoneChannel> {
+        if registry_channel == self.zone_channel_id {
+            return Ok(());
+        }
+        Err(AnotherZoneChannel {
+            read_from: read_from(),
+            registry_channel,
+            node_channel: self.zone_channel_id,
+        })
+    }
+
     /// An inconsistency: said with the block and the transaction, counted, the message skipped.
     fn inconsistent(&mut self, block_id: u64, tx_hash: &HashType, what: &str) {
         self.counts.inconsistencies += 1;
@@ -593,10 +641,25 @@ impl Registry {
     }
 
     /// Apply the derivation rules to the registry's messages of one LEZ block and return the
-    /// changes, in order.
+    /// changes, in order. A block whose `Initialize` names another Zone channel is refused whole
+    /// (`AnotherZoneChannel`), before anything of it is applied.
     pub fn apply_block(&mut self, block: &Block) -> Result<Vec<Change>> {
         let mut changes = vec![];
         let block_id = block.block_id();
+        if self.config.is_none() {
+            // The first `Initialize` of the block is the one that would set the config.
+            let initialize = block.messages.iter().find_map(|m| match &m.message {
+                Message::Initialize {
+                    zone_channel_id, ..
+                } => Some((zone_channel_id, &m.tx_hash)),
+                _ => None,
+            });
+            if let Some((zone_channel_id, tx_hash)) = initialize {
+                self.check_zone_channel(*zone_channel_id, || {
+                    format!("LEZ block {block_id} tx {tx_hash}")
+                })?;
+            }
+        }
         self.counts.inconsistencies += block.inconsistencies;
         self.counts.reverted += block.reverted;
         // The registry takes the LEZ clock as given (RFC "Assumptions"): a block dated before
@@ -625,6 +688,7 @@ impl Registry {
                     grace_period_duration_for_new_memberships_sec,
                     min_rate_limit,
                     max_rate_limit,
+                    zone_channel_id,
                 } => {
                     if self.config.is_some() {
                         self.inconsistent(block_id, tx_hash, "a second Initialize of the registry");
@@ -646,6 +710,7 @@ impl Registry {
                         min_rate_limit: *min_rate_limit,
                         max_rate_limit: *max_rate_limit,
                         next_index: 0,
+                        zone_channel_id: *zone_channel_id,
                     });
                 }
                 Message::Register {
@@ -701,6 +766,7 @@ impl Registry {
                         grace_period_duration_sec: config
                             .grace_period_duration_for_new_memberships_sec,
                         leaf_index,
+                        holder: *payer,
                     };
                     self.counts.register += 1;
                     let config = self.config.as_mut().expect("checked above");
@@ -721,18 +787,22 @@ impl Registry {
                                 lez_block_id: block_id,
                                 lez_tx_hash: *tx_hash,
                             },
-                            payer: Some(*payer),
                             ended: None,
                             identity_secret: None,
                         },
                     );
                     changes.push(Change::insert(leaf_index, fr_to_bytes_le(&leaf).to_vec()));
                 }
-                Message::Extend { id_commitment, .. } => {
-                    let Some(membership) = self
+                Message::Extend {
+                    id_commitment,
+                    payer,
+                    ..
+                } => {
+                    let Some(holder) = self
                         .memberships
-                        .get_mut(id_commitment)
+                        .get(id_commitment)
                         .filter(|m| !m.is_ended())
+                        .map(|m| m.state.holder)
                     else {
                         self.inconsistent(
                             block_id,
@@ -744,6 +814,23 @@ impl Registry {
                         );
                         continue;
                     };
+                    if holder != *payer {
+                        self.inconsistent(
+                            block_id,
+                            tx_hash,
+                            &format!(
+                                "Extend of {} paid by {}, not by its holder {}",
+                                short(id_commitment),
+                                AccountId::new(*payer),
+                                AccountId::new(holder)
+                            ),
+                        );
+                        continue;
+                    }
+                    let membership = self
+                        .memberships
+                        .get_mut(id_commitment)
+                        .expect("found above");
                     self.counts.extend += 1;
                     membership.state.grace_period_start_timestamp_ms = membership
                         .state
@@ -1125,7 +1212,14 @@ mod test {
     use rln_layouts::LEAF_CAPACITY;
 
     use super::*;
-    use crate::lez::test_blocks::{REGISTRATION, config_account, initialize, tree_id};
+    use crate::lez::test_blocks::{
+        REGISTRATION, ZONE_CHANNEL, config_account, initialize, initialize_on, tree_id,
+    };
+
+    /// The payer of every registration here, and so the holder of every membership.
+    const PAYER: [u8; 32] = [4; 32];
+    /// An account that holds none of them.
+    const OTHER: [u8; 32] = [5; 32];
 
     fn id(n: u8) -> [u8; 32] {
         let mut id_commitment = [0u8; 32];
@@ -1139,7 +1233,7 @@ mod test {
             tree_id: tree_id(),
             id_commitment: id(n),
             rate_limit: 100,
-            payer: [4; 32],
+            payer: PAYER,
             now_ms,
         }
         .into()
@@ -1151,7 +1245,7 @@ mod test {
             tree_id: tree_id(),
             id_commitment,
             rate_limit: 100,
-            payer: [4; 32],
+            payer: PAYER,
             now_ms: 2_000,
         }
         .into()
@@ -1173,7 +1267,7 @@ mod test {
 
     /// A mirror whose `Initialize` was read in block 1 at 1_000 ms.
     fn registry() -> Registry {
-        let mut registry = Registry::new(REGISTRATION, config_account());
+        let mut registry = Registry::new(REGISTRATION, config_account(), ZONE_CHANNEL);
         registry
             .apply_block(&block(1, 1_000, vec![initialize().into()]))
             .unwrap();
@@ -1182,7 +1276,7 @@ mod test {
 
     #[test]
     fn test_check_chain_refuses_gaps_disorder_and_a_changed_history() {
-        let mut registry = Registry::new(REGISTRATION, config_account());
+        let mut registry = Registry::new(REGISTRATION, config_account(), ZONE_CHANNEL);
         let chained = |id: u64, prev: u8, hash: u8| {
             let mut b = block(id, 1_000, vec![]);
             b.header.prev_block_hash = HashType([prev; 32]);
@@ -1275,6 +1369,7 @@ mod test {
         assert_ne!(registry.root(), empty);
         let membership = registry.membership(&id(1)).unwrap().clone();
         assert_eq!(membership.leaf_index(), 0);
+        assert_eq!(membership.state.holder, PAYER);
         assert_eq!(membership.state.grace_period_start_timestamp_ms, 4_000);
         assert_eq!(membership.expires_at_ms(), 5_000);
         assert_eq!(membership.status(3_999), Status::Active);
@@ -1312,14 +1407,14 @@ mod test {
             tree_id: tree_id(),
             id_commitment,
             rate_limit: 100,
-            payer: [4; 32],
+            payer: PAYER,
             now_ms: 2_000,
         }
         .into();
         let extend: RegistryMessage = Message::Extend {
             tree_id: tree_id(),
             id_commitment,
-            payer: [4; 32],
+            payer: PAYER,
             now_ms: 4_500,
         }
         .into();
@@ -1372,7 +1467,7 @@ mod test {
             tree_id: tree_id(),
             id_commitment,
             rate_limit: 100,
-            payer: [4; 32],
+            payer: PAYER,
             now_ms: 7_000,
         }
         .into();
@@ -1387,7 +1482,8 @@ mod test {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let root = {
-            let mut registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
+            let mut registry =
+                Registry::open(&dir, REGISTRATION, config_account(), ZONE_CHANNEL).unwrap();
             registry
                 .apply_block(&block(
                     1,
@@ -1400,7 +1496,8 @@ mod test {
             registry.root()
         };
         {
-            let registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
+            let registry =
+                Registry::open(&dir, REGISTRATION, config_account(), ZONE_CHANNEL).unwrap();
             assert_eq!(registry.root(), root);
             assert_eq!(registry.lez_block_id, 2);
             assert_eq!(registry.live().len(), 1);
@@ -1411,7 +1508,7 @@ mod test {
             assert_eq!(registry.config().unwrap().total_registrations, 2);
         }
         // Another registry's mirror refuses the file.
-        assert!(Registry::open(&dir, REGISTRATION, AccountId::new([9; 32])).is_err());
+        assert!(Registry::open(&dir, REGISTRATION, AccountId::new([9; 32]), ZONE_CHANNEL).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1433,7 +1530,7 @@ mod test {
                         tree_id: tree_id(),
                         id_commitment,
                         rate_limit: 100,
-                        payer: [4; 32],
+                        payer: PAYER,
                         now_ms: 2_000,
                     }
                     .into(),
@@ -1442,8 +1539,8 @@ mod test {
             .unwrap();
         let (_, merkle_proof) = registry.proof(0).unwrap();
         let x = hash_to_field_le(b"signal");
-        // The membership tree is at Zerokit's circuit depth (20): the proof proves directly
-        // against the mirror's root with no zero-ladder lifting.
+        // The membership tree is at Zerokit's circuit depth (20): the proof proves against the
+        // mirror's root as it is.
         assert_eq!(MEMBERSHIP_TREE_DEPTH, rln::prelude::DEFAULT_TREE_DEPTH);
         let witness = RLNWitnessInput::new_single()
             .identity_secret(keys.identity_secret())
@@ -1473,7 +1570,7 @@ mod test {
     /// is `None`.
     #[test]
     fn test_registry_corners() {
-        let mut registry = Registry::new(REGISTRATION, config_account());
+        let mut registry = Registry::new(REGISTRATION, config_account(), ZONE_CHANNEL);
         assert!(
             registry
                 .apply_block(&block(1, 1_000, vec![register(1, 1_000)]))
@@ -1525,7 +1622,7 @@ mod test {
             Message::Extend {
                 tree_id: tree_id(),
                 id_commitment: id(9),
-                payer: [4; 32],
+                payer: PAYER,
                 now_ms: 6_000,
             }
             .into(),
@@ -1553,6 +1650,105 @@ mod test {
         // The config counters: two registered, one erased.
         assert_eq!(registry.config().unwrap().total_registrations, 1);
         assert_eq!(registry.config().unwrap().current_total_rate_limit, 100);
+    }
+
+    /// `Register` records its `payer` as the membership's holder, as the program does, and only
+    /// the holder's `Extend` is applied: one paid by another account cannot have succeeded under
+    /// the program's rules, so it is an inconsistency and the membership stands as it was, its
+    /// expired leaf out of the tree.
+    #[test]
+    fn test_the_payer_is_the_holder_and_an_extend_by_another_is_an_inconsistency() {
+        let mut registry = registry();
+        let by_other: RegistryMessage = Message::Register {
+            tree_id: tree_id(),
+            id_commitment: id(2),
+            rate_limit: 100,
+            payer: OTHER,
+            now_ms: 2_000,
+        }
+        .into();
+        registry
+            .apply_block(&block(2, 2_000, vec![register(1, 2_000), by_other]))
+            .unwrap();
+        assert_eq!(registry.membership(&id(1)).unwrap().state.holder, PAYER);
+        assert_eq!(registry.membership(&id(2)).unwrap().state.holder, OTHER);
+        // Both leaves expire at 5_000; both extensions are dated inside the grace period.
+        registry.apply_block(&block(3, 5_000, vec![])).unwrap();
+        let unextended = registry.membership(&id(1)).unwrap().clone();
+        let extend = |n: u8| -> RegistryMessage {
+            Message::Extend {
+                tree_id: tree_id(),
+                id_commitment: id(n),
+                payer: OTHER,
+                now_ms: 4_500,
+            }
+            .into()
+        };
+        let changes = registry
+            .apply_block(&block(4, 5_500, vec![extend(1), extend(2)]))
+            .unwrap();
+        // `OTHER` holds leaf 1 alone: its leaf goes back, leaf 0 stays out.
+        assert_eq!(
+            changes,
+            vec![Change::insert(
+                1,
+                registry
+                    .membership(&id(2))
+                    .unwrap()
+                    .rate_commitment
+                    .to_vec()
+            )]
+        );
+        assert_eq!(registry.counts.inconsistencies, 1);
+        assert_eq!(registry.counts.extend, 1);
+        assert_eq!(registry.membership(&id(1)).unwrap(), &unextended);
+        assert!(!unextended.in_tree);
+        let extended = registry.membership(&id(2)).unwrap();
+        assert!(extended.in_tree);
+        assert_eq!(extended.state.grace_period_start_timestamp_ms, 7_000);
+    }
+
+    /// The registry must belong to this Zone. An `Initialize` naming another Zone channel is
+    /// refused with both ids and nothing of its block is applied, at every try; the one naming
+    /// this node's channel sets the config with it. A second `Initialize` stays an inconsistency
+    /// whatever channel it names: the program refused it.
+    #[test]
+    fn test_an_initialize_naming_another_zone_channel_is_refused() {
+        let other_channel = [0x77; 32];
+        let mut registry = Registry::new(REGISTRATION, config_account(), ZONE_CHANNEL);
+        let mut foreign = block(
+            1,
+            1_000,
+            vec![initialize_on(other_channel).into(), register(1, 1_000)],
+        );
+        foreign.inconsistencies = 2;
+        for _ in 0..2 {
+            let error = registry.apply_block(&foreign).unwrap_err();
+            let refused = error
+                .downcast_ref::<AnotherZoneChannel>()
+                .expect("a registry of another Zone channel");
+            assert_eq!(refused.registry_channel, other_channel);
+            assert_eq!(refused.node_channel, ZONE_CHANNEL);
+            let said = error.to_string();
+            assert!(said.contains("the registry names another Zone channel"));
+            assert!(said.contains("LEZ block 1 tx"));
+            assert!(said.contains(&hex::encode(other_channel)));
+            assert!(said.contains(&hex::encode(ZONE_CHANNEL)));
+            assert!(registry.config().is_none());
+            assert!(registry.membership(&id(1)).is_none());
+            assert_eq!(registry.counts, Counts::default());
+            assert_eq!(registry.lez_block_id, 0);
+            assert_eq!(registry.root(), *EMPTY_ROOT);
+        }
+        registry
+            .apply_block(&block(1, 1_000, vec![initialize().into()]))
+            .unwrap();
+        assert_eq!(registry.config().unwrap().zone_channel_id, ZONE_CHANNEL);
+        registry
+            .apply_block(&block(2, 2_000, vec![initialize_on(other_channel).into()]))
+            .unwrap();
+        assert_eq!(registry.counts.inconsistencies, 1);
+        assert_eq!(registry.config().unwrap().zone_channel_id, ZONE_CHANNEL);
     }
 
     /// Block `block_id` with hash `hash` chaining on hash `prev`.
@@ -1726,7 +1922,7 @@ mod test {
     /// yet) takes its first block whatever its id, then refuses an id below it.
     #[test]
     fn test_an_adopted_block_below_the_final_tier_is_known_by_its_hash() {
-        let mut fresh = LezChain::new(Registry::new(REGISTRATION, config_account()));
+        let mut fresh = LezChain::new(Registry::new(REGISTRATION, config_account(), ZONE_CHANNEL));
         assert!(matches!(
             fresh.apply_adopted(&chained(11, 0, 11, vec![])).unwrap(),
             Adopted::Applied(_)
@@ -1772,7 +1968,7 @@ mod test {
                 tree_id: tree_id(),
                 id_commitment,
                 rate_limit,
-                payer: [4; 32],
+                payer: PAYER,
                 now_ms: 2_000,
             }
             .into()
@@ -1788,7 +1984,7 @@ mod test {
         let extend: RegistryMessage = Message::Extend {
             tree_id: tree_id(),
             id_commitment: slashed,
-            payer: [4; 32],
+            payer: PAYER,
             now_ms: 4_500,
         }
         .into();
@@ -1811,7 +2007,7 @@ mod test {
         );
         assert_eq!(registry.slashed_after(3).len(), 1);
         assert!(registry.slashed_after(4).is_empty());
-        assert!(registry.membership(&erased).unwrap().payer.is_some());
+        assert_eq!(registry.membership(&erased).unwrap().state.holder, PAYER);
         // Leaf 1 expires at 5_000; the Erase lands after.
         let erase: RegistryMessage = Message::Erase {
             tree_id: tree_id(),
@@ -1918,7 +2114,8 @@ mod test {
             IdentityKeys::generate::<PoseidonHash, rand::rngs::ThreadRng>(&mut rand::thread_rng());
         let slashed = fr_to_bytes_le(&keys.id_commitment());
         let (root, memberships, config, counts) = {
-            let mut registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
+            let mut registry =
+                Registry::open(&dir, REGISTRATION, config_account(), ZONE_CHANNEL).unwrap();
             registry
                 .apply_block(&block(
                     1,
@@ -1951,7 +2148,7 @@ mod test {
                 registry.counts,
             )
         };
-        let registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
+        let registry = Registry::open(&dir, REGISTRATION, config_account(), ZONE_CHANNEL).unwrap();
         assert_eq!(registry.root(), root);
         assert_eq!(registry.next_index(), 3);
         assert_eq!(registry.lez_block_id, 2);
@@ -1977,17 +2174,33 @@ mod test {
             registry.roots_by_block.get(&1).copied()
         );
         assert!(registry.proof(1).is_some());
+        // The fields the program's states carry come back with the rest: every holder, and the
+        // Zone channel the registry names.
+        assert!([id(1), id(2), slashed].iter().all(|id| {
+            registry
+                .membership(id)
+                .is_some_and(|m| m.state.holder == PAYER)
+        }));
+        assert_eq!(registry.config().unwrap().zone_channel_id, ZONE_CHANNEL);
+        // A node on another Zone channel refuses the file: its registry names this one.
+        let error = Registry::open(&dir, REGISTRATION, config_account(), [0x77; 32])
+            .err()
+            .expect("a registry of another Zone channel");
+        let refused = error.downcast_ref::<AnotherZoneChannel>().unwrap();
+        assert_eq!(refused.registry_channel, ZONE_CHANNEL);
+        assert_eq!(refused.node_channel, [0x77; 32]);
+        assert!(refused.read_from.ends_with(REGISTRY_FILE));
         // `registry.json` records `tree_depth` and refuses a mismatched or missing (legacy) depth.
         let path = dir.join(REGISTRY_FILE);
         let mut raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(raw["tree_depth"], MEMBERSHIP_TREE_DEPTH);
-        raw["tree_depth"] = serde_json::json!(9);
+        raw["tree_depth"] = serde_json::json!(MEMBERSHIP_TREE_DEPTH - 1);
         std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-        assert!(Registry::open(&dir, REGISTRATION, config_account()).is_err());
+        assert!(Registry::open(&dir, REGISTRATION, config_account(), ZONE_CHANNEL).is_err());
         raw.as_object_mut().unwrap().remove("tree_depth");
         std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-        assert!(Registry::open(&dir, REGISTRATION, config_account()).is_err());
+        assert!(Registry::open(&dir, REGISTRATION, config_account(), ZONE_CHANNEL).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

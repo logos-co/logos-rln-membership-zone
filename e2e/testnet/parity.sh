@@ -1,27 +1,28 @@
 #!/usr/bin/env bash
-# e2e/testnet/parity.sh: the zone's mirrored registry against the on-chain ConfigState (0.5).
+# e2e/testnet/parity.sh: the zone's mirrored registry against the on-chain ConfigState.
 #
 #   bash e2e/testnet/parity.sh [network.env]      # default e2e/testnet/testnet.env
 #
-# In RLN 0.5 there is no on-chain Merkle tree program; the registration program keeps the
-# registry's ConfigState (including `next_index`) and emits events from which the zone derives
-# the depth-20 membership tree. This script compares:
+# The registration program keeps no Merkle tree: it keeps the registry's ConfigState (with
+# `next_index`), and the zone derives the depth-20 membership tree from the program's messages
+# in the LEZ blocks. This script compares:
 #   (i)   the zone's tree.depth (20) and tree.capacity (2^20 = 1,048,576);
 #   (ii)  the on-chain ConfigState's next_index against the zone's tree.next_index and
 #         config.next_index;
 #   (iii) the on-chain ConfigState's total_registrations, current_total_rate_limit and immutable
-#         fields against the zone's `config` view (read from Initialize).
+#         fields (zone_channel_id among them) against the zone's `config` view (read from
+#         Initialize), and its zone_channel_id against the channel the zone publishes on.
 # The on-chain state comes from the public LEZ sequencer JSON-RPC (getAccountView on CONFIG_PDA
 # under REGISTRATION_PROGRAM); the zone's from `/` and `/memberships`. The zone never uses that
 # RPC; this script is the one place it is called. Needs curl, jq, python3.
 #
-# Layout (lez-rln rln-layouts at 5fc14a9):
-#   config actor state = borsh ConfigState, 136 bytes: tree_id 32 (@0), price_per_unit u128le
+# Layout (lez-rln rln-layouts, the commit Cargo.toml pins):
+#   config actor state = borsh ConfigState, 168 bytes: tree_id 32 (@0), price_per_unit u128le
 #     (@32), treasury_account_id 32 (@48), total_registrations u64le (@80),
 #     max_total_rate_limit u64le (@88), current_total_rate_limit u64le (@96),
 #     active_duration_for_new_memberships_sec u32le (@104),
 #     grace_period_duration_for_new_memberships_sec u32le (@108), min_rate_limit u64le (@112),
-#     max_rate_limit u64le (@120), next_index u64le (@128).
+#     max_rate_limit u64le (@120), next_index u64le (@128), zone_channel_id 32 (@136).
 # Exit 0 when every row is PASS, 1 otherwise, 2 when something could not be read.
 
 set -euo pipefail
@@ -105,11 +106,13 @@ summary = load("summary")
 memberships = load("memberships")
 last_block = load("last").get("result")
 
-# ---- on chain: ConfigState (borsh, 136 bytes, rln-layouts 0.2.0) ----------------------------
+# ---- on chain: ConfigState (borsh, 168 bytes, rln-layouts CONFIG_STATE_SIZE) -----------------
 EXPECTED_DEPTH = 20
 EXPECTED_CAPACITY = 1 << EXPECTED_DEPTH
-if len(config) != 136:
-    sys.exit(f"config actor state is {len(config)} bytes, not the 136 of 0.5 ConfigState")
+CONFIG_STATE_SIZE = 168
+if len(config) != CONFIG_STATE_SIZE:
+    sys.exit(f"config actor state is {len(config)} bytes, not the {CONFIG_STATE_SIZE} of ConfigState: "
+             "a program of another layout")
 chain_config = {
     "tree_id": config[0:32].hex(),
     "price_per_unit": str(int.from_bytes(config[32:48], "little")),
@@ -122,6 +125,7 @@ chain_config = {
     "min_rate_limit": struct.unpack_from("<Q", config, 112)[0],
     "max_rate_limit": struct.unpack_from("<Q", config, 120)[0],
     "next_index": struct.unpack_from("<Q", config, 128)[0],
+    "zone_channel_id": config[136:168].hex(),
 }
 
 # ---- the zone -------------------------------------------------------------------------------
@@ -158,6 +162,10 @@ else:
     bad = [k for k in chain_config if k not in counters
            and str(zone_config.get(k)).lower() != str(chain_config[k]).lower()]
     row("      config (immutable fields)", not bad, "all equal" if not bad else f"differ: {bad}")
+# The registry belongs to the Zone channel the zone publishes on (`zone_channel_id` in `/`).
+row("      zone_channel_id", summary.get("zone_channel_id") == chain_config["zone_channel_id"],
+    f"on chain {chain_config['zone_channel_id'][:16]}.., "
+    f"zone publishes on {str(summary.get('zone_channel_id'))[:16]}..")
 
 zone_root = (zone_head.get("root") or "").lower()
 rows.append(("INFO", "      memberships",

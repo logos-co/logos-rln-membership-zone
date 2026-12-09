@@ -343,6 +343,14 @@ print("1" * (len(raw) - len(raw.lstrip(b"\0"))) + out)
 EOF
 }
 
+# The Zone channel id (64 hex) as the zone node derives it: sha256 of ZONE_CHANNEL_NAME. A
+# registry names it at its `Initialize` (lez-rln `run_setup` reads LEZ_RLN_ZONE_CHANNEL_ID_HEX)
+# and the zone refuses a registry that names another channel.
+zone_channel_id() {
+    python3 -I -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' \
+        "${ZONE_CHANNEL_NAME:?ZONE_CHANNEL_NAME unset}"
+}
+
 # The environment the lez-rln 0.5 binaries read (lez-rln/src/rln/client.rs,
 # program_ids.rs; the LEZ v0.4.1 wallet crate), and the wallet config beside the storage:
 #   LEE_WALLET_HOME_DIR              the wallet dir (wallet_config.json, storage.json)
@@ -350,6 +358,7 @@ EOF
 #   LEZ_RLN_PAYER                    the account that signs and pays (base58 or 64 hex)
 #   LEZ_RLN_TREE_ID_HEX              the registry's tree id, 64 hex
 #   LEZ_RLN_REGISTRATION_PROGRAM_ID  the registration program's account id, 64 hex
+#   LEZ_RLN_ZONE_CHANNEL_ID_HEX      the Zone channel a registry is initialized for, 64 hex
 #   LEZ_RLN_GAS_LIMIT                the execution gas cap a transaction declares (2,000,000 for 0.5)
 lez_rln_env() {
     [ -d "$PAYER_WALLET" ] || die "no payer wallet under $PAYER_WALLET: run the payer step"
@@ -362,5 +371,7 @@ lez_rln_env() {
     export LEZ_RLN_TREE_ID_HEX="$TREE_ID"
     LEZ_RLN_REGISTRATION_PROGRAM_ID="$(base58_to_hex "$REGISTRATION_PROGRAM")"
     export LEZ_RLN_REGISTRATION_PROGRAM_ID
+    LEZ_RLN_ZONE_CHANNEL_ID_HEX="$(zone_channel_id)"
+    export LEZ_RLN_ZONE_CHANNEL_ID_HEX
     export LEZ_RLN_GAS_LIMIT="${LEZ_RLN_GAS_LIMIT:-2000000}"
 }

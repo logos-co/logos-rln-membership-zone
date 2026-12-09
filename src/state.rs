@@ -263,7 +263,9 @@ pub struct NodeState {
 
 impl NodeState {
     /// Open the state under `data_dir` (created when missing) for the registry whose config
-    /// PDA is `config` on the registration program `registration`. With `rebuild`, the mirror
+    /// PDA is `config` on the registration program `registration`, for a node on the Zone
+    /// channel `zone_channel_id` (a registry that names another channel is refused, from the
+    /// files here and from the LEZ channel later). With `rebuild`, the mirror
     /// and the LEZ channel's checkpoint and view are dropped and read again from the LEZ
     /// channel, while the zone channel state is kept; an indexer then decides again the
     /// finalized batches the old tree parked, once the new tree reaches them. A parked batch
@@ -273,6 +275,7 @@ impl NodeState {
         data_dir: &Path,
         registration: AccountId,
         config: AccountId,
+        zone_channel_id: [u8; 32],
         rebuild: bool,
         indexer: bool,
     ) -> Result<Self> {
@@ -286,7 +289,7 @@ impl NodeState {
             }
             info!("the mirrored registry is dropped; it is read again from the LEZ channel");
         }
-        let final_registry = Registry::open(data_dir, registration, config)?;
+        let final_registry = Registry::open(data_dir, registration, config, zone_channel_id)?;
         let mut files = StateFiles::read(data_dir)?;
         if rebuild && indexer {
             let answered = files
@@ -312,8 +315,8 @@ impl NodeState {
     /// A throwaway state, for tests: nothing is written.
     #[cfg(test)]
     pub fn open_temporary(indexer: bool) -> Result<Self> {
-        use crate::lez::test_blocks::{REGISTRATION, config_account};
-        let final_registry = Registry::new(REGISTRATION, config_account());
+        use crate::lez::test_blocks::{REGISTRATION, ZONE_CHANNEL, config_account};
+        let final_registry = Registry::new(REGISTRATION, config_account(), ZONE_CHANNEL);
         Self::from_parts(final_registry, StateFiles::none(), indexer)
     }
 
@@ -330,7 +333,7 @@ impl NodeState {
             if zone.tree_depth != Some(MEMBERSHIP_TREE_DEPTH) {
                 bail!(
                     "{ZONE_FILE} follows a depth-{} zone channel (expected \
-                     {MEMBERSHIP_TREE_DEPTH}): use a fresh DATA_DIR and ZONE_CHANNEL_NAME",
+                     {MEMBERSHIP_TREE_DEPTH}): use a fresh DATA_DIR on another Zone channel",
                     zone.tree_depth
                         .map_or_else(|| "unknown (legacy)".into(), |d| d.to_string())
                 );
@@ -561,7 +564,9 @@ impl NodeState {
     /// head; its changes after the head statement become pending. A block skipping blocks
     /// before it is deferred (said once) and applied by `retry_deferred_adopted` once the head
     /// reaches it. `Err` when it does not chain on the head for another reason (a lineage a
-    /// `Conflict` is due for): nothing applied, the SDK reports the lineage again.
+    /// `Conflict` is due for): nothing applied, the SDK reports the lineage again. `Err` too, an
+    /// `AnotherZoneChannel` the caller must not pass over, when the block carries the
+    /// registry's `Initialize` and it names another Zone channel than this node's.
     pub fn apply_lez_adopted(&mut self, block: &Block) -> Result<()> {
         match self.lez.apply_adopted(block)? {
             Adopted::Applied(changes) => {
@@ -628,7 +633,8 @@ impl NodeState {
 
     /// A LEZ block Bedrock finalized (the SDK's `finalized` on the LEZ channel): onto the final
     /// tier. A block skipping blocks before it is fatal: the LEZ channel's checkpoint ran ahead
-    /// of the final tier, which only a rebuild mends.
+    /// of the final tier, which only a rebuild mends. So is the registry's `Initialize` naming
+    /// another Zone channel than this node's (`AnotherZoneChannel`).
     pub fn apply_lez_finalized(&mut self, block: &Block) -> Result<()> {
         match self.lez.apply_finalized(block)? {
             Finalized::Applied {
@@ -1056,8 +1062,11 @@ mod test {
         channel::ReplayTree,
         lez::{
             RegistryMessage,
-            test_blocks::{REGISTRATION, config_account, initialize, tree_id},
+            test_blocks::{
+                REGISTRATION, ZONE_CHANNEL, config_account, initialize, initialize_on, tree_id,
+            },
         },
+        registry::AnotherZoneChannel,
     };
 
     /// No inscription bound in the tests: every batch fits.
@@ -1102,7 +1111,24 @@ mod test {
     }
 
     fn open(dir: &Path, rebuild: bool, indexer: bool) -> Result<NodeState> {
-        NodeState::open(dir, REGISTRATION, config_account(), rebuild, indexer)
+        open_on(dir, ZONE_CHANNEL, rebuild, indexer)
+    }
+
+    /// The same data dir opened by a node on the Zone channel `zone_channel_id`.
+    fn open_on(
+        dir: &Path,
+        zone_channel_id: [u8; 32],
+        rebuild: bool,
+        indexer: bool,
+    ) -> Result<NodeState> {
+        NodeState::open(
+            dir,
+            REGISTRATION,
+            config_account(),
+            zone_channel_id,
+            rebuild,
+            indexer,
+        )
     }
 
     #[test]
@@ -1442,11 +1468,96 @@ mod test {
             let mut state = open(&dir, false, false).unwrap();
             state.save().unwrap();
         }
-        assert!(
-            NodeState::open(&dir, REGISTRATION, AccountId::new([9; 32]), false, false).is_err()
-        );
+        let other = AccountId::new([9; 32]);
+        assert!(NodeState::open(&dir, REGISTRATION, other, ZONE_CHANNEL, false, false).is_err());
         assert!(open(&dir, false, false).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The registry must belong to this node's Zone channel, in both modes and on both tiers.
+    /// Its `Initialize` naming another channel stops the block where it is read, adopted or
+    /// finalized, with nothing applied; on the node's own channel the same block applies. A
+    /// restart on the same channel continues from the files, the new fields with them; a restart
+    /// on another channel is refused, from `registry.json` or from the adopted blocks of
+    /// `lez.json`.
+    #[test]
+    fn test_a_registry_of_another_zone_channel_stops_the_node() {
+        let other_channel = [0x77; 32];
+        let foreign = |messages: Vec<RegistryMessage>| {
+            let mut all: Vec<RegistryMessage> = vec![initialize_on(other_channel).into()];
+            all.extend(messages);
+            Block {
+                messages: all,
+                ..block(2, vec![])
+            }
+        };
+        let is_refusal = |outcome: Result<()>| {
+            let error = outcome.expect_err("a registry of another Zone channel");
+            let refused = error.downcast_ref::<AnotherZoneChannel>().unwrap();
+            (refused.registry_channel, refused.node_channel) == (other_channel, ZONE_CHANNEL)
+        };
+        for indexer in [false, true] {
+            let mut state = NodeState::open_temporary(indexer).unwrap();
+            assert!(is_refusal(
+                state.apply_lez_adopted(&foreign(vec![registered(1)]))
+            ));
+            assert!(is_refusal(
+                state.apply_lez_finalized(&foreign(vec![registered(1)]))
+            ));
+            assert!(state.head().config().is_none());
+            assert!(state.lez.final_registry().config().is_none());
+            assert_eq!(state.head().lez_block_id, 0);
+            assert!(state.lez.view().is_empty());
+            assert!(state.pending_changes.is_empty());
+            state
+                .apply_lez_adopted(&block(1, vec![registered(1)]))
+                .unwrap();
+            assert_eq!(state.head().config().unwrap().zone_channel_id, ZONE_CHANNEL);
+        }
+
+        for indexer in [false, true] {
+            let dir = dir(&format!("zone-channel-{indexer}"));
+            {
+                let mut state = open(&dir, false, indexer).unwrap();
+                state
+                    .apply_lez_finalized(&block(1, vec![registered(1)]))
+                    .unwrap();
+                state.save().unwrap();
+            }
+            {
+                let state = open(&dir, false, indexer).unwrap();
+                let config = state.head().config().unwrap();
+                assert_eq!(config.zone_channel_id, ZONE_CHANNEL);
+                assert_eq!(config.total_registrations, 1);
+                let (_, membership) = state.head().membership_at(0).unwrap();
+                assert_eq!(membership.state.holder, [4; 32]);
+            }
+            let error = open_on(&dir, other_channel, false, indexer)
+                .err()
+                .expect("a registry of another Zone channel");
+            let refused = error.downcast_ref::<AnotherZoneChannel>().unwrap();
+            assert_eq!(refused.registry_channel, ZONE_CHANNEL);
+            assert_eq!(refused.node_channel, other_channel);
+            assert!(open(&dir, false, indexer).is_ok());
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // The `Initialize` still among the adopted blocks: `lez.json` carries it, and a restart
+        // on another channel is refused when the view is restored.
+        let dir = dir("zone-channel-view");
+        {
+            let mut state = open(&dir, false, false).unwrap();
+            state
+                .apply_lez_adopted(&block(1, vec![registered(1)]))
+                .unwrap();
+            state.save().unwrap();
+        }
+        assert_eq!(open(&dir, false, false).unwrap().head().lez_block_id, 1);
+        let error = open_on(&dir, other_channel, false, false)
+            .err()
+            .expect("a registry of another Zone channel");
+        assert!(error.is::<AnotherZoneChannel>());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A reorg drops a published batch and publishing it again fails: its changes left
@@ -2151,13 +2262,10 @@ mod test {
     /// file without one).
     #[test]
     fn test_zone_json_refuses_mismatched_or_missing_tree_depth() {
-        use crate::lez::test_blocks::{REGISTRATION, config_account};
-
         let dir = std::env::temp_dir().join(format!("zone-depth-guard-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         {
-            let mut state =
-                NodeState::open(&dir, REGISTRATION, config_account(), false, false).unwrap();
+            let mut state = open(&dir, false, false).unwrap();
             state
                 .apply_lez_finalized(&block(1, vec![registered(1)]))
                 .unwrap();
@@ -2167,15 +2275,15 @@ mod test {
         let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(raw["tree_depth"], MEMBERSHIP_TREE_DEPTH);
         // Round-trips cleanly at the matching depth.
-        NodeState::open(&dir, REGISTRATION, config_account(), false, false).unwrap();
+        open(&dir, false, false).unwrap();
         // Refuses another depth.
-        raw["tree_depth"] = json!(9);
+        raw["tree_depth"] = json!(MEMBERSHIP_TREE_DEPTH - 1);
         fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-        assert!(NodeState::open(&dir, REGISTRATION, config_account(), false, false).is_err());
+        assert!(open(&dir, false, false).is_err());
         // Refuses a legacy file without `tree_depth`.
         raw.as_object_mut().unwrap().remove("tree_depth");
         fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-        assert!(NodeState::open(&dir, REGISTRATION, config_account(), false, false).is_err());
+        assert!(open(&dir, false, false).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

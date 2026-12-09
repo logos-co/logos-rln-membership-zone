@@ -69,7 +69,7 @@ struct Membership {
 }
 
 /// The proof at the newest valid root: the root of the newest applied batch and its LEZ block,
-/// at the program's tree depth.
+/// at the membership tree's depth.
 #[derive(Deserialize)]
 struct MerkleProof {
     depth: usize,
@@ -91,8 +91,7 @@ struct ProofFile {
     user_message_limit: u64,
     id_commitment: String,
     leaf_index: u64,
-    /// The zone's root the proof was taken at (the program's depth), its depth, and the LEZ
-    /// block.
+    /// The zone's root the proof was taken at, the tree's depth, and the LEZ block.
     zone_root: String,
     zone_depth: usize,
     zone_lez_block_id: u64,
@@ -114,22 +113,6 @@ fn fr_to_hex(fr: &Fr) -> String {
     fr.serialize_compressed(&mut out[..])
         .expect("an Fr is 32 bytes");
     hex::encode(out)
-}
-
-/// The root of the depth-`DEFAULT_TREE_DEPTH` tree whose only non-empty subtree at `depth` has
-/// root `root`: `poseidon(root, Z_depth)`, then up with the zero ladder `Z_{h+1} =
-/// poseidon(Z_h, Z_h)`.
-pub fn lift_root(root: Fr, depth: usize) -> Fr {
-    let mut zero = Fr::default();
-    for _ in 0..depth {
-        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
-    }
-    let mut lifted = root;
-    for _ in depth..DEFAULT_TREE_DEPTH {
-        lifted = Hasher::<PoseidonHash>::hash_pair(lifted, zero);
-        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
-    }
-    lifted
 }
 
 #[tokio::main]
@@ -182,32 +165,27 @@ async fn main() -> Result<()> {
             args.user_message_limit
         );
     }
-    let mut path_elements = path
+    // The membership tree is at the depth of Zerokit's default circuit: the zone's path is the
+    // circuit's path and the zone's root the proof's root.
+    if path.depth != DEFAULT_TREE_DEPTH {
+        bail!(
+            "the zone's tree is of depth {}, the circuit's of depth {DEFAULT_TREE_DEPTH}",
+            path.depth
+        );
+    }
+    let path_elements = path
         .path_elements
         .iter()
         .map(|e| fr_from_hex(e, "path element"))
         .collect::<Result<Vec<_>>>()?;
-    let mut identity_path_index = path.identity_path_index.clone();
-    if path_elements.len() != path.depth || identity_path_index.len() != path.depth {
+    if path_elements.len() != path.depth || path.identity_path_index.len() != path.depth {
         bail!(
             "the zone's proof has {} elements for depth {}",
             path_elements.len(),
             path.depth
         );
     }
-    // Zerokit's default circuit is depth 20 and the program's tree is shallower: the proof is
-    // lifted with the zero ladder of the same hash, as a Module lifts the program's root
-    // (the root of a tree whose only non-empty subtree is this one).
-    let mut zero = Fr::default();
-    for _ in 0..path.depth {
-        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
-    }
-    for _ in path.depth..DEFAULT_TREE_DEPTH {
-        path_elements.push(zero);
-        identity_path_index.push(0);
-        zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
-    }
-    let merkle_proof = RLNMerkleProof::new(path_elements, identity_path_index);
+    let merkle_proof = RLNMerkleProof::new(path_elements, path.identity_path_index);
 
     let x = hash_to_field_le(args.signal.as_bytes());
     let external_nullifier = Hasher::<PoseidonHash>::hash_pair(
@@ -229,11 +207,9 @@ async fn main() -> Result<()> {
         .zkey(default_zkey_single().clone())
         .build();
     let (proof, values) = rln.generate_proof(&witness).context("generate the proof")?;
-    let lifted = lift_root(fr_from_hex(&path.root, "root")?, path.depth);
-    if values.root() != lifted {
+    if values.root() != fr_from_hex(&path.root, "root")? {
         bail!(
-            "the proof's root {} is not the zone's root {} lifted to depth {DEFAULT_TREE_DEPTH}: \
-             the path does not match the tree",
+            "the proof's root {} is not the zone's root {}: the path does not match the tree",
             fr_to_hex(&values.root()),
             path.root
         );
@@ -283,10 +259,9 @@ mod test {
     use super::*;
 
     /// The zone's `/merkle_proof` answers as read here: a membership a batch carries, with its
-    /// proof at the newest valid root; one in the tree no batch carries yet (no proof); and the
-    /// lift of a root to Zerokit's depth is the root of the tree with that subtree alone.
+    /// proof at the newest valid root, and one in the tree no batch carries yet (no proof).
     #[test]
-    fn test_membership_parses_every_answer_and_a_root_lifts() {
+    fn test_membership_parses_every_answer() {
         let carried: Membership = serde_json::from_str(
             r#"{"id_commitment": "aa", "leaf_index": 3, "rate_limit": 100, "in_tree": true,
                 "status": "active", "ended": null, "expires_at_ms": 5, "head": {"lez_block_id": 9},
@@ -302,17 +277,5 @@ mod test {
         let waiting: Membership =
             serde_json::from_str(r#"{"leaf_index": 4, "in_tree": true, "proof": null}"#).unwrap();
         assert!(waiting.in_tree && waiting.proof.is_none());
-        // A depth-20 root lifts to itself; a depth-19 root is hashed once with the empty
-        // depth-19 subtree.
-        let root = Fr::from(7u64);
-        assert_eq!(lift_root(root, DEFAULT_TREE_DEPTH), root);
-        let mut zero = Fr::default();
-        for _ in 0..DEFAULT_TREE_DEPTH - 1 {
-            zero = Hasher::<PoseidonHash>::hash_pair(zero, zero);
-        }
-        assert_eq!(
-            lift_root(root, DEFAULT_TREE_DEPTH - 1),
-            Hasher::<PoseidonHash>::hash_pair(root, zero)
-        );
     }
 }

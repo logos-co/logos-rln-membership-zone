@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # e2e/local/run.sh: the RLN Membership Zone end to end on one machine, everything under this
 # folder: a Bedrock dev node in docker, a LEZ v0.4.1 sequencer built from source, the lez-rln
-# programs with one registry, the Zone sequencer and an indexer, then every scenario (the flow
+# registration program with one registry (initialized for the Zone channel of this stack,
+# ZONE_CHANNEL_NAME in local.env), the Zone sequencer and an indexer, then every scenario (the flow
 # of e2e/scenarios/ and e2e/testnet/parity.sh, and the failure cases of e2e/local/scenarios/).
 # Nothing costs LGO, finality takes seconds. See e2e/local/README.md.
 #
@@ -19,7 +20,7 @@
 #   bash e2e/local/run.sh purge            down, then remove the clones and their build output too (logs stay)
 #
 # Layout (gitignored): lez/ (LEZ v0.4.1 clone, its target/ holds sequencer_service), lez-rln/
-# (the programs and their bins), state/ (payer wallet, state.json, LEZ sequencer home, zone.env,
+# (the program and its bins), state/ (payer wallet, state.json, LEZ sequencer home, zone.env,
 # zone data per role), logs/. The zone builds in the repo this folder sits in. stack.sh, ctl.sh,
 # local.env and the scenarios run with LEZ_CHECKOUT, LEZ_RLN_CHECKOUT and E2E_STATE pointed here
 # (their defaults already).
@@ -30,7 +31,9 @@
 # default r0.1.88.0: the one the repo pins, newer rustc cannot compile its Poseidon crate),
 # RUSTUP_TOOLCHAIN (both repos pin rustc 1.98.1; name an installed toolchain to build with it
 # instead), BEDROCK_PAUSE_SEC (bedrock-pause scenario, default 90; 780 or more exercises the
-# 10-minute silence alarm), LEZ_RLN_TREE_LABEL (the registry's label, default relay).
+# 10-minute silence alarm), LEZ_RLN_TREE_LABEL (the registry's label, default relay),
+# ZONE_CHANNEL_NAME (the Zone channel the registry is initialized for and the zone publishes on,
+# default rln-membership-zone:local; a deployed registry keeps its channel, so `down` first).
 #
 # Scenarios, in the order `scenarios` runs them (described in e2e/README.md and here):
 #   register proof parity            the testnet flow on the sequencer (e2e/scenarios/, e2e/testnet/parity.sh)
@@ -51,6 +54,7 @@ ZONE_REPO="$(cd "$E2E/.." && pwd)"
 LEZ_SRC="${LEZ_SRC:-https://github.com/logos-blockchain/logos-execution-zone.git}"
 LEZ_REF="${LEZ_REF:-v0.4.1}"
 LEZ_RLN_SRC="${LEZ_RLN_SRC:-https://github.com/logos-co/logos-lez-rln.git}"
+# FIXME BEFORE COMMIT: the lez-rln commit Cargo.toml pins for rln-layouts (here, in the header above and in e2e/testnet/README.md)
 LEZ_RLN_REV="${LEZ_RLN_REV:-5fc14a9}"
 LEZ_RLN_RISC0_IMAGE="${LEZ_RLN_RISC0_IMAGE:-r0.1.88.0}"
 

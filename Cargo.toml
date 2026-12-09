@@ -30,7 +30,8 @@ lee-core = { git = "https://github.com/logos-blockchain/logos-execution-zone", t
 
 # the registration program's layouts (messages, states, PDA seeds, membership timing), from
 # the program's own repository
-rln-layouts = { git = "https://github.com/logos-co/logos-lez-rln", rev = "5fc14a9d869e86a0afde21a79316e41b288af7d6" }
+# FIXME BEFORE COMMIT: back to { git = "https://github.com/logos-co/logos-lez-rln", rev = "<the pushed commit>" }; the local path is for the unpushed layouts only
+rln-layouts = { path = "../logos-lez-rln/lez-rln/rln-layouts" }
 
 # RLN (Zerokit, published 3.1.0: Poseidon BN254, Merkle trees, identity keys)
 rln = { default-features = false, version = "3.1.0" }
