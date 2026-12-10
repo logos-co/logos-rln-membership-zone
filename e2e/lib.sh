@@ -159,9 +159,15 @@ lez_balance_tool() { "$(lez_rln_bin account_balance)" --of "$1" | jq -r '.balanc
 bedrock() { curl -sS -m 60 "$@"; }
 bedrock_info() { bedrock "http://$BEDROCK_HTTP/cryptarchia/info" | jq '.cryptarchia_info'; }
 bedrock_wallet() { bedrock "http://$BEDROCK_HTTP/wallet/$1/balance"; }
+# A Zone carries one or more registries and every answer the scripts read is about one: the
+# env file's REGISTRY_ID, named on every request (`?registry=`; a zone of one registry takes it
+# too).
+registry_query() {
+    [ -z "${REGISTRY_ID:-}" ] || printf '?registry=%s' "$REGISTRY_ID"
+}
 # zone: the body whatever the status (a 404 is JSON too); zone_try: fails on a non-2xx answer.
-zone() { curl -sS -m 30 "http://$ZONE_HTTP$1"; }
-zone_try() { curl -sS -f -m 30 "http://$ZONE_HTTP$1"; }
+zone() { curl -sS -m 30 "http://$ZONE_HTTP$1$(registry_query)"; }
+zone_try() { curl -sS -f -m 30 "http://$ZONE_HTTP$1$(registry_query)"; }
 
 # Bedrock slots since the LEZ channel's newest inscription (its tip on the node): under ~200
 # LEZ inscribes as usual; thousands means LEZ produces blocks the zone cannot see on Bedrock yet.

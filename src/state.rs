@@ -27,15 +27,15 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use crate::{
-    batch::{Batch, Change},
+    batch::{Batch, Change, FIRST_TREE_NUMBER, TreeChange, TreeEntry, group_by_tree},
     channel::{
         AcceptOutcome, BatchIngestError, ChannelEntry, Derivation, FinalEntry, PublishRecord,
-        Statement, ZoneChain,
+        ZoneChain,
     },
     lez::{Block, StoredBlock},
     registry::{
-        Adopted, BlockIngestError, EMPTY_ROOT, Finalized, LezChain, REGISTRY_FILE, Registry,
-        parse_32, write_atomic,
+        Adopted, BlockIngestError, EMPTY_ROOT, Finalized, LezChain, Mirror, REGISTRY_FILE,
+        Registry, parse_32, write_atomic,
     },
 };
 
@@ -47,21 +47,45 @@ pub const FIRST_LEZ_BLOCK_ID: u64 = lee::GENESIS_BLOCK_ID;
 /// membership, per batch, per adopted block).
 const STATE_FILE_WARN_BYTES: usize = 1 << 20;
 
-/// The indexer decides a batch against the tree of the finalized LEZ blocks only.
+/// The indexer decides a batch against the trees of the finalized LEZ blocks only.
 impl Derivation for LezChain {
-    fn derived_root_at(&self, to_lez_block_id: u64) -> Option<[u8; 32]> {
-        self.final_registry().root_at(to_lez_block_id)
+    fn derived_roots_at(&self, to_lez_block_id: u64) -> Option<BTreeMap<[u8; 32], [u8; 32]>> {
+        self.final_registry().roots_at(to_lez_block_id)
     }
 }
 
-/// Where the finality scan continues from: the Bedrock slot read up to, and the final
-/// statement there (kept for inspection).
+/// The trees of the adopted LEZ blocks: what the sequencer checks a batch of its own against
+/// before publishing it. A batch names only the trees it changes, so its replay alone cannot
+/// tell a batch that leaves a change out.
+struct Head<'a>(&'a Registry);
+
+impl Derivation for Head<'_> {
+    fn derived_roots_at(&self, to_lez_block_id: u64) -> Option<BTreeMap<[u8; 32], [u8; 32]>> {
+        self.0.roots_at(to_lez_block_id)
+    }
+}
+
+/// The first tree whose root differs between what the channel states (`stated`: the trees a
+/// batch has named) and what LEZ derives (`derived`: the trees mirrored), with both roots: a
+/// tree only one side knows counts as the empty tree on the other, and a named tree the
+/// derivation does not mirror differs whatever its root.
+fn first_difference(
+    stated: &BTreeMap<[u8; 32], [u8; 32]>,
+    derived: &BTreeMap<[u8; 32], [u8; 32]>,
+) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
+    stated.keys().chain(derived.keys()).find_map(|tree_id| {
+        let theirs = stated.get(tree_id).copied().unwrap_or(*EMPTY_ROOT);
+        let ours = derived.get(tree_id).copied().unwrap_or(*EMPTY_ROOT);
+        (theirs != ours || !derived.contains_key(tree_id)).then_some((*tree_id, theirs, ours))
+    })
+}
+
+/// Where the finality scan continues from: the Bedrock slot read up to, and the LEZ block the
+/// final statement covers to there (kept for inspection).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FinalityScanCursor {
     pub slot: u64,
     pub to_lez_block_id: u64,
-    #[serde(with = "hex::serde")]
-    pub root: [u8; 32],
 }
 
 /// Where a channel entry stands on Bedrock, the Zone SDK's words: `pending` (a publish of ours
@@ -75,22 +99,25 @@ pub enum ChannelStatus {
     Finalized,
 }
 
-/// A batch on the channel whose root LEZ has since contradicted: the tree mirrored from LEZ
-/// says `derived` at its `to_lez_block_id`, the batch states `stated`.
+/// A batch on the channel a root of which LEZ has since contradicted: the tree of `tree_id`
+/// mirrored from LEZ is at `derived` at the batch's `to_lez_block_id`, the channel states
+/// `stated` there (the first such tree).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contradicted {
     pub msg: [u8; 32],
     pub from_lez_block_id: u64,
     pub to_lez_block_id: u64,
+    pub tree_id: [u8; 32],
     pub stated: [u8; 32],
     pub derived: [u8; 32],
 }
 
-/// A pending change as `zone.json` keeps it: the LEZ block that made it and the change, prost
-/// in hex.
+/// A pending change as `zone.json` keeps it: the LEZ block that made it, the registry's
+/// `tree_id` in hex and the change, prost in hex.
 #[derive(Serialize, Deserialize)]
 struct PendingChangeRecord {
     block: u64,
+    tree: String,
     change: String,
 }
 
@@ -98,9 +125,10 @@ struct PendingChangeRecord {
 /// rewritten when it changed (the checkpoint moves with every Zone SDK block).
 #[derive(Serialize, Deserialize)]
 struct ZoneState {
-    /// The registry's config PDA, base58: another registry's store is refused.
-    registry: String,
-    /// Depth of the Merkle tree whose roots the zone channel carries; a mismatch (or a legacy
+    /// The config PDAs of the channel's registries, base58, sorted: a store of another set of
+    /// registries is refused.
+    registries: Vec<String>,
+    /// Depth of the Merkle trees whose roots the zone channel carries; a mismatch (or a legacy
     /// file without one) is refused on start.
     #[serde(default)]
     tree_depth: Option<usize>,
@@ -227,9 +255,10 @@ pub struct NodeState {
     /// The channel: final tier and view.
     pub zone: ZoneChain,
     /// Changes of the LEZ blocks after the head statement, in derivation-rule order, each with
-    /// the block that made it: the next batch's content for the sequencer, the head's lead over
-    /// the channel for the indexer; trimmed as the statement advances.
-    pub pending_changes: Vec<(u64, Change)>,
+    /// the block that made it and its registry's tree: the next batch's content for the
+    /// sequencer, the head's lead over the channel for the indexer; trimmed as the statement
+    /// advances.
+    pub pending_changes: Vec<(u64, TreeChange)>,
     /// Our own publishes not seen in a Bedrock block yet, in publish order.
     own_pending: Vec<[u8; 32]>,
     /// Publishes of ours a Bedrock reorg orphaned (the SDK's word), published again.
@@ -262,8 +291,8 @@ pub struct NodeState {
 }
 
 impl NodeState {
-    /// Open the state under `data_dir` (created when missing) for the registry whose config
-    /// PDA is `config` on the registration program `registration`. With `rebuild`, the mirror
+    /// Open the state under `data_dir` (created when missing) for the registries whose config
+    /// PDAs are `configs` on the registration program `registration`. With `rebuild`, the mirror
     /// and the LEZ channel's checkpoint and view are dropped and read again from the LEZ
     /// channel, while the zone channel state is kept; an indexer then decides again the
     /// finalized batches the old tree parked, once the new tree reaches them. A parked batch
@@ -272,7 +301,7 @@ impl NodeState {
     pub fn open(
         data_dir: &Path,
         registration: AccountId,
-        config: AccountId,
+        configs: &[AccountId],
         rebuild: bool,
         indexer: bool,
     ) -> Result<Self> {
@@ -286,7 +315,7 @@ impl NodeState {
             }
             info!("the mirrored registry is dropped; it is read again from the LEZ channel");
         }
-        let final_registry = Registry::open(data_dir, registration, config)?;
+        let final_registry = Registry::open(data_dir, registration, configs)?;
         let mut files = StateFiles::read(data_dir)?;
         if rebuild && indexer {
             let answered = files
@@ -309,22 +338,28 @@ impl NodeState {
         Self::from_parts(final_registry, files, indexer)
     }
 
-    /// A throwaway state, for tests: nothing is written.
+    /// A throwaway state of the tests' one registry: nothing is written.
     #[cfg(test)]
     pub fn open_temporary(indexer: bool) -> Result<Self> {
-        use crate::lez::test_blocks::{REGISTRATION, config_account};
-        let final_registry = Registry::new(REGISTRATION, config_account());
+        Self::open_temporary_of(&[crate::lez::test_blocks::config_account()], indexer)
+    }
+
+    /// A throwaway state of the registries whose config PDAs are `configs`: nothing is written.
+    #[cfg(test)]
+    pub fn open_temporary_of(configs: &[AccountId], indexer: bool) -> Result<Self> {
+        let final_registry = Registry::new(crate::lez::test_blocks::REGISTRATION, configs);
         Self::from_parts(final_registry, StateFiles::none(), indexer)
     }
 
     fn from_parts(final_registry: Registry, files: StateFiles, indexer: bool) -> Result<Self> {
-        let registry_id = final_registry.config_account().to_string();
+        let registries = sorted_registries(&final_registry);
         if let Some(zone) = &files.zone {
-            if zone.registry != registry_id {
+            if zone.registries != registries {
                 bail!(
-                    "{ZONE_FILE} follows registry {}, REGISTRY_ID says {registry_id}: another \
-                     registry, or another data dir",
-                    zone.registry
+                    "{ZONE_FILE} follows the registries [{}], REGISTRY_ID says [{}]: another set \
+                     of registries is another Zone channel, or this is another data dir",
+                    zone.registries.join(", "),
+                    registries.join(", ")
                 );
             }
             if zone.tree_depth != Some(MEMBERSHIP_TREE_DEPTH) {
@@ -369,9 +404,10 @@ impl NodeState {
                 .iter()
                 .filter(|record| record.block <= final_block_id)
                 .map(|record| {
+                    let tree_id = parse_32(&record.tree, "pending change tree_id")?;
                     let bytes = hex::decode(&record.change).context("pending change is not hex")?;
                     let change = Change::decode(bytes.as_slice()).context("pending change")?;
-                    Ok((record.block, change))
+                    Ok((record.block, TreeChange { tree_id, change }))
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
@@ -422,7 +458,7 @@ impl NodeState {
         };
         self.save_final(&dir)?;
         let zone = ZoneState {
-            registry: self.lez.final_registry().config_account().to_string(),
+            registries: sorted_registries(self.lez.final_registry()),
             tree_depth: Some(MEMBERSHIP_TREE_DEPTH),
             view: hex::encode(self.zone.encode_view()),
             scan_cursor: self.scan_cursor,
@@ -431,9 +467,10 @@ impl NodeState {
             pending_changes: self
                 .pending_changes
                 .iter()
-                .map(|(block, change)| PendingChangeRecord {
+                .map(|(block, pending)| PendingChangeRecord {
                     block: *block,
-                    change: hex::encode(change.encode_to_vec()),
+                    tree: hex::encode(pending.tree_id),
+                    change: hex::encode(pending.change.encode_to_vec()),
                 })
                 .collect(),
             to_republish: self
@@ -533,7 +570,8 @@ impl NodeState {
         self.lez_checkpoint = Some(lez_checkpoint_shape(checkpoint));
     }
 
-    /// The tree at the newest adopted LEZ block: what the API serves and the sequencer batches.
+    /// The registries at the newest adopted LEZ block: what the API serves and the sequencer
+    /// batches.
     pub fn head(&self) -> &Registry {
         self.lez.head()
     }
@@ -550,7 +588,7 @@ impl NodeState {
             .map_or(FIRST_LEZ_BLOCK_ID.saturating_sub(1), |s| s.to_lez_block_id)
     }
 
-    fn add_pending(&mut self, block_id: u64, changes: Vec<Change>) {
+    fn add_pending(&mut self, block_id: u64, changes: Vec<TreeChange>) {
         if block_id > self.covered_to() {
             self.pending_changes
                 .extend(changes.into_iter().map(|change| (block_id, change)));
@@ -656,10 +694,12 @@ impl NodeState {
         }
     }
 
-    /// The applied batches whose root is not what the tree mirrored from LEZ says at their
-    /// `to_lez_block_id`: statements LEZ has since contradicted, not corrected yet (a parked or
-    /// superseded batch is decided already). An indexer parks on them once LEZ finality reaches
-    /// them; the sequencer answers with a correction.
+    /// The applied batches after which a tree the channel states is not what the trees mirrored
+    /// from LEZ are at their `to_lez_block_id`: statements LEZ has since contradicted, not
+    /// corrected yet (a parked or superseded batch is decided already). The channel's roots
+    /// after a batch are those of the batches it stands by up to it: a batch names only the
+    /// trees it changes. An indexer parks on them once LEZ finality reaches them; the sequencer
+    /// answers with a correction.
     pub fn contradicted(&self) -> Vec<Contradicted> {
         let superseded = self.zone.superseded();
         let final_batches = self
@@ -673,43 +713,67 @@ impl NodeState {
             .view_outcomes()
             .filter(|(_, outcome)| outcome.is_ok())
             .filter_map(|(e, _)| Some((e.msg.into(), e.batch.clone()?)));
+        let mut stated: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
         final_batches
             .chain(view_batches)
             .filter(|(msg, _)| !superseded.contains(msg))
             .filter_map(|(msg, batch)| {
-                let stated = Statement::from(&batch).root;
-                let derived = self.head().root_at(batch.to_lez_block_id)?;
-                (derived != stated).then_some(Contradicted {
+                for entry in &batch.entries {
+                    if let (Some(tree_id), Some(root)) = (entry.tree(), entry.root()) {
+                        stated.insert(tree_id, root);
+                    }
+                }
+                let derived = self.head().roots_at(batch.to_lez_block_id)?;
+                let (tree_id, theirs, ours) = first_difference(&stated, &derived)?;
+                Some(Contradicted {
                     msg,
                     from_lez_block_id: batch.from_lez_block_id,
                     to_lez_block_id: batch.to_lez_block_id,
-                    stated,
-                    derived,
+                    tree_id,
+                    stated: theirs,
+                    derived: ours,
                 })
             })
             .collect()
     }
 
-    /// The correction the channel needs, if any: the head statement's root is not the tree's
-    /// root at its block (a Bedrock reorg replaced a LEZ block a batch covered, or a key
+    /// A batch over LEZ blocks `from..=to` carrying `changes`: one entry per tree they change,
+    /// in increasing `tree_id`, each with the root the head's mirror of that registry has at
+    /// `to` (the empty tree's for a tree the head does not mirror, which a correction empties).
+    fn batch_of(&self, from: u64, to: u64, changes: BTreeMap<[u8; 32], Vec<Change>>) -> Batch {
+        let head = self.head();
+        Batch {
+            from_lez_block_id: from,
+            to_lez_block_id: to,
+            entries: changes
+                .into_iter()
+                .map(|(tree_id, changes)| TreeEntry {
+                    tree_id: tree_id.to_vec(),
+                    tree_number: FIRST_TREE_NUMBER,
+                    changes,
+                    root_after: head
+                        .mirror_of_tree(&tree_id)
+                        .and_then(|mirror| mirror.root_at(to))
+                        .unwrap_or(*EMPTY_ROOT)
+                        .to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The correction the channel needs, if any: a tree the head statement states is not that
+    /// tree at its block (a Bedrock reorg replaced a LEZ block a batch covered, or a key
     /// published a wrong batch), so a batch from the first contradicted batch's block restates
-    /// the tree from there up to the head: its changes take the tree the channel states before
-    /// that batch to the head's tree. `None` while the channel's statements hold.
+    /// the trees from there up to the head: its changes take the trees the channel states
+    /// before that batch to the head's trees. `None` while the channel's statements hold.
     pub fn correction_batch(&self) -> Option<Batch> {
         let statement = self.zone.head_statement()?;
-        if self.head().root_at(statement.to_lez_block_id)? == statement.root {
-            return None;
-        }
+        let derived = self.head().roots_at(statement.to_lez_block_id)?;
+        first_difference(&self.zone.head_state().roots(), &derived)?;
         let from = self.contradicted().first()?.from_lez_block_id;
         let before = self.zone.state_before(from, false)?;
         let head = self.head();
-        let target: BTreeMap<u64, [u8; 32]> = head.leaves();
-        Some(Batch {
-            from_lez_block_id: from,
-            to_lez_block_id: head.lez_block_id,
-            changes: before.changes_to(&target),
-            root_after: head.root().to_vec(),
-        })
+        Some(self.batch_of(from, head.lez_block_id, before.changes_to(&head.leaves())))
     }
 
     /// The next batch: every LEZ block after the head statement up to the head, with the
@@ -723,34 +787,34 @@ impl NodeState {
         if head.lez_block_id <= covered_to {
             return None;
         }
-        let mut batch = Batch {
-            from_lez_block_id: covered_to + 1,
-            to_lez_block_id: head.lez_block_id,
-            changes: vec![],
-            root_after: head.root().to_vec(),
+        let from = covered_to + 1;
+        let over = |to: u64, changes: &[TreeChange]| {
+            self.batch_of(from, to, group_by_tree(changes.iter().cloned()))
         };
+        let mut taken: Vec<TreeChange> = vec![];
         for block in self.pending_changes.chunk_by(|(a, _), (b, _)| a == b) {
             let block_id = block[0].0;
-            let mut longer = batch.clone();
-            longer
-                .changes
-                .extend(block.iter().map(|(_, change)| change.clone()));
-            if longer.encoded_len() > max_bytes && !batch.changes.is_empty() {
+            let mut longer = taken.clone();
+            longer.extend(block.iter().map(|(_, change)| change.clone()));
+            if over(head.lez_block_id, &longer).encoded_len() > max_bytes && !taken.is_empty() {
                 // Stop before this block: the batch covers up to the block before it.
-                batch.to_lez_block_id = block_id - 1;
-                batch.root_after = head.root_at(block_id - 1).unwrap_or(*EMPTY_ROOT).to_vec();
-                return Some(batch);
+                return Some(over(block_id - 1, &taken));
             }
-            batch = longer;
+            taken = longer;
         }
-        Some(batch)
+        Some(over(head.lez_block_id, &taken))
     }
 
-    /// Whether `batch` would apply on the head of the channel: checked before publishing, so
-    /// a batch this node would park never reaches Bedrock.
+    /// Whether `batch` would apply on the head of the channel and leave every tree where this
+    /// node's mirror has it at the batch's last block (the adopted LEZ blocks for the sequencer,
+    /// the finalized ones for an indexer): checked before publishing, so a batch this node
+    /// would park, or one that leaves a change out, never reaches Bedrock.
     pub fn would_apply(&self, batch: &Batch) -> Result<(), BatchIngestError> {
-        let derivation = self.indexer.then_some(&self.lez as &dyn Derivation);
-        self.zone.would_apply(batch, derivation)
+        if self.indexer {
+            self.zone.would_apply(batch, Some(&self.lez))
+        } else {
+            self.zone.would_apply(batch, Some(&Head(self.head())))
+        }
     }
 
     /// A batch of ours handed to the SDK: into the view on the parent it was built on.
@@ -898,7 +962,6 @@ impl NodeState {
             slot: l1_slot.max(self.scan_cursor.map_or(0, |c| c.slot)),
             to_lez_block_id: statement
                 .map_or(FIRST_LEZ_BLOCK_ID.saturating_sub(1), |s| s.to_lez_block_id),
-            root: statement.map_or(*EMPTY_ROOT, |s| s.root),
         });
         self.trim_pending();
         outcome
@@ -961,7 +1024,6 @@ impl NodeState {
             self.scan_cursor = Some(FinalityScanCursor {
                 slot,
                 to_lez_block_id: FIRST_LEZ_BLOCK_ID.saturating_sub(1),
-                root: *EMPTY_ROOT,
             });
         }
     }
@@ -1007,6 +1069,17 @@ impl NodeState {
         });
         final_entries.chain(view).collect()
     }
+}
+
+/// The config PDAs of a tier's registries, base58, sorted: what a state file is checked against.
+fn sorted_registries(registry: &Registry) -> Vec<String> {
+    let mut registries: Vec<String> = registry
+        .mirrors()
+        .iter()
+        .map(|mirror: &Mirror| mirror.config_account().to_string())
+        .collect();
+    registries.sort_unstable();
+    registries
 }
 
 /// A Zone SDK checkpoint of the LEZ channel as JSON, reduced to its LIB and finalized config
@@ -1056,7 +1129,10 @@ mod test {
         channel::ReplayTree,
         lez::{
             RegistryMessage,
-            test_blocks::{REGISTRATION, config_account, initialize, tree_id},
+            test_blocks::{
+                REGISTRATION, config_account, initialize, mix_config_account, mix_initialize,
+                mix_register, mix_tree_id, of_mix, tree_id,
+            },
         },
     };
 
@@ -1102,7 +1178,7 @@ mod test {
     }
 
     fn open(dir: &Path, rebuild: bool, indexer: bool) -> Result<NodeState> {
-        NodeState::open(dir, REGISTRATION, config_account(), rebuild, indexer)
+        NodeState::open(dir, REGISTRATION, &[config_account()], rebuild, indexer)
     }
 
     #[test]
@@ -1115,7 +1191,7 @@ mod test {
         assert_eq!(state.pending_changes.len(), 1);
         let batch = state.next_batch(MAX).unwrap();
         assert_eq!((batch.from_lez_block_id, batch.to_lez_block_id), (1, 2));
-        assert_eq!(batch.changes.len(), 1);
+        assert_eq!(batch.changes().len(), 1);
         assert_eq!(
             state.record_publish(msg(1), MsgId::root(), &batch),
             PublishRecord::Extended
@@ -1153,7 +1229,7 @@ mod test {
         // A heartbeat carries the root on.
         state.apply_lez_adopted(&block(3, vec![])).unwrap();
         let heartbeat = state.next_batch(MAX).unwrap();
-        assert!(heartbeat.changes.is_empty());
+        assert!(heartbeat.changes().is_empty());
         state.record_publish(msg(2), msg(1), &heartbeat);
         assert_eq!(state.lineage().len(), 2);
         // Nothing LEZ contradicts; a batch stating another root at its block does not even
@@ -1162,7 +1238,7 @@ mod test {
         // case).
         assert!(state.contradicted().is_empty());
         let mut liar = heartbeat.clone();
-        liar.root_after = vec![9; 32];
+        liar.set_entry(vec![], vec![9; 32]);
         state.apply_lez_adopted(&block(4, vec![])).unwrap();
         liar.from_lez_block_id = 4;
         liar.to_lez_block_id = 4;
@@ -1292,18 +1368,13 @@ mod test {
         state
             .apply_lez_finalized(&block(1, vec![registered(1), registered(2)]))
             .unwrap();
-        let root_1 = state.head().root();
+        let root_1 = state.head().only().root();
         let changes: Vec<Change> = state
             .pending_changes
             .iter()
-            .map(|(_, c)| c.clone())
+            .map(|(_, c)| c.change.clone())
             .collect();
-        let honest = Batch {
-            from_lez_block_id: 1,
-            to_lez_block_id: 1,
-            changes: changes.clone(),
-            root_after: root_1.to_vec(),
-        };
+        let honest = Batch::of(1, 1, changes.clone(), root_1.to_vec());
         // Adopted on the channel: applied, the pending changes are the head's lead no more.
         state.apply_zone_extension(vec![ChannelEntry {
             msg: msg(1),
@@ -1315,12 +1386,7 @@ mod test {
         assert!(state.pending_changes.is_empty());
         // A batch for blocks the indexer has not read yet: it replays (a heartbeat keeps the
         // root), so only the derivation is missing; retryable, decided once LEZ is read.
-        let early = Batch {
-            from_lez_block_id: 2,
-            to_lez_block_id: 3,
-            changes: vec![],
-            root_after: root_1.to_vec(),
-        };
+        let early = Batch::of(2, 3, vec![], root_1.to_vec());
         state.apply_zone_extension(vec![ChannelEntry {
             msg: msg(2),
             parent: msg(1),
@@ -1352,18 +1418,13 @@ mod test {
         // The head statement stays at the last applied batch.
         assert_eq!(state.covered_to(), 1);
         // A conflict replaces the parked entry by an honest one for the same blocks.
-        let root_3 = state.head().root();
+        let root_3 = state.head().only().root();
         let changes_3: Vec<Change> = state
             .pending_changes
             .iter()
-            .map(|(_, c)| c.clone())
+            .map(|(_, c)| c.change.clone())
             .collect();
-        let honest_3 = Batch {
-            from_lez_block_id: 2,
-            to_lez_block_id: 3,
-            changes: changes_3,
-            root_after: root_3.to_vec(),
-        };
+        let honest_3 = Batch::of(2, 3, changes_3, root_3.to_vec());
         let dropped = state.apply_zone_conflict(vec![
             ChannelEntry {
                 msg: msg(1),
@@ -1428,10 +1489,13 @@ mod test {
         assert_eq!(state.pending_changes[0].0, 2);
         let next = state.next_batch(MAX).unwrap();
         assert_eq!((next.from_lez_block_id, next.to_lez_block_id), (2, 2));
-        assert_eq!(next.changes.len(), 1);
+        assert_eq!(next.changes().len(), 1);
         state.would_apply(&next).unwrap();
         // Its changes are the finalized block's: the leaf is the third commitment's.
-        assert_eq!(state.head().membership_at(0).map(|(id, _)| id[0]), Some(3));
+        assert_eq!(
+            state.head().only().membership_at(0).map(|(id, _)| id[0]),
+            Some(3)
+        );
     }
 
     #[test]
@@ -1443,7 +1507,7 @@ mod test {
             state.save().unwrap();
         }
         assert!(
-            NodeState::open(&dir, REGISTRATION, AccountId::new([9; 32]), false, false).is_err()
+            NodeState::open(&dir, REGISTRATION, &[AccountId::new([9; 32])], false, false).is_err()
         );
         assert!(open(&dir, false, false).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1471,7 +1535,7 @@ mod test {
             assert_eq!(dropped.len(), 1);
             assert_eq!(state.orphaned_count(), 1);
             assert!(state.in_flight().is_none());
-            assert!(state.next_batch(MAX).unwrap().changes.is_empty());
+            assert!(state.next_batch(MAX).unwrap().changes().is_empty());
             state.queue_republish(batch.clone());
             state.save().unwrap();
         }
@@ -1539,8 +1603,9 @@ mod test {
             ),
             (2, 2)
         );
-        assert_eq!(contradicted[0].stated, Statement::from(&batch).root);
-        assert_eq!(contradicted[0].derived, state.head().root());
+        assert_eq!(contradicted[0].tree_id, tree_id());
+        assert_eq!(contradicted[0].stated.to_vec(), batch.root_after());
+        assert_eq!(contradicted[0].derived, state.head().only().root());
         assert!(state.next_batch(MAX).is_none());
         // The next block: a batch from the replay's root cannot reach the tree's root.
         state
@@ -1560,15 +1625,23 @@ mod test {
             (correction.from_lez_block_id, correction.to_lez_block_id),
             (2, 3)
         );
-        let leaf = |index: u64| state.head().membership_at(index).unwrap().1.rate_commitment;
+        let leaf = |index: u64| {
+            state
+                .head()
+                .only()
+                .membership_at(index)
+                .unwrap()
+                .1
+                .rate_commitment
+        };
         assert_eq!(
-            correction.changes,
+            correction.changes(),
             vec![
                 Change::insert(1, leaf(1).to_vec()),
                 Change::insert(2, leaf(2).to_vec()),
             ]
         );
-        assert_eq!(correction.root_after, state.head().root().to_vec());
+        assert_eq!(correction.root_after(), state.head().only().root().to_vec());
         assert!(state.would_apply(&correction).is_ok());
         assert_eq!(
             state.record_publish(msg(3), msg(2), &correction),
@@ -1623,10 +1696,10 @@ mod test {
         // A new batch over the same span would carry no changes: it cannot replace them.
         let instead = state.next_batch(MAX).unwrap();
         assert_eq!((instead.from_lez_block_id, instead.to_lez_block_id), (1, 2));
-        assert!(instead.changes.is_empty());
+        assert!(instead.changes().is_empty());
         assert!(matches!(
             state.would_apply(&instead),
-            Err(BatchIngestError::HashMismatch { .. })
+            Err(BatchIngestError::DerivationMismatch { .. })
         ));
         // Published again in order, each on the one before.
         assert!(state.would_apply(&first).is_ok());
@@ -1709,7 +1782,7 @@ mod test {
         state.apply_lez_adopted(&block(3, vec![])).unwrap();
         let next = state.next_batch(MAX).unwrap();
         assert_eq!((next.from_lez_block_id, next.to_lez_block_id), (2, 3));
-        assert_eq!(next.changes.len(), 1);
+        assert_eq!(next.changes().len(), 1);
         assert!(state.would_apply(&next).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1806,12 +1879,7 @@ mod test {
                 state.apply_zone_finalized(entry(1, None, &first), 10),
                 Some(AcceptOutcome::Applied(_))
             ));
-            let heartbeat = Batch {
-                from_lez_block_id: 2,
-                to_lez_block_id: 3,
-                changes: vec![],
-                root_after: state.head().root().to_vec(),
-            };
+            let heartbeat = Batch::of(2, 3, vec![], state.head().only().root().to_vec());
             assert!(matches!(
                 state.apply_zone_finalized(entry(2, Some(1), &heartbeat), 20),
                 Some(AcceptOutcome::RetryableFailure(_))
@@ -1851,56 +1919,60 @@ mod test {
             state
                 .apply_lez_finalized(&block(2, vec![registered(2)]))
                 .unwrap();
-            let leaf_0 = state.head().membership_at(0).unwrap().1.rate_commitment;
-            let honest = Batch {
-                from_lez_block_id: 1,
-                to_lez_block_id: 1,
-                changes: vec![Change::insert(0, leaf_0.to_vec())],
-                root_after: state.head().root_at(1).unwrap().to_vec(),
-            };
+            let leaf_0 = state
+                .head()
+                .only()
+                .membership_at(0)
+                .unwrap()
+                .1
+                .rate_commitment;
+            let honest = Batch::of(
+                1,
+                1,
+                vec![Change::insert(0, leaf_0.to_vec())],
+                state.head().only().root_at(1).unwrap().to_vec(),
+            );
             assert!(matches!(
                 state.apply_zone_finalized(entry(1, None, &honest), 10),
                 Some(AcceptOutcome::Applied(_))
             ));
             // A batch stating another leaf 1 than LEZ gave: parked; the heartbeat after it too.
             let mut wrong_tree = ReplayTree::empty();
-            wrong_tree.apply(&honest.changes).unwrap();
-            wrong_tree.apply(&[Change::insert(1, vec![9; 32])]).unwrap();
-            let wrong = Batch {
-                from_lez_block_id: 2,
-                to_lez_block_id: 2,
-                changes: vec![Change::insert(1, vec![9; 32])],
-                root_after: wrong_tree.root().to_vec(),
-            };
+            wrong_tree.apply_changes(&honest.changes()).unwrap();
+            wrong_tree
+                .apply_changes(&[Change::insert(1, vec![9; 32])])
+                .unwrap();
+            let wrong = Batch::of(
+                2,
+                2,
+                vec![Change::insert(1, vec![9; 32])],
+                wrong_tree.root().to_vec(),
+            );
             assert!(matches!(
                 state.apply_zone_finalized(entry(2, Some(1), &wrong), 20),
                 Some(AcceptOutcome::Parked(
                     BatchIngestError::DerivationMismatch { .. }
                 ))
             ));
-            let heartbeat = Batch {
-                from_lez_block_id: 3,
-                to_lez_block_id: 3,
-                changes: vec![],
-                root_after: wrong_tree.root().to_vec(),
-            };
+            let heartbeat = Batch::of(3, 3, vec![], wrong_tree.root().to_vec());
             assert!(matches!(
                 state.apply_zone_finalized(entry(3, Some(2), &heartbeat), 30),
                 Some(AcceptOutcome::Parked(_))
             ));
             state.save().unwrap();
-            let truth = state.head().root();
-            let correction = Batch {
-                from_lez_block_id: 1,
-                to_lez_block_id: 2,
-                changes: state
+            let truth = state.head().only().root();
+            let correction = Batch::of(
+                1,
+                2,
+                state
                     .head()
+                    .only()
                     .leaves()
                     .iter()
                     .map(|(index, leaf)| Change::insert(*index, leaf.to_vec()))
                     .collect(),
-                root_after: truth.to_vec(),
-            };
+                truth.to_vec(),
+            );
             (truth, correction)
         };
         {
@@ -1911,7 +1983,10 @@ mod test {
                 ([2; 32], 20, 1)
             );
             assert_eq!(state.zone.final_statement().unwrap().to_lez_block_id, 1);
-            assert_eq!(crate::http::roots_of(&state, 5).len(), 1);
+            assert_eq!(
+                crate::http::roots_of(&state, state.head().only(), 5).len(),
+                1
+            );
             assert!(matches!(
                 state.apply_zone_finalized(entry(4, Some(3), &correction), 40),
                 Some(AcceptOutcome::Applied(_))
@@ -1922,9 +1997,9 @@ mod test {
         let state = open(&dir, false, true).unwrap();
         assert!(state.zone.stall().is_none());
         assert_eq!(state.zone.final_entries().len(), 4);
-        assert_eq!(state.zone.final_statement().unwrap().root, truth);
+        assert_eq!(state.zone.head_root(), truth);
         assert_eq!(state.zone.superseded(), HashSet::from([[1; 32]]));
-        let roots = crate::http::roots_of(&state, 5);
+        let roots = crate::http::roots_of(&state, state.head().only(), 5);
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].produced_by().msg_id, hex::encode([4; 32]));
         assert!(state.contradicted().is_empty());
@@ -1954,7 +2029,7 @@ mod test {
             state.set_checkpoint(json!({"lib": 7}));
             state.set_lez_checkpoint(json!({"lib": 7}));
             state.save().unwrap();
-            state.head().root()
+            state.head().only().root()
         };
         let mut state = open(&dir, true, false).unwrap();
         assert_eq!(state.head().lez_block_id, 0);
@@ -1976,7 +2051,7 @@ mod test {
             .apply_lez_adopted(&block(3, vec![registered(3)]))
             .unwrap();
         assert_eq!(state.pending_changes.len(), 1);
-        assert_eq!(state.head().root(), root_before);
+        assert_eq!(state.head().only().root(), root_before);
         let next = state.next_batch(MAX).unwrap();
         assert_eq!((next.from_lez_block_id, next.to_lez_block_id), (3, 3));
         assert!(state.would_apply(&next).is_ok());
@@ -2071,10 +2146,7 @@ mod test {
         state.seed_scan_cursor(100);
         state.seed_scan_cursor(200);
         let seeded = state.scan_cursor().unwrap();
-        assert_eq!(
-            (seeded.slot, seeded.to_lez_block_id, seeded.root),
-            (100, 0, *EMPTY_ROOT)
-        );
+        assert_eq!((seeded.slot, seeded.to_lez_block_id), (100, 0));
         state
             .apply_lez_adopted(&block(1, vec![registered(1)]))
             .unwrap();
@@ -2083,7 +2155,6 @@ mod test {
         state.apply_zone_finalized(entry(1, None, &first), 150);
         let moved = state.scan_cursor().unwrap();
         assert_eq!((moved.slot, moved.to_lez_block_id), (150, 1));
-        assert_eq!(moved.root, Statement::from(&first).root);
         assert_eq!(
             state.apply_zone_finalized(entry(1, None, &first), 150),
             Some(AcceptOutcome::AlreadyApplied)
@@ -2126,24 +2197,27 @@ mod test {
         state
             .apply_lez_adopted(&block(3, vec![registered(5)]))
             .unwrap();
-        let two_changes = Batch {
-            from_lez_block_id: 2,
-            to_lez_block_id: 3,
-            changes: vec![
+        let two_changes = Batch::of(
+            2,
+            3,
+            vec![
                 Change::insert(1, vec![0; 32]),
                 Change::insert(2, vec![0; 32]),
             ],
-            root_after: vec![0; 32],
-        }
+            vec![0; 32],
+        )
         .encoded_len();
         let cut = state.next_batch(two_changes).unwrap();
         assert_eq!((cut.from_lez_block_id, cut.to_lez_block_id), (2, 2));
-        assert_eq!(cut.changes.len(), 3);
-        assert_eq!(cut.root_after, state.head().root_at(2).unwrap().to_vec());
+        assert_eq!(cut.changes().len(), 3);
+        assert_eq!(
+            cut.root_after(),
+            state.head().only().root_at(2).unwrap().to_vec()
+        );
         assert!(state.would_apply(&cut).is_ok());
         let whole = state.next_batch(MAX).unwrap();
         assert_eq!((whole.from_lez_block_id, whole.to_lez_block_id), (2, 3));
-        assert_eq!(whole.changes.len(), 4);
+        assert_eq!(whole.changes().len(), 4);
         assert!(state.would_apply(&whole).is_ok());
     }
 
@@ -2173,6 +2247,347 @@ mod test {
         raw.as_object_mut().unwrap().remove("tree_depth");
         fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
         assert!(open(&dir, false, false).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    /// A `Register` of commitment `n` in the tests' second registry.
+    fn mix_registered(n: u8) -> RegistryMessage {
+        of_mix(mix_register(n))
+    }
+
+    /// Block 1 of a Zone of two registries: both `Initialize`, then `messages`.
+    fn first_of_two(messages: Vec<RegistryMessage>) -> Block {
+        let mut all = vec![of_mix(mix_initialize())];
+        all.extend(messages);
+        block(1, all)
+    }
+
+    /// A throwaway state of the tests' two registries.
+    fn two(indexer: bool) -> NodeState {
+        NodeState::open_temporary_of(&[config_account(), mix_config_account()], indexer).unwrap()
+    }
+
+    fn root_of(state: &NodeState, config: AccountId) -> [u8; 32] {
+        state.head().mirror(&config).unwrap().root()
+    }
+
+    /// One batch carries the changes of every registry: one entry per tree changed, in tree
+    /// order, each with its own root; a registry nothing happened to has no entry; a
+    /// heartbeat has none at all.
+    #[test]
+    fn test_one_batch_carries_the_changes_of_every_registry() {
+        let mut state = two(false);
+        state
+            .apply_lez_adopted(&first_of_two(vec![registered(1), mix_registered(7)]))
+            .unwrap();
+        state
+            .apply_lez_adopted(&block(2, vec![mix_registered(8)]))
+            .unwrap();
+        assert_eq!(state.pending_changes.len(), 3);
+        let batch = state.next_batch(MAX).unwrap();
+        assert_eq!((batch.from_lez_block_id, batch.to_lez_block_id), (1, 2));
+        let mut in_order = vec![tree_id(), mix_tree_id()];
+        in_order.sort_unstable();
+        assert_eq!(
+            batch
+                .entries
+                .iter()
+                .map(|entry| entry.tree().unwrap())
+                .collect::<Vec<_>>(),
+            in_order
+        );
+        let relay = batch.entry(&tree_id()).unwrap();
+        let mix = batch.entry(&mix_tree_id()).unwrap();
+        assert_eq!((relay.changes.len(), mix.changes.len()), (1, 2));
+        assert_eq!((relay.tree_number, mix.tree_number), (0, 0));
+        assert_eq!(relay.root().unwrap(), root_of(&state, config_account()));
+        assert_eq!(mix.root().unwrap(), root_of(&state, mix_config_account()));
+        assert_eq!(state.would_apply(&batch), Ok(()));
+        assert_eq!(
+            state.record_publish(msg(1), MsgId::root(), &batch),
+            PublishRecord::Extended
+        );
+        assert!(state.pending_changes.is_empty());
+        assert_eq!(state.covered_to(), 2);
+        // Block 3 changes the first registry alone: one entry, the other tree untouched.
+        state
+            .apply_lez_adopted(&block(3, vec![registered(2)]))
+            .unwrap();
+        let next = state.next_batch(MAX).unwrap();
+        assert_eq!(next.entries.len(), 1);
+        assert!(next.entry(&mix_tree_id()).is_none());
+        assert_eq!(state.would_apply(&next), Ok(()));
+        assert_eq!(
+            state.record_publish(msg(2), msg(1), &next),
+            PublishRecord::Extended
+        );
+        assert_eq!(
+            state.zone.head_state().roots(),
+            state.head().roots_at(3).unwrap()
+        );
+        // Block 4 changes nothing: a heartbeat names no tree.
+        state.apply_lez_adopted(&block(4, vec![])).unwrap();
+        let heartbeat = state.next_batch(MAX).unwrap();
+        assert!(heartbeat.entries.is_empty());
+        assert_eq!(state.would_apply(&heartbeat), Ok(()));
+        assert_eq!(
+            state.record_publish(msg(3), msg(2), &heartbeat),
+            PublishRecord::Extended
+        );
+        assert!(state.contradicted().is_empty());
+        assert!(state.correction_batch().is_none());
+        assert_eq!(state.next_batch(MAX), None);
+    }
+
+    /// A batch cut to the inscription bound stops at a whole LEZ block and states every tree
+    /// at that block; the next batch carries the rest.
+    #[test]
+    fn test_a_batch_cut_to_the_bound_states_every_tree_at_its_last_block() {
+        let mut state = two(false);
+        state
+            .apply_lez_adopted(&first_of_two(vec![registered(1), mix_registered(7)]))
+            .unwrap();
+        state
+            .apply_lez_adopted(&block(2, vec![registered(2), mix_registered(8)]))
+            .unwrap();
+        let whole = state.next_batch(MAX).unwrap();
+        assert_eq!((whole.from_lez_block_id, whole.to_lez_block_id), (1, 2));
+        assert_eq!(whole.change_count(), 4);
+        let cut = state.next_batch(whole.encoded_len() - 1).unwrap();
+        assert_eq!((cut.from_lez_block_id, cut.to_lez_block_id), (1, 1));
+        assert_eq!(cut.change_count(), 2);
+        for (tree, config) in [
+            (tree_id(), config_account()),
+            (mix_tree_id(), mix_config_account()),
+        ] {
+            let at_1 = state.head().mirror(&config).unwrap().root_at(1).unwrap();
+            assert_eq!(cut.entry(&tree).unwrap().root().unwrap(), at_1);
+            assert_ne!(at_1, root_of(&state, config));
+        }
+        assert_eq!(state.would_apply(&cut), Ok(()));
+        state.record_publish(msg(1), MsgId::root(), &cut);
+        let rest = state.next_batch(MAX).unwrap();
+        assert_eq!((rest.from_lez_block_id, rest.to_lez_block_id), (2, 2));
+        assert_eq!(rest.change_count(), 2);
+        assert_eq!(state.would_apply(&rest), Ok(()));
+        state.record_publish(msg(2), msg(1), &rest);
+        assert_eq!(
+            state.zone.head_state().roots(),
+            state.head().roots_at(2).unwrap()
+        );
+        // A bound smaller than one block's changes still takes that block whole.
+        let mut tight = two(false);
+        tight
+            .apply_lez_adopted(&first_of_two(vec![registered(1), mix_registered(7)]))
+            .unwrap();
+        tight
+            .apply_lez_adopted(&block(2, vec![registered(2)]))
+            .unwrap();
+        let first = tight.next_batch(1).unwrap();
+        assert_eq!((first.to_lez_block_id, first.change_count()), (1, 2));
+    }
+
+    /// A batch names only the trees it changes, so its replay alone cannot tell one that
+    /// leaves a registry's change out: the sequencer checks its own batch against its mirrors
+    /// before publishing, and refuses it.
+    #[test]
+    fn test_the_sequencer_does_not_publish_a_batch_that_leaves_a_registry_out() {
+        let mut state = two(false);
+        state
+            .apply_lez_adopted(&first_of_two(vec![registered(1), mix_registered(7)]))
+            .unwrap();
+        let honest = state.next_batch(MAX).unwrap();
+        assert_eq!(state.would_apply(&honest), Ok(()));
+        let mut partial = honest.clone();
+        partial
+            .entries
+            .retain(|entry| entry.tree() != Some(mix_tree_id()));
+        assert!(matches!(
+            state.would_apply(&partial),
+            Err(BatchIngestError::DerivationMismatch { tree_id, .. })
+                if tree_id == hex::encode(mix_tree_id())
+        ));
+        // Nor one that names a tree the Zone does not carry.
+        let mut foreign = honest.clone();
+        foreign.entries.push(TreeEntry {
+            tree_id: vec![0xFF; 32],
+            tree_number: FIRST_TREE_NUMBER,
+            changes: vec![],
+            root_after: EMPTY_ROOT.to_vec(),
+        });
+        assert!(matches!(
+            state.would_apply(&foreign),
+            Err(BatchIngestError::DerivationMismatch { tree_id, .. })
+                if tree_id == "ff".repeat(32)
+        ));
+        // Nor one that ends past the adopted LEZ blocks.
+        let mut ahead = honest;
+        ahead.to_lez_block_id = 5;
+        assert!(matches!(
+            state.would_apply(&ahead),
+            Err(BatchIngestError::LezNotRead { to: 5 })
+        ));
+    }
+
+    /// A batch on the channel that leaves a registry's change out: the sequencer sees the
+    /// contradiction on that tree and corrects it from the batch's first block; an indexer
+    /// parks the batch and applies the correction on its frozen statement.
+    #[test]
+    fn test_a_batch_that_leaves_a_registry_out_is_contradicted_parked_and_corrected() {
+        let first = first_of_two(vec![registered(1), mix_registered(7)]);
+        let mut state = two(false);
+        state.apply_lez_adopted(&first).unwrap();
+        let honest = state.next_batch(MAX).unwrap();
+        let mut partial = honest.clone();
+        partial
+            .entries
+            .retain(|entry| entry.tree() != Some(mix_tree_id()));
+        // Another holder of the key published it: it reaches the view from the channel.
+        state.apply_zone_extension(vec![entry(1, None, &partial)]);
+        assert_eq!(state.covered_to(), 1);
+        let contradicted = state.contradicted();
+        assert_eq!(contradicted.len(), 1);
+        assert_eq!(
+            (
+                contradicted[0].msg,
+                contradicted[0].tree_id,
+                contradicted[0].stated,
+                contradicted[0].derived
+            ),
+            (
+                [1; 32],
+                mix_tree_id(),
+                *EMPTY_ROOT,
+                root_of(&state, mix_config_account())
+            )
+        );
+        // The correction starts at the first block, on no tree: it restates both.
+        let correction = state.correction_batch().unwrap();
+        assert_eq!(correction, honest);
+        assert_eq!(state.would_apply(&correction), Ok(()));
+        assert_eq!(
+            state.record_publish(msg(2), msg(1), &correction),
+            PublishRecord::Extended
+        );
+        assert!(state.contradicted().is_empty());
+        assert!(state.correction_batch().is_none());
+        assert_eq!(state.zone.superseded(), HashSet::from([[1; 32]]));
+        assert_eq!(
+            state.zone.head_state().roots(),
+            state.head().roots_at(1).unwrap()
+        );
+        // The indexer, on finalized LEZ: the partial batch parks on the tree it left out.
+        let mut indexer = two(true);
+        indexer.apply_lez_finalized(&first).unwrap();
+        assert!(matches!(
+            indexer.apply_zone_finalized(entry(1, None, &partial), 10),
+            Some(AcceptOutcome::Parked(BatchIngestError::DerivationMismatch { tree_id, .. }))
+                if tree_id == hex::encode(mix_tree_id())
+        ));
+        assert!(indexer.zone.stall().is_some());
+        assert!(indexer.zone.head_state().roots().is_empty());
+        assert!(matches!(
+            indexer.apply_zone_finalized(entry(2, Some(1), &correction), 20),
+            Some(AcceptOutcome::Applied(entries)) if entries.len() == 2
+        ));
+        assert!(indexer.zone.stall().is_none());
+        assert_eq!(
+            indexer.zone.head_state().roots(),
+            indexer.head().roots_at(1).unwrap()
+        );
+    }
+
+    /// A correction after a wrong batch on one registry restates that tree and leaves the
+    /// other out: its changes are those since the state the channel stands by.
+    #[test]
+    fn test_a_correction_names_only_the_trees_that_differ() {
+        let mut state = two(false);
+        state
+            .apply_lez_adopted(&first_of_two(vec![registered(1), mix_registered(7)]))
+            .unwrap();
+        let first = state.next_batch(MAX).unwrap();
+        state.record_publish(msg(1), MsgId::root(), &first);
+        // LEZ block 2 registers in the mix registry; the batch on the channel states another
+        // leaf there.
+        state
+            .apply_lez_adopted(&block(2, vec![mix_registered(8)]))
+            .unwrap();
+        let honest = state.next_batch(MAX).unwrap();
+        let mut trees = state.zone.head_state().clone();
+        let wrong_changes = vec![Change::insert(1, vec![9; 32])];
+        trees.apply(&mix_tree_id(), &wrong_changes).unwrap();
+        let wrong = Batch {
+            from_lez_block_id: 2,
+            to_lez_block_id: 2,
+            entries: vec![TreeEntry {
+                tree_id: mix_tree_id().to_vec(),
+                tree_number: FIRST_TREE_NUMBER,
+                changes: wrong_changes,
+                root_after: trees.root_of(&mix_tree_id()).to_vec(),
+            }],
+        };
+        state.apply_zone_extension(vec![entry(2, Some(1), &wrong)]);
+        let contradicted = state.contradicted();
+        assert_eq!(contradicted.len(), 1);
+        assert_eq!(contradicted[0].tree_id, mix_tree_id());
+        let correction = state.correction_batch().unwrap();
+        assert_eq!(correction, honest);
+        assert_eq!(correction.entries.len(), 1);
+        assert!(correction.entry(&tree_id()).is_none());
+        assert_eq!(
+            state.record_publish(msg(3), msg(2), &correction),
+            PublishRecord::Extended
+        );
+        assert_eq!(
+            state.zone.head_state().roots(),
+            state.head().roots_at(2).unwrap()
+        );
+        assert_eq!(state.zone.superseded(), HashSet::from([[2; 32]]));
+    }
+
+    /// The state files are of one set of registries: the pending changes come back with their
+    /// trees whatever order the set is given in, and another set is refused by `zone.json` as
+    /// by `registry.json`.
+    #[test]
+    fn test_the_state_files_are_of_one_set_of_registries() {
+        let dir = dir("two-registries");
+        let both = [config_account(), mix_config_account()];
+        {
+            let mut state = NodeState::open(&dir, REGISTRATION, &both, false, false).unwrap();
+            state
+                .apply_lez_finalized(&first_of_two(vec![registered(1), mix_registered(7)]))
+                .unwrap();
+            assert_eq!(state.pending_changes.len(), 2);
+            state.save().unwrap();
+        }
+        let raw: Value = serde_json::from_slice(&file(&dir, ZONE_FILE)).unwrap();
+        assert_eq!(raw["registries"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            raw["pending_changes"][1]["tree"],
+            json!(hex::encode(mix_tree_id()))
+        );
+        {
+            let state =
+                NodeState::open(&dir, REGISTRATION, &[both[1], both[0]], false, false).unwrap();
+            assert_eq!(
+                state
+                    .pending_changes
+                    .iter()
+                    .map(|(block, change)| (*block, change.tree_id))
+                    .collect::<Vec<_>>(),
+                vec![(1, tree_id()), (1, mix_tree_id())]
+            );
+            assert_eq!(state.next_batch(MAX).unwrap().entries.len(), 2);
+        }
+        assert!(NodeState::open(&dir, REGISTRATION, &[config_account()], false, false).is_err());
+        // Without the mirrors' file, `zone.json` alone still refuses another set.
+        fs::remove_file(dir.join(REGISTRY_FILE)).unwrap();
+        let refused = NodeState::open(&dir, REGISTRATION, &[config_account()], false, false);
+        assert!(
+            refused
+                .err()
+                .is_some_and(|e| e.to_string().contains(ZONE_FILE))
+        );
+        assert!(NodeState::open(&dir, REGISTRATION, &both, false, false).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

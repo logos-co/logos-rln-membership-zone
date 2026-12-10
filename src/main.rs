@@ -55,16 +55,17 @@ use crate::{
         check_channel_on_chain, checkpoint_at_lib, lez_checkpoint_at, now_unix,
         on_blocks_processed, on_tick, reconcile_finality, wait_for_following, watch_l1,
     },
-    registry::{RegistryId, parse_32, short},
+    registry::{Mirror, RegistryId, parse_32, short},
     state::NodeState,
 };
 
 /// The registration program on the testnet LEZ (deployment `testnet-v04-2`): its account id,
 /// base58.
 const DEFAULT_REGISTRATION_PROGRAM: &str = "8Yfj5KAZDD9N8Q1rd4wguencJfuKbtNNBWndvJSLFgCc";
-/// The `relay` registry of that deployment: `logos:<reference>:<config PDA hex>`.
-const DEFAULT_REGISTRY_ID: &str =
-    "logos:testnet:b6dce6eab0e4ead882f588a25770c29f4c8d1887568efc80f5b1fc76e662660a";
+/// The registries of that deployment, `relay` then `mix`, each `logos:<reference>:<config PDA
+/// hex>`: the testnet Zone channel carries both.
+const DEFAULT_REGISTRY_ID: &str = "logos:testnet:b6dce6eab0e4ead882f588a25770c29f4c8d1887568efc80f5b1fc76e662660a,\
+     logos:testnet:c8a324073119e850d05f91d6fe1b611b03c60e302e504a641ed5d28ee43f27b8";
 /// The LEZ channel on Bedrock (one inscription per LEZ block) on the testnet 0.4.
 const LEZ_CHANNEL_ID_HEX: &str = "0404040404040404040404040404040404040404040404040404040404040404";
 
@@ -106,7 +107,7 @@ struct Args {
     /// Name of the zone channel: its id is `sha256(name)`.
     #[arg(
         long,
-        default_value = "rln-membership-zone:testnet:v0.4-2",
+        default_value = "rln-membership-zone:testnet:v0.4-3",
         env = "ZONE_CHANNEL_NAME"
     )]
     zone_channel_name: String,
@@ -124,9 +125,15 @@ struct Args {
     /// The registration program's account id (base58, as LEZ prints it).
     #[arg(long, default_value = DEFAULT_REGISTRATION_PROGRAM, env = "REGISTRATION_PROGRAM")]
     registration_program: String,
-    /// The registry mirrored: `logos:<reference>:<64 hex of its config PDA>`.
-    #[arg(long, default_value = DEFAULT_REGISTRY_ID, env = "REGISTRY_ID")]
-    registry_id: String,
+    /// The registries the Zone channel carries, `logos:<reference>:<64 hex of its config PDA>`
+    /// each, separated by commas: every node of the channel is given the same set.
+    #[arg(
+        long,
+        default_value = DEFAULT_REGISTRY_ID,
+        env = "REGISTRY_ID",
+        value_delimiter = ','
+    )]
+    registry_id: Vec<String>,
     /// Drop the mirrored registry and read it again from the LEZ channel, keeping the zone
     /// channel state and its Zone SDK checkpoint: after a decoder change.
     #[arg(long, env = "REBUILD_TREE")]
@@ -224,18 +231,18 @@ async fn main() -> Result<()> {
     fs::create_dir_all(&args.data_dir)?;
     let indexer = args.mode == Mode::Indexer;
 
-    // The registry mirrored: the program and the config PDA named on the command line.
+    // The registries mirrored: the program and the config PDAs named on the command line.
     let registration = AccountId::from_str(args.registration_program.trim())
         .map_err(|e| anyhow!("REGISTRATION_PROGRAM is not a base58 account id: {e}"))?;
-    let registry_id = RegistryId::parse(&args.registry_id)?;
-    let config = registry_id.config();
+    let registry_ids = RegistryId::parse_set(&args.registry_id)?;
+    let configs: Vec<AccountId> = registry_ids.iter().map(RegistryId::config).collect();
     let lez_channel_id = ChannelId::from(parse_32(&args.lez_channel_id, "LEZ_CHANNEL_ID")?);
 
     // The state under the data dir, with the zone channel and both checkpoints.
     let state: Shared = Arc::new(RwLock::new(NodeState::open(
         &args.data_dir,
         registration,
-        config,
+        &configs,
         args.rebuild_tree,
         indexer,
     )?));
@@ -262,7 +269,7 @@ async fn main() -> Result<()> {
     // HTTP API, the same in both modes.
     let app = AppState {
         state: state.clone(),
-        registry_id: registry_id.canonical(),
+        registries: registry_ids.clone(),
         registration_program: registration.to_string(),
         zone_channel_id: hex::encode(channel_id.as_ref()),
         lez_channel_id: hex::encode(lez_channel_id.as_ref()),
@@ -422,13 +429,21 @@ async fn main() -> Result<()> {
             )
         );
         info!(
-            "registry: {} on program {registration}, tree_id {}, depth {MEMBERSHIP_TREE_DEPTH}",
-            registry_id.canonical(),
-            state
-                .head()
-                .tree_id()
-                .map_or("not read yet".into(), hex::encode)
+            "program: {registration}, {} registr{} on this channel, depth {MEMBERSHIP_TREE_DEPTH}",
+            registry_ids.len(),
+            if registry_ids.len() == 1 { "y" } else { "ies" }
         );
+        for registry_id in &registry_ids {
+            info!(
+                "registry: {}, tree_id {}",
+                registry_id.canonical(),
+                state
+                    .head()
+                    .mirror(&registry_id.config())
+                    .and_then(Mirror::tree_id)
+                    .map_or("not read yet".into(), hex::encode)
+            );
+        }
         info!(
             "lez: channel {} on Bedrock through the Zone SDK (adopted blocks at the head, \
              finalized ones decided on); final tier at LEZ block {}, head at {}",
@@ -536,7 +551,7 @@ async fn main() -> Result<()> {
                             &state,
                             lez_channel_id,
                             &registration,
-                            &config,
+                            &configs,
                             &checkpoint,
                             &channel_update,
                             &finalized,

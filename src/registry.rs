@@ -1,10 +1,11 @@
-//! The registry as the zone mirrors it (RFC "Derivation Rules"): one `tree_id` of the
-//! registration program, its `ConfigState` as the program keeps it, its memberships and the
-//! depth-20 membership tree (`rln_layouts::MEMBERSHIP_TREE_DEPTH`, the leaf
-//! `poseidon(id_commitment, rate_limit)` at the index the program's `next_index` gave it). The
-//! Zone sequencer mirrors it; so does every Zone indexer, which is why they hold the same roots.
-//! The tree is in memory and is persisted with the rest of the mirror in `registry.json`, written
-//! when it changed, so a restart reads it back and continues.
+//! The registries as the zone mirrors them (RFC "Derivation Rules"). A `Mirror` is one registry:
+//! one `tree_id` of the registration program, its `ConfigState` as the program keeps it, its
+//! memberships and the depth-20 membership tree (`rln_layouts::MEMBERSHIP_TREE_DEPTH`, the leaf
+//! `poseidon(id_commitment, rate_limit)` at the index the program's `next_index` gave it). A
+//! `Registry` is the set a Zone channel carries, one mirror each, all at the same LEZ block. The
+//! Zone sequencer mirrors them; so does every Zone indexer, which is why they hold the same
+//! roots. The trees are in memory and are persisted with the rest of the mirrors in one
+//! `registry.json`, written when it changed, so a restart reads it back and continues.
 //!
 //! Rules, per LEZ block, over the registry's messages of its successful transactions:
 //! - `Initialize` sets the `ConfigState` (counters and `next_index` at zero); a second one is an
@@ -51,7 +52,7 @@ use tracing::{error, warn};
 use zerokit_utils::merkle_tree::{OptimalMerkleConfig, OptimalMerkleTree, ZerokitMerkleTree};
 
 use crate::{
-    batch::Change,
+    batch::{Change, TreeChange},
     lez::{Block, RegistryMessage},
 };
 
@@ -170,6 +171,28 @@ impl RegistryId {
         })
     }
 
+    /// The registries a Zone channel carries, as `REGISTRY_ID` names them: one or more ids
+    /// (blank ones are skipped), no registry twice. The order given is kept; it changes
+    /// nothing a node derives.
+    pub fn parse_set<S: AsRef<str>>(texts: &[S]) -> Result<Vec<Self>> {
+        let mut set: Vec<Self> = vec![];
+        for text in texts
+            .iter()
+            .map(|t| t.as_ref().trim())
+            .filter(|t| !t.is_empty())
+        {
+            let id = Self::parse(text)?;
+            if set.iter().any(|held| held.config == id.config) {
+                bail!("REGISTRY_ID names the registry {} twice", id.canonical());
+            }
+            set.push(id);
+        }
+        if set.is_empty() {
+            bail!("REGISTRY_ID names no registry");
+        }
+        Ok(set)
+    }
+
     /// The config PDA of the registry.
     pub fn config(&self) -> AccountId {
         self.config
@@ -279,19 +302,13 @@ pub struct Counts {
     pub clock_regressions: u64,
 }
 
-/// The mirror's state as `registry.json` keeps it: the registry, where it is, its config, every
-/// membership, the leaves, the root after every block that changed the tree. Small (bytes per
-/// membership and per block that changed the tree), rewritten when a block was applied.
+/// One registry's mirror as `registry.json` keeps it: the registry, where it is, its config,
+/// every membership, the leaves, the root after every block that changed the tree. Small (bytes
+/// per membership and per block that changed the tree).
 #[derive(Debug, Serialize, Deserialize)]
-struct RegistryState {
-    /// The registration program, base58.
-    registration: String,
+struct MirrorState {
     /// The config PDA, base58.
     config_account: String,
-    /// Depth of the Merkle tree whose leaves and roots this file holds; a mismatch (or a legacy
-    /// file without one) is refused on start.
-    #[serde(default)]
-    tree_depth: Option<usize>,
     /// The `ConfigState`, borsh in hex; `None` until the `Initialize` was read.
     config: Option<String>,
     lez_block_id: u64,
@@ -308,13 +325,30 @@ struct RegistryState {
     roots_by_block: BTreeMap<String, String>,
 }
 
-/// The mirror's state file under a data dir.
+/// The mirrors' state as `registry.json` keeps it: every registry of the Zone in one file,
+/// written whole when a block was applied, so the mirrors are never at different LEZ blocks.
+#[derive(Debug, Serialize, Deserialize)]
+struct RegistryState {
+    /// The registration program, base58.
+    registration: String,
+    /// Depth of the Merkle trees whose leaves and roots this file holds; a mismatch (or a
+    /// legacy file without one) is refused on start.
+    #[serde(default)]
+    tree_depth: Option<usize>,
+    /// What is counted per LEZ block, whatever registry it is about.
+    #[serde(default)]
+    counts: Counts,
+    /// One mirror per registry of the Zone.
+    #[serde(default)]
+    registries: Vec<MirrorState>,
+}
+
+/// The mirrors' state file under a data dir.
 pub const REGISTRY_FILE: &str = "registry.json";
 
-/// The registry as one tier mirrors it.
+/// One registry as one tier mirrors it.
 #[derive(Clone)]
-pub struct Registry {
-    registration: AccountId,
+pub struct Mirror {
     config_account: AccountId,
     /// The program's config, from its `Initialize`; counters and `next_index` kept in step with
     /// the program.
@@ -332,17 +366,12 @@ pub struct Registry {
     /// The root after every LEZ block that changed the tree: what the tree was at any block
     /// (`root_at`), to check a batch's root against.
     roots_by_block: BTreeMap<u64, [u8; 32]>,
-    /// `registry.json`; `None` for a mirror that persists nothing (the head, tests).
-    state_path: Option<PathBuf>,
-    /// The bytes `persist` wrote last, so an unchanged state is not written again.
-    written: Vec<u8>,
 }
 
-impl Registry {
+impl Mirror {
     /// A fresh mirror of the registry whose config PDA is `config_account`, in memory.
-    pub fn new(registration: AccountId, config_account: AccountId) -> Self {
+    pub fn new(config_account: AccountId) -> Self {
         Self {
-            registration,
             config_account,
             config: None,
             tree: empty_tree(),
@@ -352,56 +381,11 @@ impl Registry {
             last_block_hash: None,
             lez_timestamp_ms: 0,
             roots_by_block: BTreeMap::new(),
-            state_path: None,
-            written: vec![],
         }
     }
 
-    /// Open the mirror's state `data_dir/registry.json` (fresh when missing). A file of another
-    /// registry is refused.
-    pub fn open(
-        data_dir: &Path,
-        registration: AccountId,
-        config_account: AccountId,
-    ) -> Result<Self> {
-        let state_path = data_dir.join(REGISTRY_FILE);
-        let mut registry = Self::new(registration, config_account);
-        if state_path.exists() {
-            let bytes =
-                fs::read(&state_path).with_context(|| format!("read {}", state_path.display()))?;
-            registry.restore(&bytes, &state_path)?;
-            registry.written = bytes;
-        }
-        registry.state_path = Some(state_path);
-        Ok(registry)
-    }
-
-    /// The state `persist` wrote, read back.
-    fn restore(&mut self, bytes: &[u8], path: &Path) -> Result<()> {
-        let state: RegistryState =
-            serde_json::from_slice(bytes).with_context(|| format!("{}", path.display()))?;
-        if state.config_account != self.config_account.to_string()
-            || state.registration != self.registration.to_string()
-        {
-            bail!(
-                "{} mirrors registry {} of program {}, not {} of {}",
-                path.display(),
-                state.config_account,
-                state.registration,
-                self.config_account,
-                self.registration
-            );
-        }
-        if state.tree_depth != Some(MEMBERSHIP_TREE_DEPTH) {
-            bail!(
-                "{} holds a tree of depth {} (expected {MEMBERSHIP_TREE_DEPTH}): start once with \
-                 REBUILD_TREE=true, or use a fresh DATA_DIR",
-                path.display(),
-                state
-                    .tree_depth
-                    .map_or_else(|| "unknown (legacy)".into(), |d| d.to_string())
-            );
-        }
+    /// The state `state` holds, read back into a fresh mirror.
+    fn restore(&mut self, state: MirrorState) -> Result<()> {
         self.config = state
             .config
             .as_deref()
@@ -437,16 +421,10 @@ impl Registry {
         Ok(())
     }
 
-    /// Write the mirror's state to its file, when it changed since the last write. A mirror
-    /// without a file writes nothing.
-    pub fn persist(&mut self) -> Result<()> {
-        let Some(path) = &self.state_path else {
-            return Ok(());
-        };
-        let state = RegistryState {
-            registration: self.registration.to_string(),
+    /// The mirror's state as `registry.json` keeps it.
+    fn state(&self) -> MirrorState {
+        MirrorState {
             config_account: self.config_account.to_string(),
-            tree_depth: Some(MEMBERSHIP_TREE_DEPTH),
             config: self
                 .config
                 .as_ref()
@@ -470,13 +448,7 @@ impl Registry {
                 .iter()
                 .map(|(block_id, root)| (block_id.to_string(), hex::encode(root)))
                 .collect(),
-        };
-        let bytes = serde_json::to_vec(&state)?;
-        if bytes != self.written {
-            write_atomic(path, &bytes)?;
-            self.written = bytes;
         }
-        Ok(())
     }
 
     pub fn config_account(&self) -> AccountId {
@@ -591,28 +563,18 @@ impl Registry {
         error!("LEZ block {block_id} tx {tx_hash}: {what}; skipped");
     }
 
-    /// Apply the derivation rules to the registry's messages of one LEZ block and return the
-    /// changes, in order.
+    /// Apply the derivation rules to this registry's messages of one LEZ block (the block's
+    /// messages of the Zone's other registries are theirs) and return the changes, in order.
     pub fn apply_block(&mut self, block: &Block) -> Result<Vec<Change>> {
         let mut changes = vec![];
         let block_id = block.block_id();
-        self.counts.inconsistencies += block.inconsistencies;
-        self.counts.reverted += block.reverted;
-        // The registry takes the LEZ clock as given (RFC "Assumptions"): a block dated before
-        // the previous one is applied like any other, and counted.
-        if block.timestamp_ms() < self.lez_timestamp_ms {
-            self.counts.clock_regressions += 1;
-            warn!(
-                "LEZ block {block_id}: timestamp {} is before the previous block's {}",
-                block.timestamp_ms(),
-                self.lez_timestamp_ms
-            );
-        }
+        let own = self.config_account;
         for RegistryMessage {
             tx_hash,
             to,
             message,
-        } in &block.messages
+            ..
+        } in block.messages.iter().filter(|m| m.registry == own)
         {
             match message {
                 Message::Initialize {
@@ -948,6 +910,221 @@ impl Registry {
     }
 }
 
+/// The registries of the Zone as one tier mirrors them: one `Mirror` per registry, all at the
+/// same LEZ block, persisted together in `registry.json`.
+#[derive(Clone)]
+pub struct Registry {
+    registration: AccountId,
+    /// One per registry, in the order configured; never empty.
+    mirrors: Vec<Mirror>,
+    /// What is counted per LEZ block whatever registry it is about: the decoder's
+    /// inconsistencies, the reverted transactions, the clock regressions.
+    pub counts: Counts,
+    /// Last LEZ `block_id` applied.
+    pub lez_block_id: u64,
+    /// `timestamp_ms` of the last LEZ block applied: the clock the trees are at.
+    pub lez_timestamp_ms: u64,
+    /// `registry.json`; `None` for a tier that persists nothing (the head, tests).
+    state_path: Option<PathBuf>,
+    /// The bytes `persist` wrote last, so an unchanged state is not written again.
+    written: Vec<u8>,
+}
+
+impl Registry {
+    /// Fresh mirrors of the registries whose config PDAs are `configs`, in memory.
+    pub fn new(registration: AccountId, configs: &[AccountId]) -> Self {
+        assert!(!configs.is_empty(), "a Zone carries at least one registry");
+        Self {
+            registration,
+            mirrors: configs.iter().map(|config| Mirror::new(*config)).collect(),
+            counts: Counts::default(),
+            lez_block_id: 0,
+            lez_timestamp_ms: 0,
+            state_path: None,
+            written: vec![],
+        }
+    }
+
+    /// Open the mirrors' state `data_dir/registry.json` (fresh when missing). A file of another
+    /// program or of another set of registries is refused.
+    pub fn open(data_dir: &Path, registration: AccountId, configs: &[AccountId]) -> Result<Self> {
+        let state_path = data_dir.join(REGISTRY_FILE);
+        let mut registry = Self::new(registration, configs);
+        if state_path.exists() {
+            let bytes =
+                fs::read(&state_path).with_context(|| format!("read {}", state_path.display()))?;
+            registry.restore(&bytes, &state_path)?;
+            registry.written = bytes;
+        }
+        registry.state_path = Some(state_path);
+        Ok(registry)
+    }
+
+    /// The state `persist` wrote, read back.
+    fn restore(&mut self, bytes: &[u8], path: &Path) -> Result<()> {
+        let state: RegistryState =
+            serde_json::from_slice(bytes).with_context(|| format!("{}", path.display()))?;
+        let mut stored: Vec<&str> = state
+            .registries
+            .iter()
+            .map(|mirror| mirror.config_account.as_str())
+            .collect();
+        stored.sort_unstable();
+        let mut configured: Vec<String> = self
+            .mirrors
+            .iter()
+            .map(|mirror| mirror.config_account.to_string())
+            .collect();
+        configured.sort_unstable();
+        if stored != configured || state.registration != self.registration.to_string() {
+            bail!(
+                "{} mirrors the registries [{}] of program {}, not [{}] of {}: another set of \
+                 registries is another Zone channel and a fresh DATA_DIR",
+                path.display(),
+                stored.join(", "),
+                state.registration,
+                configured.join(", "),
+                self.registration
+            );
+        }
+        if state.tree_depth != Some(MEMBERSHIP_TREE_DEPTH) {
+            bail!(
+                "{} holds trees of depth {} (expected {MEMBERSHIP_TREE_DEPTH}): start once with \
+                 REBUILD_TREE=true, or use a fresh DATA_DIR",
+                path.display(),
+                state
+                    .tree_depth
+                    .map_or_else(|| "unknown (legacy)".into(), |d| d.to_string())
+            );
+        }
+        self.counts = state.counts;
+        for stored in state.registries {
+            let mirror = self
+                .mirrors
+                .iter_mut()
+                .find(|mirror| mirror.config_account.to_string() == stored.config_account)
+                .expect("the stored set is the configured one");
+            mirror.restore(stored)?;
+        }
+        let first = &self.mirrors[0];
+        self.lez_block_id = first.lez_block_id;
+        self.lez_timestamp_ms = first.lez_timestamp_ms;
+        Ok(())
+    }
+
+    /// Write the mirrors' state to their file, when it changed since the last write. A tier
+    /// without a file writes nothing.
+    pub fn persist(&mut self) -> Result<()> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        let state = RegistryState {
+            registration: self.registration.to_string(),
+            tree_depth: Some(MEMBERSHIP_TREE_DEPTH),
+            counts: self.counts,
+            registries: self.mirrors.iter().map(Mirror::state).collect(),
+        };
+        let bytes = serde_json::to_vec(&state)?;
+        if bytes != self.written {
+            write_atomic(path, &bytes)?;
+            self.written = bytes;
+        }
+        Ok(())
+    }
+
+    /// The mirrors, in the order configured.
+    pub fn mirrors(&self) -> &[Mirror] {
+        &self.mirrors
+    }
+
+    /// The mirror of the registry whose config PDA is `config`.
+    pub fn mirror(&self, config: &AccountId) -> Option<&Mirror> {
+        self.mirrors
+            .iter()
+            .find(|mirror| mirror.config_account == *config)
+    }
+
+    /// The mirror of the registry `tree_id`, once its `Initialize` was read.
+    pub fn mirror_of_tree(&self, tree_id: &[u8; 32]) -> Option<&Mirror> {
+        self.mirrors
+            .iter()
+            .find(|mirror| mirror.tree_id().as_ref() == Some(tree_id))
+    }
+
+    /// The mirror of the tests' one registry.
+    #[cfg(test)]
+    pub fn only(&self) -> &Mirror {
+        &self.mirrors[0]
+    }
+
+    /// Check that `blocks` continue the chain the mirrors follow (`Mirror::check_chain`: they
+    /// are all at the same block).
+    pub fn check_chain(&self, blocks: &[Block]) -> Result<(), BlockIngestError> {
+        self.mirrors[0].check_chain(blocks)
+    }
+
+    /// The hash of the last block applied, `None` before any.
+    pub fn last_block_hash(&self) -> Option<[u8; 32]> {
+        self.mirrors[0].last_block_hash()
+    }
+
+    /// Apply one LEZ block to every mirror and return the changes, each with its registry's
+    /// `tree_id`: per registry in the order configured, in derivation-rule order within one.
+    pub fn apply_block(&mut self, block: &Block) -> Result<Vec<TreeChange>> {
+        let block_id = block.block_id();
+        self.counts.inconsistencies += block.inconsistencies;
+        self.counts.reverted += block.reverted;
+        // The registries take the LEZ clock as given (RFC "Assumptions"): a block dated before
+        // the previous one is applied like any other, and counted.
+        if block.timestamp_ms() < self.lez_timestamp_ms {
+            self.counts.clock_regressions += 1;
+            warn!(
+                "LEZ block {block_id}: timestamp {} is before the previous block's {}",
+                block.timestamp_ms(),
+                self.lez_timestamp_ms
+            );
+        }
+        let mut changes = vec![];
+        for mirror in &mut self.mirrors {
+            let made = mirror.apply_block(block)?;
+            if made.is_empty() {
+                continue;
+            }
+            let tree_id = mirror
+                .tree_id()
+                .ok_or_else(|| anyhow!("a registry changed its tree before its Initialize"))?;
+            changes.extend(
+                made.into_iter()
+                    .map(|change| TreeChange { tree_id, change }),
+            );
+        }
+        self.lez_block_id = block_id;
+        self.lez_timestamp_ms = block.timestamp_ms();
+        Ok(changes)
+    }
+
+    /// The root of every initialized registry's tree right after LEZ block `block_id`, by
+    /// `tree_id` (`Mirror::root_at`); `None` past the block applied last.
+    pub fn roots_at(&self, block_id: u64) -> Option<BTreeMap<[u8; 32], [u8; 32]>> {
+        if block_id > self.lez_block_id {
+            return None;
+        }
+        self.mirrors
+            .iter()
+            .filter_map(|mirror| Some((mirror.tree_id()?, mirror.root_at(block_id))))
+            .map(|(tree_id, root)| root.map(|root| (tree_id, root)))
+            .collect()
+    }
+
+    /// The leaves of every initialized registry's tree, by `tree_id` then by index.
+    pub fn leaves(&self) -> BTreeMap<[u8; 32], BTreeMap<u64, [u8; 32]>> {
+        self.mirrors
+            .iter()
+            .filter_map(|mirror| Some((mirror.tree_id()?, mirror.leaves())))
+            .collect()
+    }
+}
+
 /// Write `bytes` to `path` through a temporary file renamed over it, so a crash leaves either
 /// the old file or the new one, never a torn one.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -961,7 +1138,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[derive(Debug)]
 pub enum Adopted {
     /// Chained on the head and applied; its changes, in derivation-rule order.
-    Applied(Vec<Change>),
+    Applied(Vec<TreeChange>),
     /// The head already holds it (a re-delivery).
     AlreadyApplied,
     /// Did not chain on the head: a block the SDK reports out of order, or a lineage this head
@@ -977,7 +1154,7 @@ pub enum Finalized {
     /// `view_dropped` when the view held another block at its id: the adopted blocks are gone
     /// from the head, with everything derived from them.
     Applied {
-        changes: Vec<Change>,
+        changes: Vec<TreeChange>,
         new_to_head: bool,
         view_dropped: bool,
     },
@@ -1065,7 +1242,7 @@ impl LezChain {
     /// The view persisted by the last run, adopted again onto a head at the final tier; the
     /// changes of every block applied, in order. Stops at the first block that does not chain
     /// (the SDK reports the rest again).
-    pub fn restore_view(&mut self, blocks: &[Block]) -> Result<Vec<(u64, Vec<Change>)>> {
+    pub fn restore_view(&mut self, blocks: &[Block]) -> Result<Vec<(u64, Vec<TreeChange>)>> {
         let mut restored = vec![];
         for block in blocks {
             match self.apply_adopted(block)? {
@@ -1146,7 +1323,10 @@ mod test {
     use rln_layouts::LEAF_CAPACITY;
 
     use super::*;
-    use crate::lez::test_blocks::{REGISTRATION, config_account, initialize, tree_id};
+    use crate::lez::test_blocks::{
+        REGISTRATION, config_account, initialize, mix_config_account, mix_initialize, mix_register,
+        mix_tree_id, of_mix, tree_id,
+    };
 
     /// The payer of every registration here, and so the holder of every membership.
     const PAYER: [u8; 32] = [4; 32];
@@ -1198,8 +1378,8 @@ mod test {
     }
 
     /// A mirror whose `Initialize` was read in block 1 at 1_000 ms.
-    fn registry() -> Registry {
-        let mut registry = Registry::new(REGISTRATION, config_account());
+    fn registry() -> Mirror {
+        let mut registry = Mirror::new(config_account());
         registry
             .apply_block(&block(1, 1_000, vec![initialize().into()]))
             .unwrap();
@@ -1208,7 +1388,7 @@ mod test {
 
     #[test]
     fn test_check_chain_refuses_gaps_disorder_and_a_changed_history() {
-        let mut registry = Registry::new(REGISTRATION, config_account());
+        let mut registry = Mirror::new(config_account());
         let chained = |id: u64, prev: u8, hash: u8| {
             let mut b = block(id, 1_000, vec![]);
             b.header.prev_block_hash = HashType([prev; 32]);
@@ -1414,7 +1594,7 @@ mod test {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let root = {
-            let mut registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
+            let mut registry = Registry::open(&dir, REGISTRATION, &[config_account()]).unwrap();
             registry
                 .apply_block(&block(
                     1,
@@ -1424,21 +1604,21 @@ mod test {
                 .unwrap();
             registry.apply_block(&block(2, 4_000, vec![])).unwrap();
             registry.persist().unwrap();
-            registry.root()
+            registry.only().root()
         };
         {
-            let registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
-            assert_eq!(registry.root(), root);
+            let registry = Registry::open(&dir, REGISTRATION, &[config_account()]).unwrap();
+            assert_eq!(registry.only().root(), root);
             assert_eq!(registry.lez_block_id, 2);
-            assert_eq!(registry.live().len(), 1);
-            assert_eq!(registry.expired().len(), 1);
-            assert_eq!(registry.next_index(), 2);
-            assert!(registry.proof(1).is_some());
-            assert_eq!(registry.tree_id(), Some(tree_id()));
-            assert_eq!(registry.config().unwrap().total_registrations, 2);
+            assert_eq!(registry.only().live().len(), 1);
+            assert_eq!(registry.only().expired().len(), 1);
+            assert_eq!(registry.only().next_index(), 2);
+            assert!(registry.only().proof(1).is_some());
+            assert_eq!(registry.only().tree_id(), Some(tree_id()));
+            assert_eq!(registry.only().config().unwrap().total_registrations, 2);
         }
         // Another registry's mirror refuses the file.
-        assert!(Registry::open(&dir, REGISTRATION, AccountId::new([9; 32])).is_err());
+        assert!(Registry::open(&dir, REGISTRATION, &[AccountId::new([9; 32])]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1500,7 +1680,7 @@ mod test {
     /// is `None`.
     #[test]
     fn test_registry_corners() {
-        let mut registry = Registry::new(REGISTRATION, config_account());
+        let mut registry = Mirror::new(config_account());
         assert!(
             registry
                 .apply_block(&block(1, 1_000, vec![register(1, 1_000)]))
@@ -1652,7 +1832,11 @@ mod test {
     }
 
     fn chain() -> LezChain {
-        LezChain::new(registry())
+        let mut registry = Registry::new(REGISTRATION, &[config_account()]);
+        registry
+            .apply_block(&block(1, 1_000, vec![initialize().into()]))
+            .unwrap();
+        LezChain::new(registry)
     }
 
     #[test]
@@ -1669,7 +1853,7 @@ mod test {
         assert_eq!(chain.head().lez_block_id, 3);
         assert_eq!(chain.final_registry().lez_block_id, 1);
         assert_eq!(chain.view().len(), 2);
-        assert_eq!(chain.head().live().len(), 1);
+        assert_eq!(chain.head().only().live().len(), 1);
         // A block that does not chain is refused, the head untouched.
         assert!(matches!(
             chain.apply_adopted(&chained(4, 9, 4, vec![])).unwrap(),
@@ -1686,7 +1870,10 @@ mod test {
         ));
         assert_eq!(chain.final_registry().lez_block_id, 2);
         assert_eq!(chain.view().len(), 1);
-        assert_eq!(chain.final_registry().root(), chain.head().root());
+        assert_eq!(
+            chain.final_registry().only().root(),
+            chain.head().only().root()
+        );
         assert!(matches!(
             chain.apply_finalized(&b2).unwrap(),
             Finalized::AlreadyApplied
@@ -1704,12 +1891,12 @@ mod test {
         let b2 = chained(2, 0, 2, vec![registered(1)]);
         chain.apply_adopted(&b2).unwrap();
         chain.apply_finalized(&b2).unwrap();
-        let root_2 = chain.head().root();
+        let root_2 = chain.head().only().root();
         // Adopted: block 3 registers leaf 1. A reorg replaces it by a block 3 without messages.
         chain
             .apply_adopted(&chained(3, 2, 3, vec![registered(2)]))
             .unwrap();
-        assert_eq!(chain.head().live().len(), 2);
+        assert_eq!(chain.head().only().live().len(), 2);
         let other_3 = chained(3, 2, 7, vec![]);
         let other_4 = chained(4, 7, 8, vec![registered(3)]);
         chain.reset_to_final();
@@ -1723,9 +1910,9 @@ mod test {
         );
         assert_eq!(chain.view().len(), 2);
         assert_eq!(chain.head().lez_block_id, 4);
-        assert_eq!(chain.head().live().len(), 2);
-        assert_ne!(chain.head().root(), root_2);
-        assert_eq!(chain.head().root_at(2), Some(root_2));
+        assert_eq!(chain.head().only().live().len(), 2);
+        assert_ne!(chain.head().only().root(), root_2);
+        assert_eq!(chain.head().only().root_at(2), Some(root_2));
         // Finality on another hash than the view's first: the view is dropped, the head is
         // the final tier again, and the block counts as new to the head.
         let finalized_3 = chained(3, 2, 9, vec![]);
@@ -1738,7 +1925,7 @@ mod test {
         ));
         assert!(chain.view().is_empty());
         assert_eq!(chain.head().lez_block_id, 3);
-        assert_eq!(chain.head().root(), root_2);
+        assert_eq!(chain.head().only().root(), root_2);
         // A finalized block that does not chain on the final tier is fatal.
         assert!(chain.apply_finalized(&chained(4, 5, 6, vec![])).is_err());
     }
@@ -1809,7 +1996,7 @@ mod test {
     /// yet) takes its first block whatever its id, then refuses an id below it.
     #[test]
     fn test_an_adopted_block_below_the_final_tier_is_known_by_its_hash() {
-        let mut fresh = LezChain::new(Registry::new(REGISTRATION, config_account()));
+        let mut fresh = LezChain::new(Registry::new(REGISTRATION, &[config_account()]));
         assert!(matches!(
             fresh.apply_adopted(&chained(11, 0, 11, vec![])).unwrap(),
             Adopted::Applied(_)
@@ -1845,7 +2032,7 @@ mod test {
         let slashed = fr_to_bytes_le(&keys.id_commitment());
         let erased = id(2);
         let mut registry = registry();
-        let counters = |registry: &Registry| {
+        let counters = |registry: &Mirror| {
             let c = registry.config().unwrap();
             (c.total_registrations, c.current_total_rate_limit)
         };
@@ -1907,11 +2094,22 @@ mod test {
         assert_eq!(counters(&registry), (0, 0));
         assert_eq!(registry.config().unwrap().next_index, 2);
         assert_eq!(registry.counts.inconsistencies, 0);
-        // A block dated before the previous one is applied all the same, and counted.
+    }
+
+    /// A block dated before the previous one is applied all the same, and counted once for
+    /// the Zone, whatever registries it carries.
+    #[test]
+    fn test_a_clock_regression_is_applied_and_counted() {
+        let mut registry = Registry::new(REGISTRATION, &[config_account()]);
+        registry
+            .apply_block(&block(1, 1_000, vec![initialize().into()]))
+            .unwrap();
+        registry.apply_block(&block(2, 5_500, vec![])).unwrap();
         assert_eq!(registry.counts.clock_regressions, 0);
-        registry.apply_block(&block(6, 5_400, vec![])).unwrap();
+        registry.apply_block(&block(3, 5_400, vec![])).unwrap();
         assert_eq!(registry.counts.clock_regressions, 1);
         assert_eq!(registry.lez_timestamp_ms, 5_400);
+        assert_eq!(registry.lez_block_id, 3);
     }
 
     /// A `Slash` removes the commitment's own leaf and leaves other live memberships untouched.
@@ -2001,7 +2199,7 @@ mod test {
             IdentityKeys::generate::<PoseidonHash, rand::rngs::ThreadRng>(&mut rand::thread_rng());
         let slashed = fr_to_bytes_le(&keys.id_commitment());
         let (root, memberships, config, counts) = {
-            let mut registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
+            let mut registry = Registry::open(&dir, REGISTRATION, &[config_account()]).unwrap();
             registry
                 .apply_block(&block(
                     1,
@@ -2025,44 +2223,45 @@ mod test {
             registry.persist().unwrap();
             let memberships: Vec<_> = [id(1), id(2), slashed]
                 .iter()
-                .map(|id| registry.membership(id).cloned())
+                .map(|id| registry.only().membership(id).cloned())
                 .collect();
             (
-                registry.root(),
+                registry.only().root(),
                 memberships,
-                registry.config().cloned(),
-                registry.counts,
+                registry.only().config().cloned(),
+                registry.only().counts,
             )
         };
-        let registry = Registry::open(&dir, REGISTRATION, config_account()).unwrap();
-        assert_eq!(registry.root(), root);
-        assert_eq!(registry.next_index(), 3);
+        let registry = Registry::open(&dir, REGISTRATION, &[config_account()]).unwrap();
+        assert_eq!(registry.only().root(), root);
+        assert_eq!(registry.only().next_index(), 3);
         assert_eq!(registry.lez_block_id, 2);
         assert_eq!(registry.lez_timestamp_ms, 4_000);
         assert_eq!(
             [id(1), id(2), slashed]
                 .iter()
-                .map(|id| registry.membership(id).cloned())
+                .map(|id| registry.only().membership(id).cloned())
                 .collect::<Vec<_>>(),
             memberships
         );
-        assert_eq!(registry.config().cloned(), config);
-        assert_eq!(registry.counts, counts);
-        assert_eq!(registry.live().len(), 1);
-        assert_eq!(registry.expired().len(), 1);
-        assert_eq!(registry.ended().len(), 1);
+        assert_eq!(registry.only().config().cloned(), config);
+        assert_eq!(registry.only().counts, counts);
+        assert_eq!(registry.only().live().len(), 1);
+        assert_eq!(registry.only().expired().len(), 1);
+        assert_eq!(registry.only().ended().len(), 1);
         assert_eq!(
-            registry.leaves().keys().copied().collect::<Vec<_>>(),
+            registry.only().leaves().keys().copied().collect::<Vec<_>>(),
             vec![1]
         );
         assert_eq!(
-            registry.root_at(1),
-            registry.roots_by_block.get(&1).copied()
+            registry.only().root_at(1),
+            registry.only().roots_by_block.get(&1).copied()
         );
-        assert!(registry.proof(1).is_some());
+        assert!(registry.only().proof(1).is_some());
         // Every holder comes back with the rest.
         assert!([id(1), id(2), slashed].iter().all(|id| {
             registry
+                .only()
                 .membership(id)
                 .is_some_and(|m| m.state.holder == PAYER)
         }));
@@ -2073,10 +2272,10 @@ mod test {
         assert_eq!(raw["tree_depth"], MEMBERSHIP_TREE_DEPTH);
         raw["tree_depth"] = serde_json::json!(MEMBERSHIP_TREE_DEPTH - 1);
         std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-        assert!(Registry::open(&dir, REGISTRATION, config_account()).is_err());
+        assert!(Registry::open(&dir, REGISTRATION, &[config_account()]).is_err());
         raw.as_object_mut().unwrap().remove("tree_depth");
         std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-        assert!(Registry::open(&dir, REGISTRATION, config_account()).is_err());
+        assert!(Registry::open(&dir, REGISTRATION, &[config_account()]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2158,5 +2357,279 @@ mod test {
         assert_eq!(registry.next_index(), LEAF_CAPACITY);
         assert_eq!(registry.counts.inconsistencies, 1);
         assert_eq!(registry.config().unwrap().total_registrations, 1);
+    }
+    /// Mirrors of the tests' two registries, both initialized in block 1.
+    fn two() -> Registry {
+        let mut registry = Registry::new(REGISTRATION, &[config_account(), mix_config_account()]);
+        registry
+            .apply_block(&block(
+                1,
+                1_000,
+                vec![initialize().into(), of_mix(mix_initialize())],
+            ))
+            .unwrap();
+        registry
+    }
+
+    /// One LEZ block, two registries: each mirror applies its own messages and no other, every
+    /// change names its registry's tree, and each tree has its own root at every block.
+    #[test]
+    fn test_each_mirror_applies_its_own_messages_and_a_change_names_its_tree() {
+        let mut registry = two();
+        let empty = BTreeMap::from([(tree_id(), *EMPTY_ROOT), (mix_tree_id(), *EMPTY_ROOT)]);
+        assert_eq!(registry.roots_at(1).unwrap(), empty);
+        let changes = registry
+            .apply_block(&block(
+                2,
+                1_500,
+                vec![registered(1), of_mix(mix_register(7)), registered(2)],
+            ))
+            .unwrap();
+        // Per registry in the order configured, in derivation-rule order within one.
+        assert_eq!(
+            changes.iter().map(|c| c.tree_id).collect::<Vec<_>>(),
+            vec![tree_id(), tree_id(), mix_tree_id()]
+        );
+        let relay = registry.mirror(&config_account()).unwrap();
+        let mix = registry.mirror_of_tree(&mix_tree_id()).unwrap();
+        assert_eq!((relay.next_index(), mix.next_index()), (2, 1));
+        assert_eq!((relay.counts.register, mix.counts.register), (2, 1));
+        assert_ne!(relay.root(), mix.root());
+        // Leaf 0 is another membership in each registry.
+        assert_eq!(relay.membership_at(0).unwrap().0, id(1));
+        assert_eq!(mix.membership_at(0).unwrap().0, id(7));
+        assert!(relay.membership(&id(7)).is_none());
+        assert!(mix.membership(&id(1)).is_none());
+        assert_eq!(mix.membership(&id(7)).unwrap().state.rate_limit, 50);
+        let at_2 = registry.roots_at(2).unwrap();
+        assert_eq!(at_2[&tree_id()], relay.root());
+        assert_eq!(at_2[&mix_tree_id()], mix.root());
+        assert_eq!(registry.roots_at(1).unwrap(), empty);
+        assert!(registry.roots_at(3).is_none());
+        let leaves = registry.leaves();
+        assert_eq!(
+            (leaves[&tree_id()].len(), leaves[&mix_tree_id()].len()),
+            (2, 1)
+        );
+        // A block that touches one registry leaves the other's root where it was.
+        let changes = registry
+            .apply_block(&block(3, 1_600, vec![of_mix(mix_register(8))]))
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec![TreeChange {
+                tree_id: mix_tree_id(),
+                change: Change::insert(
+                    1,
+                    fr_to_bytes_le(&rate_commitment(&id(8), 50).unwrap()).to_vec()
+                ),
+            }]
+        );
+        let at_3 = registry.roots_at(3).unwrap();
+        assert_eq!(at_3[&tree_id()], at_2[&tree_id()]);
+        assert_ne!(at_3[&mix_tree_id()], at_2[&mix_tree_id()]);
+        assert_eq!(registry.lez_block_id, 3);
+        assert_eq!(registry.lez_timestamp_ms, 1_600);
+        // Every mirror is at the same block, changed or not.
+        assert!(registry.mirrors().iter().all(|m| m.lez_block_id == 3));
+    }
+
+    /// What a block counts whatever registry it is about (the decoder's inconsistencies, the
+    /// reverted transactions) is counted once for the Zone; what a registry's rules refuse is
+    /// counted by that registry.
+    #[test]
+    fn test_what_a_block_counts_is_counted_once_for_the_zone() {
+        let mut registry = two();
+        let mut counted = block(2, 1_500, vec![registered(1)]);
+        counted.inconsistencies = 2;
+        counted.reverted = 3;
+        registry.apply_block(&counted).unwrap();
+        assert_eq!(
+            (registry.counts.inconsistencies, registry.counts.reverted),
+            (2, 3)
+        );
+        assert!(
+            registry
+                .mirrors()
+                .iter()
+                .all(|m| m.counts.inconsistencies == 0 && m.counts.reverted == 0)
+        );
+        // A second `Initialize` of one registry is that registry's inconsistency.
+        registry
+            .apply_block(&block(3, 1_600, vec![of_mix(mix_initialize())]))
+            .unwrap();
+        assert_eq!(
+            registry
+                .mirror(&mix_config_account())
+                .unwrap()
+                .counts
+                .inconsistencies,
+            1
+        );
+        assert_eq!(
+            registry
+                .mirror(&config_account())
+                .unwrap()
+                .counts
+                .inconsistencies,
+            0
+        );
+        assert_eq!(registry.counts.inconsistencies, 2);
+    }
+
+    /// A registry of the Zone whose `Initialize` was not read yet has no tree: it is in no
+    /// root map, a message for it is its inconsistency, and it joins once initialized.
+    #[test]
+    fn test_a_registry_not_initialized_yet_has_no_tree() {
+        let mut registry = Registry::new(REGISTRATION, &[config_account(), mix_config_account()]);
+        registry
+            .apply_block(&block(1, 1_000, vec![initialize().into()]))
+            .unwrap();
+        assert_eq!(
+            registry
+                .roots_at(1)
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![tree_id()]
+        );
+        assert!(registry.mirror_of_tree(&mix_tree_id()).is_none());
+        assert!(registry.mirror(&mix_config_account()).is_some());
+        assert!(registry.mirror(&AccountId::new([9; 32])).is_none());
+        let changes = registry
+            .apply_block(&block(2, 1_100, vec![of_mix(mix_register(7))]))
+            .unwrap();
+        assert!(changes.is_empty());
+        assert_eq!(
+            registry
+                .mirror(&mix_config_account())
+                .unwrap()
+                .counts
+                .inconsistencies,
+            1
+        );
+        registry
+            .apply_block(&block(3, 1_200, vec![of_mix(mix_initialize())]))
+            .unwrap();
+        assert_eq!(registry.roots_at(3).unwrap().len(), 2);
+        // The registry's tree was empty at every block before its `Initialize` too.
+        assert_eq!(registry.roots_at(2).unwrap()[&mix_tree_id()], *EMPTY_ROOT);
+        assert!(registry.mirror_of_tree(&mix_tree_id()).is_some());
+    }
+
+    /// `registry.json` holds every mirror of the Zone and comes back whatever order the set is
+    /// given in; a subset, a superset or another program is another Zone and is refused.
+    #[test]
+    fn test_registry_json_holds_every_mirror_and_refuses_another_set() {
+        let dir = std::env::temp_dir().join(format!("zone-registry-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let both = [config_account(), mix_config_account()];
+        let (roots, counts) = {
+            let mut registry = Registry::open(&dir, REGISTRATION, &both).unwrap();
+            let mut first = block(
+                1,
+                1_000,
+                vec![
+                    initialize().into(),
+                    of_mix(mix_initialize()),
+                    registered(1),
+                    of_mix(mix_register(7)),
+                ],
+            );
+            first.reverted = 4;
+            registry.apply_block(&first).unwrap();
+            registry.persist().unwrap();
+            (registry.roots_at(1).unwrap(), registry.counts)
+        };
+        assert_eq!(roots.len(), 2);
+        let registry = Registry::open(&dir, REGISTRATION, &[both[1], both[0]]).unwrap();
+        assert_eq!(registry.roots_at(1).unwrap(), roots);
+        assert_eq!(registry.counts, counts);
+        assert_eq!(registry.counts.reverted, 4);
+        assert_eq!(
+            (registry.lez_block_id, registry.lez_timestamp_ms),
+            (1, 1_000)
+        );
+        let mix = registry.mirror(&mix_config_account()).unwrap();
+        assert_eq!((mix.next_index(), mix.tree_id()), (1, Some(mix_tree_id())));
+        assert_eq!(mix.membership(&id(7)).unwrap().state.holder, [4; 32]);
+        assert_eq!(registry.mirror(&config_account()).unwrap().live().len(), 1);
+        // One file, every registry in it.
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join(REGISTRY_FILE)).unwrap()).unwrap();
+        assert_eq!(raw["registries"].as_array().unwrap().len(), 2);
+        assert_eq!(raw["tree_depth"], MEMBERSHIP_TREE_DEPTH);
+        assert!(Registry::open(&dir, REGISTRATION, &[config_account()]).is_err());
+        assert!(Registry::open(&dir, REGISTRATION, &[mix_config_account()]).is_err());
+        assert!(
+            Registry::open(
+                &dir,
+                REGISTRATION,
+                &[both[0], both[1], AccountId::new([9; 32])]
+            )
+            .is_err()
+        );
+        assert!(Registry::open(&dir, AccountId::new([2; 32]), &both).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The two tiers follow both registries: an adopted block changes the head's trees, a
+    /// reorg takes them back to the final ones, and finality moves both mirrors together.
+    #[test]
+    fn test_the_two_tiers_follow_every_registry() {
+        let mut chain = LezChain::new(two());
+        let adopted = chained(2, 0, 2, vec![registered(1), of_mix(mix_register(7))]);
+        let Adopted::Applied(changes) = chain.apply_adopted(&adopted).unwrap() else {
+            panic!("the block chains on the head");
+        };
+        assert_eq!(
+            changes.iter().map(|c| c.tree_id).collect::<Vec<_>>(),
+            vec![tree_id(), mix_tree_id()]
+        );
+        assert_eq!(chain.head().roots_at(2).unwrap().len(), 2);
+        assert!(chain.final_registry().roots_at(2).is_none());
+        chain.reset_to_final();
+        assert_eq!(chain.head().lez_block_id, 1);
+        assert_eq!(chain.head().leaves()[&mix_tree_id()].len(), 0);
+        let Finalized::Applied { changes, .. } = chain.apply_finalized(&adopted).unwrap() else {
+            panic!("the block chains on the final tier");
+        };
+        assert_eq!(changes.len(), 2);
+        assert_eq!(chain.final_registry().roots_at(2), chain.head().roots_at(2));
+        assert_eq!(chain.final_registry().leaves()[&mix_tree_id()].len(), 1);
+    }
+
+    /// `REGISTRY_ID` names the registries of the channel: one or several, blanks skipped, the
+    /// order kept, no registry twice (whatever the case or the reference it is written with),
+    /// at least one.
+    #[test]
+    fn test_registry_id_names_one_or_several_registries() {
+        let id = |byte: u8| format!("logos:testnet:{}", hex::encode([byte; 32]));
+        let one = RegistryId::parse_set(&[id(1)]).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].config(), AccountId::new([1; 32]));
+        assert_eq!(one[0].canonical(), id(1));
+        let two = RegistryId::parse_set(&[format!(" {} ", id(2)), String::new(), id(1)]).unwrap();
+        assert_eq!(
+            two.iter().map(RegistryId::config).collect::<Vec<_>>(),
+            vec![AccountId::new([2; 32]), AccountId::new([1; 32])]
+        );
+        assert!(RegistryId::parse_set(&[id(1), id(1)]).is_err());
+        assert!(
+            RegistryId::parse_set(&[id(1), id(1).to_uppercase().replace("LOGOS", "logos")])
+                .is_err()
+        );
+        assert!(
+            RegistryId::parse_set(&[id(1), format!("logos:other:{}", hex::encode([1; 32]))])
+                .is_err()
+        );
+        assert!(RegistryId::parse_set::<String>(&[]).is_err());
+        assert!(RegistryId::parse_set(&["", "  "]).is_err());
+        assert!(RegistryId::parse_set(&[id(1), "logos:testnet:abcd".into()]).is_err());
+        assert!(
+            RegistryId::parse_set(&["eip155:testnet:".to_string() + &"01".repeat(32)]).is_err()
+        );
     }
 }

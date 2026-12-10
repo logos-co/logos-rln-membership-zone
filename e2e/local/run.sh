@@ -36,6 +36,8 @@
 # Scenarios, in the order `scenarios` runs them (described in e2e/README.md and here):
 #   register proof parity            the testnet flow on the sequencer (e2e/scenarios/, e2e/testnet/parity.sh)
 #   indexer-agrees                   a second reader decides every batch the same (e2e/local/scenarios/ from here)
+#   two-registries                   the second registry of the stack on the same Zone channel: its own
+#                                    leaves, roots and proofs, the first registry untouched
 #   sequencer-restart                sequencer down while LEZ and Bedrock move; reconcile, catch up
 #   sequencer-kill                   SIGKILL right after a registration; one batch, nothing lost
 #   indexer-rebuild                  REBUILD_TREE on the indexer ends where it was
@@ -224,6 +226,7 @@ step_up() {
     stack payer
     stack lez
     stack program
+    stack program-mix
     stack zone-env
 }
 
@@ -239,8 +242,8 @@ step_zone() {
     say "zone indexer /:   $(zone_summary indexer)"
 }
 
-SCENARIOS="register proof parity indexer-agrees sequencer-restart sequencer-kill indexer-rebuild \
-publish-retry lez-stop bedrock-pause wrong-batch-correction"
+SCENARIOS="register proof parity indexer-agrees two-registries sequencer-restart sequencer-kill \
+indexer-rebuild publish-retry lez-stop bedrock-pause wrong-batch-correction"
 
 # scenario_script <name>: the flow scenarios live in e2e/scenarios/, parity in e2e/testnet/, the
 # failure cases here.

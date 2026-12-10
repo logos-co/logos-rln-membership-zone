@@ -32,6 +32,10 @@ struct Args {
     /// A zone node's HTTP API (sequencer or indexer), asked when no `roots` are given.
     #[arg(long, default_value = "http://127.0.0.1:3000", env = "ZONE_URL")]
     zone_url: String,
+    /// The registry whose roots are asked for, as the zone names it (its registry id, its
+    /// config PDA in hex or its `tree_id` in hex): needed when the zone carries several.
+    #[arg(long, env = "ZONE_REGISTRY")]
+    registry: Option<String>,
     /// The proof file `generate_proof` wrote.
     #[arg(long, default_value = "proof.json")]
     proof: PathBuf,
@@ -167,9 +171,13 @@ async fn run(args: &Args) -> Result<bool> {
         Some(json) => serde_json::from_str(json).context("roots JSON")?,
         None => {
             let url = format!(
-                "{}/roots/{}",
+                "{}/roots/{}{}",
                 args.zone_url.trim_end_matches('/'),
-                args.window_size
+                args.window_size,
+                args.registry
+                    .as_deref()
+                    .map(|registry| format!("?registry={registry}"))
+                    .unwrap_or_default()
             );
             let response = reqwest::get(&url)
                 .await

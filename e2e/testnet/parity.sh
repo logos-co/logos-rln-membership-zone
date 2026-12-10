@@ -49,7 +49,9 @@ rpc() {
 account_view() {
     rpc getAccountView "[{\"account_id\":\"$1\",\"program_account_id\":\"$2\"}]"
 }
-zone() { curl -sS -m 30 "http://$ZONE_HTTP$1"; }
+# The zone's answers about the env file's registry: a Zone carries one or more, and a zone of
+# one takes the name too.
+zone() { curl -sS -m 30 "http://$ZONE_HTTP$1${REGISTRY_ID:+?registry=$REGISTRY_ID}"; }
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/zone-parity.XXXXXX")
 trap 'rm -rf "$work"' EXIT

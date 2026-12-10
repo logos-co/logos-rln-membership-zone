@@ -5,8 +5,8 @@
 //! a public one, `ProvenExecution.public_root` for a private one) and every
 //! `BoundaryStep::PrivateToPublic` delivery of a private one. A reverted transaction
 //! (`BlockBody::is_reverted`, receipt `success == false`) changed nothing and is skipped. The
-//! registry is told apart by its config PDA: a message is ours when the config PDA of its
-//! `tree_id` is the configured one.
+//! registries of the Zone are told apart by their config PDA: a message is ours when the config
+//! PDA of its `tree_id` is one of the configured ones, and it carries that PDA from then on.
 
 use anyhow::{Context as _, Result, bail};
 use common::{
@@ -26,13 +26,14 @@ use tracing::{error, info, warn};
 
 use crate::{http::Shared, publish::inscriptions_of, registry::short};
 
-/// One message of the registration program with the LEZ transaction that carried it and the
-/// actor it was sent to (`RootCall.to`, `MessageEnvelope.to`: the registry owner's account for
-/// an `Initialize`, whose tree id is the owner's under the label; the config or a membership
-/// PDA otherwise).
+/// One message of the registration program with the LEZ transaction that carried it, the
+/// registry it is for (its config PDA, one of the Zone's) and the actor it was sent to
+/// (`RootCall.to`, `MessageEnvelope.to`: the registry owner's account for an `Initialize`,
+/// whose tree id is the owner's under the label; the config or a membership PDA otherwise).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegistryMessage {
     pub tx_hash: HashType,
+    pub registry: AccountId,
     pub to: Actor,
     pub message: Message,
 }
@@ -58,6 +59,7 @@ impl From<Message> for RegistryMessage {
     fn from(message: Message) -> Self {
         Self {
             tx_hash: HashType([0; 32]),
+            registry: test_blocks::config_account(),
             to: test_blocks::receiver(&message),
             message,
         }
@@ -102,7 +104,7 @@ pub fn describe_messages(messages: &[RegistryMessage]) -> String {
 }
 
 /// A LEZ block as the zone keeps it: LEZ's own header (id, hashes, the LEZ clock in ms), the
-/// registry's messages of its successful transactions in transaction order, how many
+/// messages of the Zone's registries in its successful transactions, in transaction order, how many
 /// inconsistencies the decoder met in it (counted, never fatal) and how many transactions to
 /// the registration program its receipts say were reverted.
 #[derive(Debug, Clone)]
@@ -224,18 +226,18 @@ fn names_program(tx: &LeeTransaction, program: &AccountId) -> bool {
 
 /// What one call to the registration program is.
 enum Call {
-    /// A message of the mirrored registry.
-    Ours(Message),
-    /// A message of another registry the program serves.
+    /// A message of the mirrored registry whose config PDA this is.
+    Ours(AccountId, Message),
+    /// A message of a registry the program serves and the Zone does not carry.
     Other,
     /// A successful call the program could not have accepted as it reads here.
     Inconsistent(String),
 }
 
 /// Classify a call to `registration`: decode the message, find the registry it is for by the
-/// config PDA of its `tree_id` (the owner and the label for an `Initialize`), and check the
-/// receiver is the actor the program expects for it.
-fn classify(to: &Actor, bytes: &[u8], registration: &AccountId, config: &AccountId) -> Call {
+/// config PDA of its `tree_id` (the owner and the label for an `Initialize`) among `configs`,
+/// and check the receiver is the actor the program expects for it.
+fn classify(to: &Actor, bytes: &[u8], registration: &AccountId, configs: &[AccountId]) -> Call {
     let message: Message = match borsh::from_slice(bytes) {
         Ok(message) => message,
         Err(e) => {
@@ -245,30 +247,35 @@ fn classify(to: &Actor, bytes: &[u8], registration: &AccountId, config: &Account
             ));
         }
     };
-    let ours = |tree_id: &[u8; 32]| pda(registration, config_seed(tree_id)) == *config;
+    // The config PDA of a `tree_id`, when the Zone carries that registry.
+    let ours = |tree_id: &[u8; 32]| {
+        let config = pda(registration, config_seed(tree_id));
+        configs.contains(&config).then_some(config)
+    };
     match &message {
         Message::Initialize { tree_label, .. } => {
             let tree_id = owner_tree_id(to.account_id.value(), tree_label);
-            if ours(&tree_id) {
-                Call::Ours(message)
-            } else {
-                Call::Other
+            match ours(&tree_id) {
+                Some(config) => Call::Ours(config, message),
+                None => Call::Other,
             }
         }
-        Message::Register { tree_id, .. } => match (ours(tree_id), to.account_id == *config) {
-            (true, true) => Call::Ours(message),
-            (false, false) => Call::Other,
-            (true, false) => Call::Inconsistent(format!(
-                "{} for the registry sent to {}, not to its config {config}",
-                variant_name(&message),
-                to.account_id
-            )),
-            (false, true) => Call::Inconsistent(format!(
-                "{} to the config carries another tree_id {}",
-                variant_name(&message),
-                hex::encode(tree_id)
-            )),
-        },
+        Message::Register { tree_id, .. } => {
+            match (ours(tree_id), configs.contains(&to.account_id)) {
+                (Some(config), _) if to.account_id == config => Call::Ours(config, message),
+                (None, false) => Call::Other,
+                (Some(config), _) => Call::Inconsistent(format!(
+                    "{} for the registry sent to {}, not to its config {config}",
+                    variant_name(&message),
+                    to.account_id
+                )),
+                (None, true) => Call::Inconsistent(format!(
+                    "{} to the config carries another tree_id {}",
+                    variant_name(&message),
+                    hex::encode(tree_id)
+                )),
+            }
+        }
         Message::Slash {
             tree_id,
             id_commitment,
@@ -284,12 +291,12 @@ fn classify(to: &Actor, bytes: &[u8], registration: &AccountId, config: &Account
             id_commitment,
             ..
         } => {
-            if !ours(tree_id) {
+            let Some(config) = ours(tree_id) else {
                 return Call::Other;
-            }
+            };
             let expected = pda(registration, membership_seed(tree_id, id_commitment));
             if to.account_id == expected {
-                Call::Ours(message)
+                Call::Ours(config, message)
             } else {
                 Call::Inconsistent(format!(
                     "{} for id {} sent to {}, not to its membership {expected}",
@@ -302,7 +309,7 @@ fn classify(to: &Actor, bytes: &[u8], registration: &AccountId, config: &Account
         Message::InitMembership { tree_id, .. }
         | Message::Release { tree_id, .. }
         | Message::ChargeRenewal { tree_id, .. } => {
-            if ours(tree_id) {
+            if ours(tree_id).is_some() {
                 Call::Inconsistent(format!(
                     "internal message {} submitted by a transaction",
                     variant_name(&message)
@@ -314,14 +321,14 @@ fn classify(to: &Actor, bytes: &[u8], registration: &AccountId, config: &Account
     }
 }
 
-/// The registry's messages of a block's successful transactions, in transaction order, and how
-/// many inconsistencies the block holds: a successful call the program could not have accepted
+/// The messages of the Zone's registries in a block's successful transactions, in transaction
+/// order, and how many inconsistencies the block holds: a successful call the program could not have accepted
 /// (`error!`, counted, skipped) or a successful transaction naming an actor of the program that
 /// yields no decodable message. A reverted transaction is skipped and said with its gas.
 pub fn registry_messages(
     block: &LezBlock,
     registration: &AccountId,
-    config: &AccountId,
+    configs: &[AccountId],
 ) -> (Vec<RegistryMessage>, u64, u64) {
     let block_id = block.header.block_id;
     let mut messages = vec![];
@@ -353,11 +360,12 @@ pub fn registry_messages(
         let mut decoded = 0;
         let mut inconsistent_here = false;
         for (to, bytes) in calls {
-            match classify(&to, bytes, registration, config) {
-                Call::Ours(message) => {
+            match classify(&to, bytes, registration, configs) {
+                Call::Ours(registry, message) => {
                     decoded += 1;
                     messages.push(RegistryMessage {
                         tx_hash,
+                        registry,
                         to,
                         message,
                     });
@@ -381,11 +389,15 @@ pub fn registry_messages(
     (messages, inconsistencies, reverted)
 }
 
-/// A LEZ channel payload as the zone keeps it: decoded, hash-checked, the registry's messages
-/// read.
-pub fn read_block(payload: &[u8], registration: &AccountId, config: &AccountId) -> Result<Block> {
+/// A LEZ channel payload as the zone keeps it: decoded, hash-checked, the messages of the
+/// Zone's registries read.
+pub fn read_block(
+    payload: &[u8],
+    registration: &AccountId,
+    configs: &[AccountId],
+) -> Result<Block> {
     let block = decode_block(payload)?;
-    let (messages, inconsistencies, reverted) = registry_messages(&block, registration, config);
+    let (messages, inconsistencies, reverted) = registry_messages(&block, registration, configs);
     Ok(Block {
         header: block.header,
         messages,
@@ -409,12 +421,12 @@ pub fn on_lez_blocks_processed(
     state: &Shared,
     lez_channel_id: ChannelId,
     registration: &AccountId,
-    config: &AccountId,
+    configs: &[AccountId],
     checkpoint: &SequencerCheckpoint,
     channel_update: &ChannelUpdate,
     finalized: &[FinalizedTx],
 ) -> Result<()> {
-    let decode = |info: &InscriptionInfo| match read_block(&info.payload, registration, config) {
+    let decode = |info: &InscriptionInfo| match read_block(&info.payload, registration, configs) {
         Ok(block) => Some(block),
         Err(e) => {
             warn!(
@@ -538,18 +550,78 @@ pub(crate) mod test_blocks {
 
     /// The actor a message of the registry is sent to, as the program expects it.
     pub(crate) fn receiver(message: &Message) -> Actor {
-        let tree_id = tree_id();
+        receiver_in(&tree_id(), message)
+    }
+
+    /// The actor a message of the registry `tree_id` is sent to, as the program expects it.
+    fn receiver_in(tree_id: &[u8; 32], message: &Message) -> Actor {
         let account = match message {
             Message::Initialize { .. } => OWNER,
             Message::Slash { id_commitment, .. }
             | Message::Extend { id_commitment, .. }
             | Message::Erase { id_commitment, .. } => pda(
                 &REGISTRATION,
-                rln_layouts::membership_seed(&tree_id, id_commitment),
+                rln_layouts::membership_seed(tree_id, id_commitment),
             ),
-            _ => config_account(),
+            _ => pda(&REGISTRATION, rln_layouts::config_seed(tree_id)),
         };
         Actor::new(account, REGISTRATION)
+    }
+
+    /// The Zone's second registry in the tests: the same owner under the label `mix`.
+    pub(crate) fn mix_tree_id() -> [u8; 32] {
+        owner_tree_id(OWNER.value(), &label_seed("mix"))
+    }
+
+    pub(crate) fn mix_config_account() -> AccountId {
+        pda(&REGISTRATION, rln_layouts::config_seed(&mix_tree_id()))
+    }
+
+    /// The `Initialize` of the second registry: 2 s active, 1 s grace, rates 1..=100.
+    pub(crate) fn mix_initialize() -> Message {
+        Message::Initialize {
+            tree_label: label_seed("mix"),
+            price_per_unit: 10_000,
+            treasury_account_id: [3; 32],
+            max_total_rate_limit: 1_000_000,
+            active_duration_for_new_memberships_sec: 2,
+            grace_period_duration_for_new_memberships_sec: 1,
+            min_rate_limit: 1,
+            max_rate_limit: 100,
+        }
+    }
+
+    /// A `Register` of the commitment `[n, 0, ..]` in the second registry, at rate 50, that
+    /// never expires within the tests' clock.
+    pub(crate) fn mix_register(n: u8) -> Message {
+        let mut id_commitment = [0u8; 32];
+        id_commitment[0] = n;
+        Message::Register {
+            tree_id: mix_tree_id(),
+            id_commitment,
+            rate_limit: 50,
+            payer: [4; 32],
+            now_ms: u64::MAX / 2,
+        }
+    }
+
+    /// A message of the second registry as the adapter reads it, without its transaction.
+    pub(crate) fn of_mix(message: Message) -> super::RegistryMessage {
+        super::RegistryMessage {
+            tx_hash: HashType([0; 32]),
+            registry: mix_config_account(),
+            to: receiver_in(&mix_tree_id(), &message),
+            message,
+        }
+    }
+
+    /// A public transaction of the second registry: `message` to the actor the program
+    /// expects.
+    pub(crate) fn mix_tx(message: &Message) -> LeeTransaction {
+        public_tx(
+            receiver_in(&mix_tree_id(), message),
+            &borsh::to_vec(message).unwrap(),
+        )
     }
 
     /// A public transaction submitting `message` to `to` (an empty witness set: the decoder
@@ -619,7 +691,7 @@ mod test {
         },
         *,
     };
-    use crate::registry::{Registry, fr_to_bytes_le};
+    use crate::registry::{Mirror, Registry, fr_to_bytes_le};
 
     fn register(id_commitment: [u8; 32]) -> Message {
         Message::Register {
@@ -741,7 +813,7 @@ mod test {
         let receipts = transactions.iter().map(|_| receipt(true)).collect();
         let block = lez_block(3, HashType([0; 32]), 2_345, transactions, receipts);
         let (messages, inconsistencies, reverted) =
-            registry_messages(&block, &REGISTRATION, &config_account());
+            registry_messages(&block, &REGISTRATION, &[config_account()]);
         assert_eq!(reverted, 0);
         assert_eq!(
             messages
@@ -775,7 +847,7 @@ mod test {
             vec![receipt(true)],
         );
         assert_eq!(
-            registry_messages(&block, &REGISTRATION, &config_account()),
+            registry_messages(&block, &REGISTRATION, &[config_account()]),
             (vec![], 1, 0)
         );
     }
@@ -807,7 +879,7 @@ mod test {
         let receipts = vec![receipt(false), receipt(true), receipt(true)];
         let block = lez_block(43, HashType([0; 32]), 2_345, transactions, receipts);
         let payload = borsh::to_vec(&block).unwrap();
-        let block = read_block(&payload, &REGISTRATION, &config_account()).unwrap();
+        let block = read_block(&payload, &REGISTRATION, &[config_account()]).unwrap();
         assert_eq!(block.block_id(), 43);
         assert_eq!(block.timestamp_ms(), 2_345);
         assert_eq!(block.inconsistencies, 0);
@@ -835,6 +907,7 @@ mod test {
     #[test]
     fn test_a_stored_block_round_trips_every_message() {
         let with_hash = |n: u8, message: Message| RegistryMessage {
+            registry: config_account(),
             tx_hash: HashType([n; 32]),
             ..RegistryMessage::from(message)
         };
@@ -894,7 +967,7 @@ mod test {
         let block = read_block(
             &borsh::to_vec(&block).unwrap(),
             &REGISTRATION,
-            &config_account(),
+            &[config_account()],
         )
         .unwrap();
         assert_eq!(block.inconsistencies, 0);
@@ -908,16 +981,23 @@ mod test {
             block.messages[1].message,
             Message::Register { id_commitment, .. } if id_commitment == applied_id
         ));
-        let mut registry = Registry::new(REGISTRATION, config_account());
+        let mut registry = Registry::new(REGISTRATION, &[config_account()]);
         let changes = registry.apply_block(&block).unwrap();
         assert_eq!(changes.len(), 1);
-        assert_eq!(registry.next_index(), 1);
-        assert_eq!(registry.counts.register, 1);
+        assert_eq!(registry.only().next_index(), 1);
+        assert_eq!(registry.only().counts.register, 1);
         assert_eq!(registry.counts.inconsistencies, 0);
         assert_eq!(registry.counts.reverted, 1);
-        assert!(registry.membership(&reverted_id).is_none());
-        assert_eq!(registry.membership(&applied_id).unwrap().leaf_index(), 0);
-        assert_eq!(registry.config().unwrap().total_registrations, 1);
+        assert!(registry.only().membership(&reverted_id).is_none());
+        assert_eq!(
+            registry
+                .only()
+                .membership(&applied_id)
+                .unwrap()
+                .leaf_index(),
+            0
+        );
+        assert_eq!(registry.only().config().unwrap().total_registrations, 1);
     }
 
     /// A privacy-preserving transaction whose `PrivateToPublic` delivery carries a `Register`
@@ -936,12 +1016,12 @@ mod test {
         let block = read_block(
             &borsh::to_vec(&block).unwrap(),
             &REGISTRATION,
-            &config_account(),
+            &[config_account()],
         )
         .unwrap();
         assert_eq!(block.messages.len(), 2);
         assert_eq!(block.messages[1].to, config);
-        let mut registry = Registry::new(REGISTRATION, config_account());
+        let mut registry = Mirror::new(config_account());
         let changes = registry.apply_block(&block).unwrap();
         assert_eq!(changes.len(), 1);
         let membership = registry.membership(&id).unwrap();
@@ -984,18 +1064,18 @@ mod test {
         let block = read_block(
             &borsh::to_vec(&block).unwrap(),
             &REGISTRATION,
-            &config_account(),
+            &[config_account()],
         )
         .unwrap();
         assert_eq!(block.messages.len(), 1);
         assert_eq!(block.inconsistencies, 1);
-        let mut registry = Registry::new(REGISTRATION, config_account());
+        let mut registry = Registry::new(REGISTRATION, &[config_account()]);
         let changes = registry.apply_block(&block).unwrap();
         assert!(changes.is_empty());
         assert_eq!(registry.counts.inconsistencies, 1);
-        assert_eq!(registry.next_index(), 0);
-        assert_eq!(registry.root(), crate::registry::EMPTY_ROOT.clone());
-        assert_eq!(registry.config().unwrap().total_registrations, 0);
+        assert_eq!(registry.only().next_index(), 0);
+        assert_eq!(registry.only().root(), crate::registry::EMPTY_ROOT.clone());
+        assert_eq!(registry.only().config().unwrap().total_registrations, 0);
     }
 
     /// A `Register` for another registry's `tree_id` under the same program (sent to that
@@ -1027,7 +1107,7 @@ mod test {
         let block = read_block(
             &borsh::to_vec(&block).unwrap(),
             &REGISTRATION,
-            &config_account(),
+            &[config_account()],
         )
         .unwrap();
         assert_eq!(block.messages.len(), 1);
@@ -1036,11 +1116,88 @@ mod test {
             Message::Initialize { .. }
         ));
         assert_eq!(block.inconsistencies, 0);
-        let mut registry = Registry::new(REGISTRATION, config_account());
+        let mut registry = Mirror::new(config_account());
         assert!(registry.apply_block(&block).unwrap().is_empty());
         assert_eq!(registry.next_index(), 0);
         assert_eq!(registry.live().len(), 0);
         assert_eq!(registry.counts.register, 0);
         assert_eq!(registry.counts.inconsistencies, 0);
+    }
+    /// A Zone of two registries: every message carries the config PDA of its registry, a
+    /// registry the Zone does not carry is skipped without a word, and a `Register` of one
+    /// registry sent to the config of the other is an inconsistency.
+    #[test]
+    fn test_the_messages_of_every_registry_of_the_zone_are_read_and_tagged() {
+        use rln_layouts::label_seed;
+
+        use super::test_blocks::{
+            OWNER, mix_config_account, mix_initialize, mix_register, mix_tree_id, mix_tx,
+        };
+        let both = [config_account(), mix_config_account()];
+        let third_tree = owner_tree_id(OWNER.value(), &label_seed("third"));
+        let third_config = pda(&REGISTRATION, config_seed(&third_tree));
+        let third = Message::Register {
+            tree_id: third_tree,
+            id_commitment: [5; 32],
+            rate_limit: 100,
+            payer: [4; 32],
+            now_ms: 1,
+        };
+        // A mix `Register` sent to the relay registry's config.
+        let crossed = public_tx(
+            Actor::new(config_account(), REGISTRATION),
+            &borsh::to_vec(&mix_register(9)).unwrap(),
+        );
+        let transactions = vec![
+            registry_tx(&initialize()),
+            mix_tx(&mix_initialize()),
+            mix_tx(&mix_register(7)),
+            registry_tx(&register([1; 32])),
+            public_tx(
+                Actor::new(third_config, REGISTRATION),
+                &borsh::to_vec(&third).unwrap(),
+            ),
+            crossed,
+        ];
+        let receipts = vec![receipt(true); 6];
+        let block = lez_block(3, HashType([0; 32]), 1_000, transactions, receipts);
+        let payload = borsh::to_vec(&block).unwrap();
+        let read = read_block(&payload, &REGISTRATION, &both).unwrap();
+        assert_eq!(
+            read.messages
+                .iter()
+                .map(|m| (m.registry, variant_name(&m.message)))
+                .collect::<Vec<_>>(),
+            vec![
+                (config_account(), "Initialize"),
+                (mix_config_account(), "Initialize"),
+                (mix_config_account(), "Register"),
+                (config_account(), "Register"),
+            ]
+        );
+        assert_eq!(read.inconsistencies, 1);
+        // Both mirrors take their own: one leaf each.
+        let mut registry = Registry::new(REGISTRATION, &both);
+        let changes = registry.apply_block(&read).unwrap();
+        assert_eq!(
+            changes.iter().map(|c| c.tree_id).collect::<Vec<_>>(),
+            vec![tree_id(), mix_tree_id()]
+        );
+        assert_eq!(registry.counts.inconsistencies, 1);
+        // The relay registry alone: the mix messages are another registry's, and the crossed
+        // `Register` still reaches the relay config with another tree id.
+        let relay_only = read_block(&payload, &REGISTRATION, &[config_account()]).unwrap();
+        assert_eq!(relay_only.messages.len(), 2);
+        assert!(
+            relay_only
+                .messages
+                .iter()
+                .all(|m| m.registry == config_account())
+        );
+        assert_eq!(relay_only.inconsistencies, 1);
+        // The mix registry alone: the crossed `Register` names it but went to another account.
+        let mix_only = read_block(&payload, &REGISTRATION, &[mix_config_account()]).unwrap();
+        assert_eq!(mix_only.messages.len(), 2);
+        assert_eq!(mix_only.inconsistencies, 1);
     }
 }

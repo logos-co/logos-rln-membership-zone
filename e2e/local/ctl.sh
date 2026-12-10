@@ -42,8 +42,13 @@ zone_role_pid() {
     http=$(zone_role_http "$1")
     lsof -ti tcp:"${http##*:}" -sTCP:LISTEN 2>/dev/null | head -1 || true
 }
-# zone_at <role> <path>: the role's HTTP API.
-zone_at() { curl -sS -m 30 "http://$(zone_role_http "$1")$2"; }
+# zone_at <role> <path>: the role's HTTP API, about the env file's registry (lib.sh
+# `registry_query`). The rogue carries one registry of its own and is asked without a name.
+zone_at() {
+    local query=""
+    [ "$1" = rogue ] || query=$(registry_query)
+    curl -sS -m 30 "http://$(zone_role_http "$1")$2$query"
+}
 # zone_field <role> <jq filter>: one value out of the role's `/` summary.
 zone_field() { zone_at "$1" / | jq -r "$2"; }
 

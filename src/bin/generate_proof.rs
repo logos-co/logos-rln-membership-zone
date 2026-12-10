@@ -31,6 +31,10 @@ struct Args {
     /// A zone node's HTTP API (sequencer or indexer), asked when no `merkle_proof` is given.
     #[arg(long, default_value = "http://127.0.0.1:3000", env = "ZONE_URL")]
     zone_url: String,
+    /// The registry the membership is in, as the zone names it (its registry id, its config PDA
+    /// in hex or its `tree_id` in hex): needed when the zone carries several and is asked.
+    #[arg(long, env = "ZONE_REGISTRY")]
+    registry: Option<String>,
     /// The identity secret, 32 bytes little-endian in hex (`IDENTITY_SECRET_HASH` of
     /// `register_member`).
     #[arg(long, env = "RLN_IDENTITY_SECRET")]
@@ -129,9 +133,13 @@ async fn main() -> Result<()> {
         Some(json) => serde_json::from_str(json).context("merkle proof JSON")?,
         None => {
             let url = format!(
-                "{}/merkle_proof/{}",
+                "{}/merkle_proof/{}{}",
                 args.zone_url.trim_end_matches('/'),
-                args.id_commitment
+                args.id_commitment,
+                args.registry
+                    .as_deref()
+                    .map(|registry| format!("?registry={registry}"))
+                    .unwrap_or_default()
             );
             let response = reqwest::get(&url)
                 .await

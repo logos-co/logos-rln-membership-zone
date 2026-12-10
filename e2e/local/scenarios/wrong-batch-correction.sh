@@ -6,12 +6,13 @@
 #
 # The Correction response of the RFC ("a key published a wrong batch"), provoked without any hook in
 # the zone binary: a second sequencer, the `rogue` role of ctl.sh, runs on a copy of the sequencer's
-# data dir (same channel key, same Zone SDK checkpoint; its zone.json edited to name the other
-# registry, which the zone otherwise refuses) with REBUILD_TREE=true and a REGISTRY_ID (config PDA)
-# nothing on LEZ carries, so it mirrors an empty registry (no Initialize, no Register: the empty
-# tree at every LEZ block), finds every batch on the channel contradicted and honestly publishes a
-# "correction" from the first batch's block that states the empty root: from the chain's point of
-# view, a wrong batch under the accredited key. It is stopped as soon as that batch is adopted. The
+# data dir (same channel key, same Zone SDK checkpoint; its zone.json edited to name another set
+# of registries, which the zone otherwise refuses) with REBUILD_TREE=true and a REGISTRY_ID (config
+# PDA) nothing on LEZ carries, so it mirrors no tree at all (no Initialize, no Register), finds
+# every batch on the channel contradicted (they name trees it does not mirror) and honestly
+# publishes a "correction" from the first such batch's block that carries no entry: every tree
+# back to what it was before that block. From the chain's point of view, a wrong batch under the
+# accredited key. It is stopped as soon as that batch is adopted. The
 # real sequencer takes the entry into its view, finds the channel's root is not the tree's and
 # publishes a correction from the same `from` (`correction batch [`), superseding the wrong batch
 # and every root it re-covered; the indexer parks the wrong batch once Bedrock finalizes it
@@ -60,9 +61,9 @@ rm -rf "$rogue_dir"
 cp -R "$(zone_role_data sequencer)" "$rogue_dir"
 zone_start sequencer
 zone_wait_http sequencer 120
-# zone.json names the registry it follows (the config PDA, base58) and the zone refuses a
-# REGISTRY_ID that differs: the rogue's copy is made to name the empty registry.
-jq --arg r "$(hex_to_base58 "${ROGUE_REGISTRY_ID##*:}")" '.registry = $r' "$rogue_dir/zone.json" > "$rogue_dir/zone.json.tmp" \
+# zone.json names the registries it follows (their config PDAs, base58) and the zone refuses a
+# REGISTRY_ID that names another set: the rogue's copy is made to name the empty registry alone.
+jq --arg r "$(hex_to_base58 "${ROGUE_REGISTRY_ID##*:}")" '.registries = [$r]' "$rogue_dir/zone.json" > "$rogue_dir/zone.json.tmp" \
     && mv "$rogue_dir/zone.json.tmp" "$rogue_dir/zone.json"
 say "rogue: data dir copied from the sequencer ($rogue_dir), zone.json pointed at $ROGUE_REGISTRY_ID"
 
@@ -75,7 +76,7 @@ zone_wait_http rogue 120
 zone_wait_log rogue "$mark_rogue" 'the mirrored registry is dropped' 60 > /dev/null
 rogue_line=$(zone_wait_log rogue "$mark_rogue" 'correction batch \[' 300)
 read -r rogue_from rogue_to <<< "$(range_of "$rogue_line")"
-say "rogue: publishes the wrong batch [$rogue_from..$rogue_to] (root of an empty tree)"
+say "rogue: publishes the wrong batch [$rogue_from..$rogue_to] (no entry: every tree back to before block $rogue_from)"
 line=$(zone_wait_log sequencer "$mark_seq" 'channel entry msg .* adopted on Bedrock' 300)
 say "sequencer: $line"
 zone_stop rogue -KILL

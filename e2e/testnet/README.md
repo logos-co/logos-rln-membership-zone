@@ -4,31 +4,32 @@
 # The testnet target
 
 The zone against the Logos testnet 0.4. Real LGO, Bedrock finality in hours. `testnet.env`
-names the deployment and its `relay` registry, `testnet-mix.env` the `mix` registry of the same
-deployment; `run.sh` runs the whole flow with a PASS/FAIL table; `provision.sh` gives the target
-a funded LEZ payer; `parity.sh` checks the zone's registry against the program's on-chain
+names the deployment and works on its `relay` registry, `testnet-mix.env` on the `mix` registry
+of the same deployment; `run.sh` runs the whole flow with a PASS/FAIL table; `provision.sh`
+gives the target a funded LEZ payer; `parity.sh` checks the zone's registry against the program's on-chain
 `ConfigState`; the scenarios in `../scenarios/` register and prove. State lives under
 `e2e/testnet/state/` (gitignored): the payer wallet holds real funds and `state.json` the
 identity secrets of the registered memberships, back both up.
 
 ## The deployment and its registries
 
-One program (lez-rln `testnet-v04-2`, deployed 2026-12-10), two registries, each mirrored by a
-zone node of its own on its own Zone channel. Every script takes the env file of the registry
-it works on; the payer and `state.json` are shared, the memberships on record are kept per
-registry (`registries.<TREE_ID>.memberships.<leaf>`).
+One program (lez-rln `testnet-v04-2`, deployed 2026-12-10), two registries, both carried by ONE
+zone node on ONE Zone channel (`rln-membership-zone:testnet:v0.4-3`; the node's `REGISTRY_ID`
+names both). Every script takes the env file of the registry it works on and names that
+registry on every request to the zone (`?registry=<REGISTRY_ID>`, `lib.sh`); the zone, the
+payer and `state.json` are shared, the memberships on record are kept per registry
+(`registries.<TREE_ID>.memberships.<leaf>`).
 
-| Registry | Env file | Zone channel | Zone API (`ZONE_HTTP`) |
-| --- | --- | --- | --- |
-| `relay` (rate limit 100 to 600) | `testnet.env` (the default) | `rln-membership-zone:testnet:v0.4-2` | `127.0.0.1:3000` |
-| `mix` (rate limit 20 to 100) | `testnet-mix.env` | `rln-membership-zone:testnet:mix:v0.4-2` | `127.0.0.1:3010` |
+| Registry | Env file | `TREE_ID` |
+| --- | --- | --- |
+| `relay` (rate limit 100 to 600) | `testnet.env` (the default) | `b5ae3c94...11c1fe2b` |
+| `mix` (rate limit 20 to 100) | `testnet-mix.env` | `caaa455b...843cea8c` |
 
-`ZONE_HTTP` in the environment wins over both files, for a zone on another port:
-`ZONE_HTTP=127.0.0.1:3020 bash e2e/testnet/run.sh parity e2e/testnet/testnet-mix.env`.
+`ZONE_HTTP` in the environment wins over the files, for a zone on another port:
+`ZONE_HTTP=127.0.0.1:3010 bash e2e/testnet/run.sh parity e2e/testnet/testnet-mix.env`.
 
-Verified on the box 2026-12-10, both registries: parity before and after, one registration
-(leaf 0, in a batch within minutes, the payer as its `holder`), the proof verified and the
-tampered one refused, and each zone holding its own leaf only.
+Both registries hold one membership each (leaf 0, registered 2026-12-10, when each registry
+still had a Zone channel of its own: `v0.4-2` and `mix:v0.4-2`, abandoned since).
 
 A `state.json` written before the memberships were kept per registry has them at the top-level
 `memberships`, which names no registry; the scripts leave them there and do not read them. One
@@ -42,9 +43,10 @@ jq --arg t "$T" --arg l "$L" '.registries[$t].memberships[$l] = .memberships[$l]
 
 ## Prepare the box
 
-1. The zone running on the box (the repository README, "Run it"; "As a service" for one node
-   per registry): the sequencer, or an indexer for `parity.sh` alone. Its configuration names
-   the same program and registry as the env file; the scripts read its API (`ZONE_HTTP`).
+1. The zone running on the box (the repository README, "Run it" and "As a service"): the
+   sequencer, or an indexer for `parity.sh` alone. Its configuration names the same program as
+   the env file and carries the env file's registry among its own; the scripts read its API
+   (`ZONE_HTTP`).
    Build its bins beside it:
 
    ```bash
@@ -128,7 +130,7 @@ still holds the notes it spent.
 
 ```bash
 bash e2e/testnet/parity.sh                              # e2e/testnet/testnet.env, the relay registry
-bash e2e/testnet/parity.sh e2e/testnet/testnet-mix.env  # the mix registry and its zone
+bash e2e/testnet/parity.sh e2e/testnet/testnet-mix.env  # the mix registry, on the same zone
 bash e2e/testnet/parity.sh path/to/other.env            # another registry or zone node (CONFIG_PDA, ZONE_HTTP)
 ```
 

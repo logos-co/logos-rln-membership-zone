@@ -23,6 +23,8 @@
 #             is created at (LEZ_FIRST_SLOT). Builds sequencer_service if run.sh has not.
 #   program   deploy the registration program and initialize the registry from the payer
 #             (run_setup); records the program, registry id, config PDA and tree id in state.json
+#   program-mix  initialize a second registry (`mix`, rate limit 20 to 100) on the same program;
+#             the zone carries both on its one channel (zone.env names both in REGISTRY_ID)
 #   zone-env  write zone.env for the zone node and print how to run it
 #   status    what runs where
 #   down      stop the LEZ sequencer and the dev node; `down -v` also wipes the chain, the
@@ -51,6 +53,7 @@ LEZ_BLOCK_TIME="${LEZ_BLOCK_TIME:-2s}"           # must stay under posting_timeo
 LEZ_STALE_REFUND_SLOTS="${LEZ_STALE_REFUND_SLOTS:-50}"
 LEZ_GENESIS_BALANCE="${LEZ_GENESIS_BALANCE:-10000000000000}"
 LEZ_RLN_TREE_LABEL="${LEZ_RLN_TREE_LABEL:-relay}"
+LEZ_RLN_MIX_LABEL="${LEZ_RLN_MIX_LABEL:-mix}"
 # The dev node's funded wallet key (bedrock/node-config.yaml `funding_pk`, the LEZ Justfile's
 # BEDROCK_FUNDING_PUBLIC_KEY; 48 notes of 1e6 at genesis): pays the LEZ channel and its
 # inscriptions AND the zone's batches. Two spenders on one key sometimes pick the same note:
@@ -239,10 +242,47 @@ step_program() {
     say "program: registry $(state_get registry_id) (config PDA $config_pda, owner $owner)"
 }
 
+# The second registry of the Zone, `mix`: the same owner under another label, on the program
+# just deployed (LEZ_RLN_REGISTRATION_PROGRAM_ID names it, so run_setup deploys nothing), with
+# its own rate-limit range. state.json keeps it under the `mix_` keys; local-mix.env reads them.
+step_program_mix() {
+    local payer run_setup out program tree config_pda
+    if [ -n "$(state_get mix_registry_id)" ]; then
+        say "program: second registry $(state_get mix_registry_id) (tree $(state_get mix_tree_id))"
+        return 0
+    fi
+    payer=$(state_get payer); program=$(state_get registration_program_hex)
+    [ -n "$payer" ] && [ -n "$program" ] || die "no program on record: run the program step first"
+    run_setup=$(lez_rln_bin run_setup)
+    write_wallet_config
+    say "program: initializing the second registry '$LEZ_RLN_MIX_LABEL' on the same program"
+    out=$(cd "$LEZ_RLN_CHECKOUT/lez-rln" \
+        && HOME="$PAYER_WALLET" LEE_WALLET_HOME_DIR="$PAYER_WALLET" LEE_WALLET_PASSWORD="" \
+           LEZ_RLN_PAYER="$payer" LEZ_RLN_TREE_LABEL="$LEZ_RLN_MIX_LABEL" LEZ_RLN_GAS_LIMIT="$LEZ_RLN_GAS_LIMIT" \
+           LEZ_RLN_REGISTRATION_PROGRAM_ID="$program" \
+           LEZ_RLN_MIN_RATE_LIMIT=20 LEZ_RLN_MAX_RATE_LIMIT=100 \
+           LEZ_RLN_ACTIVE_DURATION_SECS="${LEZ_RLN_ACTIVE_DURATION_SECS:-3600}" \
+           LEZ_RLN_GRACE_PERIOD_DURATION_SECS="${LEZ_RLN_GRACE_PERIOD_DURATION_SECS:-600}" \
+           "$run_setup" 2>&1) || { printf '%s\n' "$out" > "$E2E_STATE/run_setup_mix.log"; die "run_setup failed: see $E2E_STATE/run_setup_mix.log"; }
+    printf '%s\n' "$out" > "$E2E_STATE/run_setup_mix.log"
+    field() { printf '%s\n' "$out" | sed -n "s/^$1: *//p" | tail -n 1; }
+    tree=$(field 'Tree id'); config_pda=$(field 'Config account')
+    [ -n "$tree" ] && [ -n "$config_pda" ] || die "run_setup did not print the tree id and config lines"
+    [ "$(field 'Registration program')" = "$program" ] \
+        || die "run_setup worked on program $(field 'Registration program'), not on $program"
+    [ "$tree" != "$(state_get tree_id)" ] || die "the second registry has the first one's tree id"
+    state_set mix_tree_id "$tree"
+    state_set mix_config_pda "$config_pda"
+    state_set mix_registry_id "logos:local:$(base58_to_hex "$config_pda")"
+    say "program: second registry $(state_get mix_registry_id) (config PDA $config_pda, tree $tree)"
+}
+
 step_zone_env() {
     local program registry first
     program=$(state_get registration_program); registry=$(state_get registry_id); first=$(state_get lez_first_slot)
     [ -n "$program" ] && [ -n "$registry" ] && [ -n "$first" ] || die "no registry on record: run the program step"
+    # One Zone channel for every registry of the stack.
+    [ -z "$(state_get mix_registry_id)" ] || registry="$registry,$(state_get mix_registry_id)"
     cat > "$ZONE_ENV" <<EOF
 # The zone node on the local stack, written by e2e/local/stack.sh zone-env (the keys of
 # .env.example). STALE_REFUND_SLOTS is short here: the dev node's epoch rotates often enough that
@@ -305,7 +345,8 @@ case "$STEP" in
     lez) step_lez ;;
     program) step_program ;;
     zone-env) step_zone_env ;;
-    all) step_check; step_bedrock; step_payer; step_lez; step_program; step_zone_env ;;
+    program-mix) step_program_mix ;;
+    all) step_check; step_bedrock; step_payer; step_lez; step_program; step_program_mix; step_zone_env ;;
     status) step_status ;;
     down) step_down "$@" ;;
     *) die "unknown step $STEP (check|bedrock|payer|lez|program|zone-env|all|status|down [-v])" ;;

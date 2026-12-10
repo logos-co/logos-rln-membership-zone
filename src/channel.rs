@@ -4,9 +4,10 @@
 //! the same head, and the parent of the next inscription is the view's last entry.
 //!
 //! A replay applies one batch the way LEZ applies one block: the batch must chain on the
-//! statement (`from_lez_block_id` continues it), its changes must replay to its `root_after`,
-//! and the derivation (the indexer's own tree mirrored from LEZ) must agree with that root. A
-//! batch that fails parks: the statement freezes and every later entry parks after it.
+//! statement (`from_lez_block_id` continues it), every entry's changes must replay on its tree
+//! to its `root_after`, and the derivation (the indexer's own trees mirrored from LEZ) must
+//! agree with the root of every tree. A batch that fails parks, whatever tree failed: the
+//! statement freezes and every later entry parks after it, for every registry of the channel.
 //!
 //! A correction (RFC "Failure Handling") is a batch that starts inside the span the channel
 //! already covers: the sequencer says the channel's statements from that block on were wrong
@@ -18,7 +19,7 @@
 //! statement too, and supersedes every applied batch whose span it re-covers: their roots are
 //! not valid any more. Its size is the changes since the first wrong batch, not the whole tree.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -30,8 +31,8 @@ use tracing::warn;
 use zerokit_utils::merkle_tree::{OptimalMerkleTree, ZerokitMerkleTree};
 
 use crate::{
-    batch::{Batch, Change, Kind},
-    registry::{empty_tree, fr_from_bytes_le, fr_to_bytes_le, proof_at, short},
+    batch::{Batch, Change, FIRST_TREE_NUMBER, Kind, TreeEntry},
+    registry::{EMPTY_ROOT, empty_tree, fr_from_bytes_le, fr_to_bytes_le, proof_at, short},
 };
 
 /// One inscription on the channel's message lineage.
@@ -56,24 +57,18 @@ impl ChannelEntry {
     }
 }
 
-/// What the channel states so far: the LEZ block its newest applied batch covers to and the
-/// root it states there; the next batch must chain on it.
+/// What the channel states so far: the LEZ block its newest applied batch covers to; the next
+/// batch must chain on it. The roots it states there are those of the trees replayed so far
+/// (`ReplayTree::roots`): a batch names only the trees it changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Statement {
     pub to_lez_block_id: u64,
-    #[serde(with = "hex::serde")]
-    pub root: [u8; 32],
 }
 
 impl From<&Batch> for Statement {
     fn from(batch: &Batch) -> Self {
-        let mut root = [0u8; 32];
-        if batch.root_after.len() == 32 {
-            root.copy_from_slice(&batch.root_after);
-        }
         Self {
             to_lez_block_id: batch.to_lez_block_id,
-            root,
         }
     }
 }
@@ -96,18 +91,29 @@ pub enum PublishRecord {
 #[derive(Debug, Clone, PartialEq, thiserror::Error, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum BatchIngestError {
-    /// No batch, or a change that is not one (a leaf that is not 32 bytes, a change without a
-    /// kind).
+    /// No batch, an entry that is not one (a `tree_id` or a root that is not 32 bytes, a tree
+    /// number the registry does not have, entries out of order) or a change that is not one (a
+    /// leaf that is not 32 bytes, a change without a kind).
     #[error("Failed to deserialize the batch: {0}")]
     Deserialize(String),
     #[error("Unexpected block id: expected {expected}, got {got}")]
     UnexpectedBlockId { expected: u64, got: u64 },
-    /// The changes replay to `computed`, the batch states `stated`.
-    #[error("Hash mismatch: computed {computed}, stated {stated}")]
-    HashMismatch { computed: String, stated: String },
-    /// The tree mirrored from LEZ says `derived` at `to_lez_block_id`.
-    #[error("Derivation mismatch: derived {derived}, stated {stated}")]
-    DerivationMismatch { derived: String, stated: String },
+    /// The changes of the entry of `tree_id` replay to `computed`, the entry states `stated`.
+    #[error("Hash mismatch on tree {tree_id}: computed {computed}, stated {stated}")]
+    HashMismatch {
+        tree_id: String,
+        computed: String,
+        stated: String,
+    },
+    /// The tree of `tree_id` mirrored from LEZ is at `derived` at `to_lez_block_id`, the
+    /// channel states `stated` (the tree's root after the batch; the empty tree's for a tree no
+    /// batch named yet). A tree the derivation does not mirror has no `derived` root.
+    #[error("Derivation mismatch on tree {tree_id}: derived {derived}, stated {stated}")]
+    DerivationMismatch {
+        tree_id: String,
+        derived: String,
+        stated: String,
+    },
     #[error("LEZ not read up to block {to} yet")]
     LezNotRead { to: u64 },
 }
@@ -122,8 +128,8 @@ impl BatchIngestError {
 /// Outcome of feeding a batch to a statement.
 #[derive(Debug, PartialEq)]
 pub enum AcceptOutcome {
-    /// Chained and applied; the statement advances.
-    Applied(Vec<Change>),
+    /// Chained and applied; the statement advances. The batch's entries.
+    Applied(Vec<TreeEntry>),
     /// A duplicate re-delivery of an already-applied batch. No state change.
     AlreadyApplied,
     /// Did not chain or failed to apply; the statement stays frozen.
@@ -145,11 +151,12 @@ pub struct StallReason {
     pub orphans_since: u64,
 }
 
-/// What the tree mirrored from LEZ is at a block: the indexer's own derivation (RFC
-/// "Derivation Rules"). The sequencer has none (`None`): its batches are its own tree's roots.
+/// What the trees mirrored from LEZ are at a block: the indexer's own derivation (RFC
+/// "Derivation Rules"). The sequencer has none (`None`): its batches are its own trees' roots.
 pub trait Derivation {
-    /// The tree's root at `to_lez_block_id`; `None` while LEZ is not read that far.
-    fn derived_root_at(&self, to_lez_block_id: u64) -> Option<[u8; 32]>;
+    /// The root of every registry's tree at `to_lez_block_id`, by `tree_id` (a registry whose
+    /// `Initialize` was not read yet has no tree); `None` while LEZ is not read that far.
+    fn derived_roots_at(&self, to_lez_block_id: u64) -> Option<BTreeMap<[u8; 32], [u8; 32]>>;
 }
 
 /// Whether `batch` corrects a channel whose statement is `statement`: it starts inside the
@@ -158,11 +165,13 @@ pub fn is_correction(statement: Option<&Statement>, batch: &Batch) -> bool {
     statement.is_some_and(|s| batch.from_lez_block_id <= s.to_lez_block_id)
 }
 
-/// `base` after `batch`, and the derivation, if any, agrees. `base` is the tree the batch
-/// replays on: the tree at `statement` for a batch that chains on it (the empty tree for the
-/// first batch, on `first_lez_block_id`), the tree the channel states at `from - 1` for a
+/// `base` after `batch`, and the derivation, if any, agrees. `base` holds the trees the batch
+/// replays on: the trees at `statement` for a batch that chains on it (none for the first
+/// batch, on `first_lez_block_id`), the trees the channel states at `from - 1` for a
 /// correction (`None` when no applied batch ends there: the correction does not chain). A
-/// batch may not end before it starts or before the statement.
+/// batch may not end before it starts or before the statement. Its entries are in increasing
+/// `tree_id` then `tree_number`, one per tree at most; every entry replays to its own root; the
+/// derivation must hold the same root for every tree either side knows.
 fn apply_batch(
     first_lez_block_id: u64,
     statement: Option<&Statement>,
@@ -187,67 +196,118 @@ fn apply_batch(
             got: from,
         });
     }
-    if batch.root_after.len() != 32 {
-        return Err(BatchIngestError::Deserialize(format!(
-            "root_after is {} bytes, not 32",
-            batch.root_after.len()
-        )));
-    }
-    let stated = Statement::from(batch).root;
     let mut next = base.clone();
-    next.apply(&batch.changes)
-        .map_err(|e| BatchIngestError::Deserialize(format!("{e:#}")))?;
-    let computed = next.root();
-    if computed != stated {
-        return Err(BatchIngestError::HashMismatch {
-            computed: hex::encode(computed),
-            stated: hex::encode(stated),
-        });
+    let mut previous: Option<([u8; 32], u32)> = None;
+    for entry in &batch.entries {
+        let Some(tree_id) = entry.tree() else {
+            return Err(BatchIngestError::Deserialize(format!(
+                "an entry's tree_id is {} bytes, not 32",
+                entry.tree_id.len()
+            )));
+        };
+        let Some(stated) = entry.root() else {
+            return Err(BatchIngestError::Deserialize(format!(
+                "root_after of tree {} is {} bytes, not 32",
+                hex::encode(tree_id),
+                entry.root_after.len()
+            )));
+        };
+        if entry.tree_number != FIRST_TREE_NUMBER {
+            return Err(BatchIngestError::Deserialize(format!(
+                "tree {} has no tree number {}",
+                hex::encode(tree_id),
+                entry.tree_number
+            )));
+        }
+        if previous.is_some_and(|p| p >= (tree_id, entry.tree_number)) {
+            return Err(BatchIngestError::Deserialize(format!(
+                "the entry of tree {} is out of order or repeated",
+                hex::encode(tree_id)
+            )));
+        }
+        previous = Some((tree_id, entry.tree_number));
+        next.apply(&tree_id, &entry.changes)
+            .map_err(|e| BatchIngestError::Deserialize(format!("{e:#}")))?;
+        let computed = next.root_of(&tree_id);
+        if computed != stated {
+            return Err(BatchIngestError::HashMismatch {
+                tree_id: hex::encode(tree_id),
+                computed: hex::encode(computed),
+                stated: hex::encode(stated),
+            });
+        }
     }
     if let Some(derivation) = derivation {
-        match derivation.derived_root_at(batch.to_lez_block_id) {
-            None => {
-                return Err(BatchIngestError::LezNotRead {
-                    to: batch.to_lez_block_id,
-                });
-            }
-            Some(derived) if derived != stated => {
+        let Some(derived) = derivation.derived_roots_at(batch.to_lez_block_id) else {
+            return Err(BatchIngestError::LezNotRead {
+                to: batch.to_lez_block_id,
+            });
+        };
+        // Every tree the channel has named must be one the derivation mirrors, at the same
+        // root; a tree the derivation mirrors and no batch named yet must still be empty.
+        let stated = next.roots();
+        for tree_id in stated.keys().chain(derived.keys()) {
+            let ours = derived.get(tree_id);
+            let theirs = stated.get(tree_id).copied().unwrap_or(*EMPTY_ROOT);
+            if ours != Some(&theirs) && !(ours.is_none() && !stated.contains_key(tree_id)) {
                 return Err(BatchIngestError::DerivationMismatch {
-                    derived: hex::encode(derived),
-                    stated: hex::encode(stated),
+                    tree_id: hex::encode(tree_id),
+                    derived: ours.map_or_else(|| "no such registry".into(), hex::encode),
+                    stated: hex::encode(theirs),
                 });
             }
-            Some(_) => {}
         }
     }
     Ok(next)
 }
 
-/// The tree the batches replay to: in memory, replayed from the final tier on start. The tree
-/// at the newest applied batch is the one a Module proves against (its root is a valid root).
-/// The leaves set are kept by index, so a correction can state the difference between two
-/// trees.
+/// One registry's tree as the batches replay it. The leaves set are kept by index, so a
+/// correction can state the difference between two trees.
 #[derive(Clone)]
-pub struct ReplayTree {
+struct OneTree {
     tree: OptimalMerkleTree<PoseidonHash>,
     leaves: BTreeMap<u64, [u8; 32]>,
 }
 
+/// The trees the batches replay to, one per registry a batch has named, by `tree_id`: in
+/// memory, replayed from the final tier on start. A registry's tree at the newest applied batch
+/// is the one a Module proves against (its root is a valid root). A registry no batch named yet
+/// has the empty tree.
+#[derive(Clone)]
+pub struct ReplayTree {
+    trees: BTreeMap<[u8; 32], OneTree>,
+}
+
 impl ReplayTree {
-    /// The empty tree, what every registry starts from.
+    /// No tree yet: every registry starts from the empty tree.
     pub fn empty() -> Self {
         Self {
-            tree: empty_tree(),
-            leaves: BTreeMap::new(),
+            trees: BTreeMap::new(),
         }
     }
 
-    pub fn root(&self) -> [u8; 32] {
-        fr_to_bytes_le(&self.tree.root())
+    /// The root of the tree of `tree_id`: the empty tree's while no batch named it.
+    pub fn root_of(&self, tree_id: &[u8; 32]) -> [u8; 32] {
+        self.trees
+            .get(tree_id)
+            .map_or(*EMPTY_ROOT, |one| fr_to_bytes_le(&one.tree.root()))
     }
 
-    /// Apply a batch's changes: an insert sets the leaf, a removal empties it.
-    pub fn apply(&mut self, changes: &[Change]) -> Result<()> {
+    /// The root of every tree a batch has named, by `tree_id`.
+    pub fn roots(&self) -> BTreeMap<[u8; 32], [u8; 32]> {
+        self.trees
+            .iter()
+            .map(|(tree_id, one)| (*tree_id, fr_to_bytes_le(&one.tree.root())))
+            .collect()
+    }
+
+    /// Apply an entry's changes to the tree of `tree_id`: an insert sets the leaf, a removal
+    /// empties it.
+    pub fn apply(&mut self, tree_id: &[u8; 32], changes: &[Change]) -> Result<()> {
+        let one = self.trees.entry(*tree_id).or_insert_with(|| OneTree {
+            tree: empty_tree(),
+            leaves: BTreeMap::new(),
+        });
         for change in changes {
             match &change.kind {
                 Some(Kind::Insert(insert)) => {
@@ -257,16 +317,16 @@ impl ReplayTree {
                         .try_into()
                         .context("a leaf that is not 32 bytes")?;
                     let leaf = fr_from_bytes_le(&bytes)?;
-                    self.tree
+                    one.tree
                         .set(insert.leaf_index as usize, leaf)
                         .with_context(|| format!("insert leaf {}", insert.leaf_index))?;
-                    self.leaves.insert(insert.leaf_index, bytes);
+                    one.leaves.insert(insert.leaf_index, bytes);
                 }
                 Some(Kind::Remove(remove)) => {
-                    self.tree
+                    one.tree
                         .delete(remove.leaf_index as usize)
                         .with_context(|| format!("remove leaf {}", remove.leaf_index))?;
-                    self.leaves.remove(&remove.leaf_index);
+                    one.leaves.remove(&remove.leaf_index);
                 }
                 None => bail!("a change has no kind"),
             }
@@ -274,28 +334,63 @@ impl ReplayTree {
         Ok(())
     }
 
-    /// The changes that take this tree to one whose leaves are `target`: removals of the
-    /// leaves `target` lacks, then insertions of the leaves it sets differently, by index.
-    pub fn changes_to(&self, target: &BTreeMap<u64, [u8; 32]>) -> Vec<Change> {
-        let mut changes: Vec<Change> = self
-            .leaves
-            .keys()
-            .filter(|index| !target.contains_key(index))
-            .map(|index| Change::remove(*index))
-            .collect();
-        changes.extend(
-            target
-                .iter()
-                .filter(|(index, leaf)| self.leaves.get(index) != Some(leaf))
-                .map(|(index, leaf)| Change::insert(*index, leaf.to_vec())),
-        );
-        changes
+    /// Apply every entry of a batch, each on its tree. An entry that is not one (a `tree_id`
+    /// that is not 32 bytes) fails.
+    pub fn apply_entries(&mut self, entries: &[TreeEntry]) -> Result<()> {
+        for entry in entries {
+            let tree_id = entry.tree().context("a tree_id that is not 32 bytes")?;
+            self.apply(&tree_id, &entry.changes)?;
+        }
+        Ok(())
     }
 
-    /// The Merkle proof of the leaf at `leaf_index` at this tree's root, if the leaf is set:
-    /// the leaf and the path from it up.
-    pub fn proof(&self, leaf_index: u64) -> Option<([u8; 32], RLNMerkleProof)> {
-        proof_at(&self.tree, leaf_index)
+    /// The changes that take these trees to ones whose leaves are `target`, per tree in
+    /// increasing `tree_id`: removals of the leaves `target` lacks, then insertions of the
+    /// leaves it sets differently, by index. A tree neither side changes is left out; a tree
+    /// `target` lacks is emptied.
+    pub fn changes_to(
+        &self,
+        target: &BTreeMap<[u8; 32], BTreeMap<u64, [u8; 32]>>,
+    ) -> BTreeMap<[u8; 32], Vec<Change>> {
+        let none = BTreeMap::new();
+        let tree_ids: BTreeSet<&[u8; 32]> = self.trees.keys().chain(target.keys()).collect();
+        tree_ids
+            .into_iter()
+            .filter_map(|tree_id| {
+                let held = self.trees.get(tree_id).map_or(&none, |one| &one.leaves);
+                let wanted = target.get(tree_id).unwrap_or(&none);
+                let mut changes: Vec<Change> = held
+                    .keys()
+                    .filter(|index| !wanted.contains_key(index))
+                    .map(|index| Change::remove(*index))
+                    .collect();
+                changes.extend(
+                    wanted
+                        .iter()
+                        .filter(|(index, leaf)| held.get(index) != Some(leaf))
+                        .map(|(index, leaf)| Change::insert(*index, leaf.to_vec())),
+                );
+                (!changes.is_empty()).then_some((*tree_id, changes))
+            })
+            .collect()
+    }
+
+    /// The root of the tests' one registry (`lez::test_blocks::tree_id`).
+    #[cfg(test)]
+    pub fn root(&self) -> [u8; 32] {
+        self.root_of(&crate::lez::test_blocks::tree_id())
+    }
+
+    /// `changes` applied to the tree of the tests' one registry.
+    #[cfg(test)]
+    pub fn apply_changes(&mut self, changes: &[Change]) -> Result<()> {
+        self.apply(&crate::lez::test_blocks::tree_id(), changes)
+    }
+
+    /// The Merkle proof of the leaf at `leaf_index` of the tree of `tree_id` at its root, if
+    /// the leaf is set: the leaf and the path from it up.
+    pub fn proof(&self, tree_id: &[u8; 32], leaf_index: u64) -> Option<([u8; 32], RLNMerkleProof)> {
+        proof_at(&self.trees.get(tree_id)?.tree, leaf_index)
     }
 }
 
@@ -303,8 +398,8 @@ impl ReplayTree {
 struct Replayed {
     state: ReplayTree,
     statement: Option<Statement>,
-    /// The batch's changes, when the replay applied it; the error when it did not.
-    outcome: Result<Vec<Change>, BatchIngestError>,
+    /// The batch's entries, when the replay applied it; the error when it did not.
+    outcome: Result<Vec<TreeEntry>, BatchIngestError>,
 }
 
 /// A finalized entry as the final tier keeps it.
@@ -457,7 +552,7 @@ impl ZoneChain {
     /// The outcome of every view entry, in view order.
     pub fn view_outcomes(
         &self,
-    ) -> impl Iterator<Item = (&ChannelEntry, &Result<Vec<Change>, BatchIngestError>)> {
+    ) -> impl Iterator<Item = (&ChannelEntry, &Result<Vec<TreeEntry>, BatchIngestError>)> {
         self.view
             .iter()
             .zip(self.replayed.iter().map(|r| &r.outcome))
@@ -470,13 +565,13 @@ impl ZoneChain {
             .map_or(self.final_statement.as_ref(), |r| r.statement.as_ref())
     }
 
-    /// The tree at the head statement: the final state replayed over the view, the tree of the
-    /// newest applied batch, whose root is the newest valid root.
+    /// The trees at the head statement: the final state replayed over the view, the trees of the
+    /// newest applied batch, whose roots are the newest valid roots.
     pub fn head_state(&self) -> &ReplayTree {
         self.replayed.last().map_or(&self.final_state, |r| &r.state)
     }
 
-    /// The root the head's replay is at.
+    /// The root the head's replay is at, for the tests' one registry.
     #[cfg(test)]
     pub fn head_root(&self) -> [u8; 32] {
         self.head_state().root()
@@ -525,8 +620,8 @@ impl ZoneChain {
         superseded
     }
 
-    /// The tree the channel states at LEZ block `from - 1`, for a batch starting at `from`:
-    /// the empty tree for the registry's first block, else the tree after the applied batch
+    /// The trees the channel states at LEZ block `from - 1`, for a batch starting at `from`:
+    /// no tree at the channel's first block, else the trees after the applied batch
     /// ending at `from - 1` in the effective lineage (the applied batches less the ones a
     /// later correction re-covered); `None` when no batch ends there. Over the final tier
     /// and the replays so far, or the final tier alone (`final_only`, for a batch finalizing).
@@ -585,7 +680,7 @@ impl ZoneChain {
             Held::Final => {
                 let mut tree = ReplayTree::empty();
                 for (_, batch) in &effective {
-                    tree.apply(&batch.changes).ok()?;
+                    tree.apply_entries(&batch.entries).ok()?;
                 }
                 Some(tree)
             }
@@ -881,7 +976,7 @@ impl ZoneChain {
         msg: [u8; 32],
         l1_slot: u64,
         derivation: Option<&dyn Derivation>,
-    ) -> Result<Vec<Change>, BatchIngestError> {
+    ) -> Result<Vec<TreeEntry>, BatchIngestError> {
         let base = self.base_for(batch, true);
         match apply_batch(
             self.first_lez_block_id,
@@ -894,7 +989,7 @@ impl ZoneChain {
                 self.final_state = state;
                 self.final_statement = Some(Statement::from(batch));
                 self.stall = None;
-                Ok(batch.changes.clone())
+                Ok(batch.entries.clone())
             }
             Err(error) if error.is_retryable() => Err(error),
             Err(error) => {
@@ -1021,7 +1116,7 @@ impl ZoneChain {
                     base.as_ref(),
                     derivation,
                 )
-                .map(|next| (next, Statement::from(batch), batch.changes.clone()))
+                .map(|next| (next, Statement::from(batch), batch.entries.clone()))
             }
             None => Err(BatchIngestError::Deserialize(
                 "the inscription is not a batch".into(),
@@ -1045,7 +1140,7 @@ impl ZoneChain {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::registry::EMPTY_ROOT;
+    use crate::lez::test_blocks::tree_id;
 
     fn msg(n: u8) -> MsgId {
         MsgId::from([n; 32])
@@ -1060,13 +1155,13 @@ mod test {
     /// A batch of `changes` over LEZ blocks `from..=to`, its root the replay of `before`.
     fn batch(from: u64, to: u64, changes: Vec<Change>, before: &ReplayTree) -> Batch {
         let mut tree = before.clone();
-        tree.apply(&changes).unwrap();
-        Batch {
-            from_lez_block_id: from,
-            to_lez_block_id: to,
-            changes,
-            root_after: tree.root().to_vec(),
-        }
+        tree.apply_changes(&changes).unwrap();
+        Batch::of(from, to, changes, tree.root().to_vec())
+    }
+
+    /// The root `batch` states for the tests' registry.
+    fn stated(batch: &Batch) -> [u8; 32] {
+        batch.root_after().try_into().expect("an entry with a root")
     }
 
     fn entry(n: u8, parent: u8, batch: Option<Batch>) -> ChannelEntry {
@@ -1088,17 +1183,17 @@ mod test {
     }
 
     impl Derivation for Oracle {
-        fn derived_root_at(&self, to: u64) -> Option<[u8; 32]> {
+        fn derived_roots_at(&self, to: u64) -> Option<BTreeMap<[u8; 32], [u8; 32]>> {
             if to > self.read_to {
                 return None;
             }
-            Some(
-                self.roots
-                    .iter()
-                    .rev()
-                    .find(|(block, _)| *block <= to)
-                    .map_or(*EMPTY_ROOT, |(_, root)| *root),
-            )
+            let root = self
+                .roots
+                .iter()
+                .rev()
+                .find(|(block, _)| *block <= to)
+                .map_or(*EMPTY_ROOT, |(_, root)| *root);
+            Some(BTreeMap::from([(tree_id(), root)]))
         }
     }
 
@@ -1109,7 +1204,7 @@ mod test {
         let b1 = batch(1, 3, vec![Change::insert(0, leaf(1))], &empty);
         let one = {
             let mut t = empty.clone();
-            t.apply(&b1.changes).unwrap();
+            t.apply_changes(&b1.changes()).unwrap();
             t
         };
         let b2 = batch(4, 5, vec![Change::insert(1, leaf(2))], &one);
@@ -1133,7 +1228,7 @@ mod test {
         // The SDK reports the next one adopted.
         chain.apply_extension(vec![entry(2, 1, Some(b2.clone()))], None);
         assert_eq!(chain.view().len(), 2);
-        assert_eq!(chain.head_root(), Statement::from(&b2).root);
+        assert_eq!(chain.head_root(), stated(&b2));
         assert!(chain.check_for_gaps_in_lineage().is_none());
 
         // Persist and restore the view.
@@ -1151,7 +1246,7 @@ mod test {
         assert_eq!(chain.final_entries().len(), 2);
         assert!(chain.view().is_empty());
         assert_eq!(chain.final_statement().unwrap().to_lez_block_id, 5);
-        assert_eq!(chain.head_root(), Statement::from(&b2).root);
+        assert_eq!(chain.head_root(), stated(&b2));
         // Re-delivered: already applied.
         assert_eq!(
             chain.apply_finalized(entry(2, 1, Some(b2)), 500, None),
@@ -1184,12 +1279,7 @@ mod test {
         let republished = ChannelEntry {
             msg: msg(8),
             parent: msg(7),
-            batch: Some(Batch {
-                from_lez_block_id: 3,
-                to_lez_block_id: 3,
-                changes: vec![],
-                root_after: b1.root_after.clone(),
-            }),
+            batch: Some(Batch::of(3, 3, vec![], b1.root_after().clone())),
         };
         assert_eq!(
             chain.record_publish(republished, None),
@@ -1201,14 +1291,14 @@ mod test {
     fn test_the_indexer_decides_parks_the_final_tier_and_retries_the_view() {
         let empty = ReplayTree::empty();
         let b1 = batch(1, 2, vec![Change::insert(0, leaf(1))], &empty);
-        let root_1 = Statement::from(&b1).root;
+        let root_1 = stated(&b1);
         let one = {
             let mut t = empty.clone();
-            t.apply(&b1.changes).unwrap();
+            t.apply_changes(&b1.changes()).unwrap();
             t
         };
         let b2 = batch(3, 4, vec![Change::insert(1, leaf(2))], &one);
-        let root_2 = Statement::from(&b2).root;
+        let root_2 = stated(&b2);
         let mut oracle = Oracle {
             roots: vec![(2, root_1), (4, root_2)],
             read_to: 0,
@@ -1244,7 +1334,7 @@ mod test {
 
         // A batch that states a root LEZ does not give: parked in the view, and a gap after it.
         let mut wrong = batch(5, 5, vec![], &one);
-        wrong.root_after = vec![9; 32];
+        wrong.set_entry(vec![], vec![9; 32]);
         oracle.read_to = 6;
         chain.apply_extension(vec![entry(3, 2, Some(wrong.clone()))], Some(&oracle));
         let outcomes: Vec<_> = chain.view_outcomes().map(|(_, o)| o.clone()).collect();
@@ -1290,12 +1380,7 @@ mod test {
         let stall = chain.stall().unwrap();
         assert_eq!(stall.msg, [3; 32]);
         assert_eq!(stall.l1_slot, 200);
-        let b4 = Batch {
-            from_lez_block_id: 6,
-            to_lez_block_id: 6,
-            changes: vec![],
-            root_after: root_2.to_vec(),
-        };
+        let b4 = Batch::of(6, 6, vec![], root_2.to_vec());
         let later = chain.apply_finalized(entry(4, 3, Some(b4)), 300, Some(&oracle));
         assert!(matches!(later, Some(AcceptOutcome::Parked(_))));
         assert_eq!(chain.stall().unwrap().orphans_since, 1);
@@ -1337,12 +1422,12 @@ mod test {
         chain.apply_extension(vec![entry(4, 3, None)], None);
         assert_eq!(chain.check_for_gaps_in_lineage().unwrap().msg, msg(4));
         // A short leaf does not apply: the replay says so, nothing breaks.
-        let bad = Batch {
-            from_lez_block_id: 2,
-            to_lez_block_id: 2,
-            changes: vec![Change::insert(1, vec![1, 2, 3])],
-            root_after: b1.root_after,
-        };
+        let bad = Batch::of(
+            2,
+            2,
+            vec![Change::insert(1, vec![1, 2, 3])],
+            b1.root_after(),
+        );
         chain.apply_extension(vec![entry(5, 4, Some(bad))], None);
         let last = chain.view_outcomes().last().unwrap().1.clone();
         assert!(matches!(last, Err(BatchIngestError::Deserialize(_))));
@@ -1366,12 +1451,12 @@ mod test {
         let empty = ReplayTree::empty();
         let b1 = batch(1, 1, vec![Change::insert(0, leaf(1))], &empty);
         let mut one = empty.clone();
-        one.apply(&b1.changes).unwrap();
+        one.apply_changes(&b1.changes()).unwrap();
         // The sequencer batched leaf 1 = leaf(2) from a LEZ block a Bedrock reorg replaced;
         // the canonical block 2 registered leaf(3) there.
         let wrong = batch(2, 2, vec![Change::insert(1, leaf(2))], &one);
         let mut truth = one.clone();
-        truth.apply(&[Change::insert(1, leaf(3))]).unwrap();
+        truth.apply_changes(&[Change::insert(1, leaf(3))]).unwrap();
         let oracle = Oracle {
             roots: vec![(1, one.root()), (2, truth.root())],
             read_to: 10,
@@ -1398,7 +1483,7 @@ mod test {
         // The correction: from the wrong batch's block to 3, on the tree the first batch
         // left. For the indexer it is the next batch: its statement never moved past the first.
         let correction = batch(2, 3, vec![Change::insert(1, leaf(3))], &one);
-        assert_eq!(correction.root_after, truth.root().to_vec());
+        assert_eq!(correction.root_after(), truth.root().to_vec());
         assert!(!is_correction(chain.final_statement(), &correction));
         assert!(matches!(
             chain.apply_finalized(entry(4, 3, Some(correction.clone())), 40, Some(&oracle)),
@@ -1406,7 +1491,7 @@ mod test {
         ));
         assert!(chain.stall().is_none());
         assert_eq!(chain.final_statement().unwrap().to_lez_block_id, 3);
-        assert_eq!(chain.final_statement().unwrap().root, truth.root());
+        assert_eq!(chain.final_state.root(), truth.root());
         // The parked ones stay parked (never valid), the first batch stands; the tier
         // continues after the correction.
         assert!(chain.final_entries()[1].error.is_some());
@@ -1414,14 +1499,14 @@ mod test {
         assert_eq!(chain.superseded(), HashSet::new());
         let b4 = batch(4, 4, vec![Change::insert(2, leaf(4))], &truth);
         let mut oracle = oracle;
-        oracle.roots.push((4, Statement::from(&b4).root));
+        oracle.roots.push((4, stated(&b4)));
         assert!(matches!(
             chain.apply_finalized(entry(5, 4, Some(b4)), 50, Some(&oracle)),
             Some(AcceptOutcome::Applied(_))
         ));
         // A correction that lies parks like any batch.
         let mut liar = correction.clone();
-        liar.root_after = vec![7; 32];
+        liar.set_entry(liar.changes(), vec![7; 32]);
         let mut decided = ZoneChain::new(1);
         decided.apply_finalized(entry(1, 0, Some(b1.clone())), 10, Some(&oracle));
         assert!(matches!(
@@ -1460,7 +1545,8 @@ mod test {
             PublishRecord::Skipped
         );
         // A batch starting inside the covered span whose changes do not reach its root parks.
-        let inside = batch(2, 4, vec![], &truth);
+        let mut inside = batch(2, 4, vec![], &truth);
+        inside.set_entry(vec![], truth.root().to_vec());
         assert_eq!(
             view.record_publish(entry(6, 5, Some(inside)), None),
             PublishRecord::Skipped
@@ -1487,7 +1573,7 @@ mod test {
         // before that batch; one whose boundary is the final statement replays on the final
         // state.
         let mut two = one.clone();
-        two.apply(&wrong.changes).unwrap();
+        two.apply_changes(&wrong.changes()).unwrap();
         let b3 = batch(3, 3, vec![Change::insert(2, leaf(4))], &two);
         let mut tier = ZoneChain::new(1);
         for (n, b) in [(1, &b1), (2, &wrong), (3, &b3)] {
@@ -1501,7 +1587,7 @@ mod test {
         // first batch, inside the tier, and supersedes the second and third.
         let mut restated = one.clone();
         restated
-            .apply(&[Change::insert(1, leaf(3)), Change::insert(2, leaf(4))])
+            .apply_changes(&[Change::insert(1, leaf(3)), Change::insert(2, leaf(4))])
             .unwrap();
         let correction = batch(
             2,
@@ -1536,9 +1622,11 @@ mod test {
             other.record_publish(entry(4, 3, Some(from_statement)), None),
             PublishRecord::Extended
         );
-        let back = batch(3, 3, vec![], &other.head_state().clone());
-        // A correction from 3 replays on the tree after `again`: an empty one restates the
-        // same root as `again`, so it does not reach the statement's root and parks.
+        let mut back = batch(3, 3, vec![], &other.head_state().clone());
+        back.set_entry(vec![], other.head_root().to_vec());
+        // A correction from 3 replays on the tree after `again`: an entry without changes
+        // leaves it at the root of `again`, so it does not reach the statement's root it
+        // states and parks.
         assert_eq!(
             other.record_publish(entry(5, 4, Some(back)), None),
             PublishRecord::Skipped
@@ -1548,7 +1636,7 @@ mod test {
     /// The root the wrong batch of the test above states.
     fn wrong_root(one: &ReplayTree) -> [u8; 32] {
         let mut tree = one.clone();
-        tree.apply(&[Change::insert(1, leaf(2))]).unwrap();
+        tree.apply_changes(&[Change::insert(1, leaf(2))]).unwrap();
         tree.root()
     }
 
@@ -1561,9 +1649,9 @@ mod test {
         let empty = ReplayTree::empty();
         let b1 = batch(1, 1, vec![Change::insert(0, leaf(1))], &empty);
         let mut one = empty.clone();
-        one.apply(&b1.changes).unwrap();
+        one.apply_changes(&b1.changes()).unwrap();
         let mut wrong = batch(2, 2, vec![], &one);
-        wrong.root_after = vec![9; 32];
+        wrong.set_entry(vec![], vec![9; 32]);
         let late = batch(3, 3, vec![], &one);
         let mut chain = ZoneChain::new(1);
         chain.apply_extension(
@@ -1596,7 +1684,7 @@ mod test {
         assert_eq!(restored.head_statement(), chain.head_statement());
         // A short root is a deserialization failure, not a hash mismatch.
         let mut short_root = batch(2, 2, vec![], &one);
-        short_root.root_after = vec![1, 2, 3];
+        short_root.set_entry(vec![], vec![1, 2, 3]);
         let mut fresh = ZoneChain::new(1);
         fresh.record_publish(entry(1, 0, Some(b1.clone())), None);
         assert_eq!(
@@ -1641,7 +1729,7 @@ mod test {
         let empty = ReplayTree::empty();
         let b1 = batch(1, 1, vec![Change::insert(0, leaf(1))], &empty);
         let mut oracle = Oracle {
-            roots: vec![(1, Statement::from(&b1).root)],
+            roots: vec![(1, stated(&b1))],
             read_to: 0,
         };
         let mut chain = ZoneChain::new(1);
@@ -1699,5 +1787,363 @@ mod test {
             from_one.record_publish(entry(1, 0, Some(b1)), None),
             PublishRecord::Skipped
         );
+    }
+    /// A second registry of the channel.
+    const OTHER: [u8; 32] = [0xEE; 32];
+
+    /// A batch over LEZ blocks `from..=to` with one entry per tree of `changes`, in tree order,
+    /// each root the replay on `before`; and the trees after it.
+    fn batch_of(
+        from: u64,
+        to: u64,
+        changes: &[([u8; 32], Vec<Change>)],
+        before: &ReplayTree,
+    ) -> (Batch, ReplayTree) {
+        let mut after = before.clone();
+        let mut entries: Vec<TreeEntry> = changes
+            .iter()
+            .map(|(tree_id, changes)| {
+                after.apply(tree_id, changes).unwrap();
+                TreeEntry {
+                    tree_id: tree_id.to_vec(),
+                    tree_number: FIRST_TREE_NUMBER,
+                    changes: changes.clone(),
+                    root_after: after.root_of(tree_id).to_vec(),
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| a.tree_id.cmp(&b.tree_id));
+        let batch = Batch {
+            from_lez_block_id: from,
+            to_lez_block_id: to,
+            entries,
+        };
+        (batch, after)
+    }
+
+    /// One leaf in each of the two trees, in block 1.
+    fn both_trees(before: &ReplayTree) -> (Batch, ReplayTree) {
+        batch_of(
+            1,
+            1,
+            &[
+                (tree_id(), vec![Change::insert(0, leaf(1))]),
+                (OTHER, vec![Change::insert(0, leaf(2))]),
+            ],
+            before,
+        )
+    }
+
+    /// A derivation that mirrors `roots` at every block up to `read_to`.
+    struct Trees {
+        roots: BTreeMap<[u8; 32], [u8; 32]>,
+        read_to: u64,
+    }
+
+    impl Derivation for Trees {
+        fn derived_roots_at(&self, to: u64) -> Option<BTreeMap<[u8; 32], [u8; 32]>> {
+            (to <= self.read_to).then(|| self.roots.clone())
+        }
+    }
+
+    /// One batch, one entry per tree it changes: each tree replays to its own root, a batch
+    /// that changes one tree leaves the other where it was, a heartbeat names none.
+    #[test]
+    fn test_a_batch_carries_one_entry_per_tree_and_each_tree_keeps_its_own_root() {
+        let empty = ReplayTree::empty();
+        let (b1, one) = both_trees(&empty);
+        assert_eq!(b1.entries.len(), 2);
+        assert_ne!(one.root_of(&tree_id()), one.root_of(&OTHER));
+        let mut chain = ZoneChain::new(1);
+        assert_eq!(
+            chain.record_publish(entry(1, 0, Some(b1.clone())), None),
+            PublishRecord::Extended
+        );
+        assert_eq!(chain.head_state().roots(), one.roots());
+        let (b2, two) = batch_of(2, 2, &[(OTHER, vec![Change::insert(1, leaf(3))])], &one);
+        assert_eq!(b2.entries.len(), 1);
+        assert_eq!(
+            chain.record_publish(entry(2, 1, Some(b2.clone())), None),
+            PublishRecord::Extended
+        );
+        assert_eq!(
+            chain.head_state().root_of(&tree_id()),
+            one.root_of(&tree_id())
+        );
+        assert_eq!(chain.head_state().root_of(&OTHER), two.root_of(&OTHER));
+        assert_ne!(two.root_of(&OTHER), one.root_of(&OTHER));
+        let (heartbeat, _) = batch_of(3, 4, &[], &two);
+        assert!(heartbeat.entries.is_empty());
+        assert_eq!(
+            chain.record_publish(entry(3, 2, Some(heartbeat.clone())), None),
+            PublishRecord::Extended
+        );
+        assert_eq!(chain.head_statement().unwrap().to_lez_block_id, 4);
+        assert_eq!(chain.head_state().roots(), two.roots());
+        // A proof is of one tree; a tree no batch named is the empty tree.
+        assert!(chain.head_state().proof(&OTHER, 1).is_some());
+        assert!(chain.head_state().proof(&tree_id(), 1).is_none());
+        assert!(chain.head_state().proof(&[0x11; 32], 0).is_none());
+        assert_eq!(chain.head_state().root_of(&[0x11; 32]), *EMPTY_ROOT);
+        // The outcomes hold each batch's entries.
+        let entries: Vec<usize> = chain
+            .view_outcomes()
+            .map(|(_, outcome)| outcome.as_ref().unwrap().len())
+            .collect();
+        assert_eq!(entries, vec![2, 1, 0]);
+        // Finalized in order, the final tier holds the same trees; the view restores to them.
+        let stored = chain.encode_view();
+        let mut tier = ZoneChain::new(1);
+        for (n, b) in [(1, &b1), (2, &b2), (3, &heartbeat)] {
+            assert!(matches!(
+                tier.apply_finalized(entry(n, n - 1, Some(b.clone())), 10, None),
+                Some(AcceptOutcome::Applied(_))
+            ));
+        }
+        assert_eq!(tier.head_state().roots(), two.roots());
+        let mut restored = ZoneChain::new(1);
+        restored.restore_view(&stored, None).unwrap();
+        assert_eq!(restored.head_state().roots(), two.roots());
+        let again = ZoneChain::restore(1, tier.final_entries().to_vec(), &[], None).unwrap();
+        assert_eq!(again.head_state().roots(), two.roots());
+    }
+
+    /// An entry that is not one parks the batch before any tree moves: entries out of order,
+    /// a tree named twice, a tree number the registry does not have, an id or a root that is
+    /// not 32 bytes.
+    #[test]
+    fn test_an_entry_that_is_not_one_parks_the_batch() {
+        let (good, _) = both_trees(&ReplayTree::empty());
+        let decide = |batch: Batch| {
+            let mut chain = ZoneChain::new(1);
+            let record = chain.record_publish(entry(1, 0, Some(batch)), None);
+            let outcome = chain.view_outcomes().last().unwrap().1.clone();
+            (record, outcome, chain.head_state().roots())
+        };
+        let mut reversed = good.clone();
+        reversed.entries.reverse();
+        let mut repeated = good.clone();
+        repeated.entries.push(good.entries[1].clone());
+        let mut numbered = good.clone();
+        numbered.entries[0].tree_number = 1;
+        let mut short_id = good.clone();
+        short_id.entries[0].tree_id = vec![1, 2, 3];
+        let mut short_root = good.clone();
+        short_root.entries[1].root_after = vec![0; 31];
+        let mut no_kind = good.clone();
+        no_kind.entries[1].changes = vec![Change { kind: None }];
+        let mut short_leaf = good.clone();
+        short_leaf.entries[1].changes = vec![Change::insert(0, vec![1, 2])];
+        for bad in [
+            reversed, repeated, numbered, short_id, short_root, no_kind, short_leaf,
+        ] {
+            let (record, outcome, roots) = decide(bad);
+            assert_eq!(record, PublishRecord::Skipped);
+            assert!(matches!(outcome, Err(BatchIngestError::Deserialize(_))));
+            assert!(roots.is_empty());
+        }
+        assert_eq!(decide(good).0, PublishRecord::Extended);
+    }
+
+    /// A wrong root on one tree parks the whole batch: neither tree moves, the statement is
+    /// frozen for every registry of the channel, and every later batch parks after it.
+    #[test]
+    fn test_a_wrong_root_on_one_tree_parks_the_whole_batch() {
+        let (b1, one) = both_trees(&ReplayTree::empty());
+        let (mut b2, two) = batch_of(
+            2,
+            2,
+            &[
+                (tree_id(), vec![Change::insert(1, leaf(3))]),
+                (OTHER, vec![Change::insert(1, leaf(4))]),
+            ],
+            &one,
+        );
+        let honest = b2.clone();
+        b2.entries
+            .iter_mut()
+            .find(|entry| entry.tree_id == OTHER)
+            .unwrap()
+            .root_after = vec![9; 32];
+        let mut chain = ZoneChain::new(1);
+        chain.record_publish(entry(1, 0, Some(b1.clone())), None);
+        assert_eq!(
+            chain.record_publish(entry(2, 1, Some(b2.clone())), None),
+            PublishRecord::Skipped
+        );
+        assert!(matches!(
+            chain.view_outcomes().last().unwrap().1,
+            Err(BatchIngestError::HashMismatch { tree_id, .. }) if *tree_id == hex::encode(OTHER)
+        ));
+        assert_eq!(chain.head_state().roots(), one.roots());
+        assert_eq!(chain.head_statement().unwrap().to_lez_block_id, 1);
+        assert_eq!(chain.parked(), 1);
+        // The final tier freezes the same way, and a batch of the other tree alone parks
+        // after it: a gap behind the frozen statement.
+        let mut tier = ZoneChain::new(1);
+        tier.apply_finalized(entry(1, 0, Some(b1)), 10, None);
+        assert!(matches!(
+            tier.apply_finalized(entry(2, 1, Some(b2)), 20, None),
+            Some(AcceptOutcome::Parked(BatchIngestError::HashMismatch { .. }))
+        ));
+        assert_eq!(tier.stall().unwrap().msg, [2; 32]);
+        let (later, _) = batch_of(3, 3, &[(tree_id(), vec![Change::insert(2, leaf(5))])], &two);
+        assert!(matches!(
+            tier.apply_finalized(entry(3, 2, Some(later)), 30, None),
+            Some(AcceptOutcome::Parked(
+                BatchIngestError::UnexpectedBlockId { .. }
+            ))
+        ));
+        assert_eq!(tier.stall().unwrap().orphans_since, 1);
+        assert_eq!(tier.head_state().roots(), one.roots());
+        // The honest batch from the frozen statement's block applies and ends the stall.
+        assert!(matches!(
+            tier.apply_finalized(entry(4, 3, Some(honest)), 40, None),
+            Some(AcceptOutcome::Applied(_))
+        ));
+        assert!(tier.stall().is_none());
+        assert_eq!(tier.head_state().roots(), two.roots());
+    }
+
+    /// The derivation decides every tree it mirrors: a batch that leaves a mirrored tree's
+    /// change out parks, so does one that names a tree it does not mirror; a mirrored tree
+    /// still empty needs no entry; LEZ not read that far waits.
+    #[test]
+    fn test_the_derivation_decides_every_tree_it_mirrors() {
+        let empty = ReplayTree::empty();
+        let (b1, one) = both_trees(&empty);
+        let mirrored = Trees {
+            roots: one.roots(),
+            read_to: 1,
+        };
+        let decide = |batch: &Batch, derivation: &Trees| {
+            let mut chain = ZoneChain::new(1);
+            let outcome =
+                chain.apply_finalized(entry(1, 0, Some(batch.clone())), 10, Some(derivation));
+            (outcome, chain.stall().is_some())
+        };
+        assert!(matches!(
+            decide(&b1, &mirrored),
+            (Some(AcceptOutcome::Applied(entries)), false) if entries.len() == 2
+        ));
+        // The change of the other tree left out.
+        let (partial, _) = batch_of(
+            1,
+            1,
+            &[(tree_id(), vec![Change::insert(0, leaf(1))])],
+            &empty,
+        );
+        assert!(matches!(
+            decide(&partial, &mirrored),
+            (Some(AcceptOutcome::Parked(BatchIngestError::DerivationMismatch { tree_id, derived, stated })), true)
+                if tree_id == hex::encode(OTHER)
+                    && derived == hex::encode(one.root_of(&OTHER))
+                    && stated == hex::encode(*EMPTY_ROOT)
+        ));
+        // A tree the derivation does not mirror.
+        let ours_alone = Trees {
+            roots: BTreeMap::from([(tree_id(), one.root_of(&tree_id()))]),
+            read_to: 1,
+        };
+        assert!(matches!(
+            decide(&b1, &ours_alone),
+            (Some(AcceptOutcome::Parked(BatchIngestError::DerivationMismatch { tree_id, derived, .. })), true)
+                if tree_id == hex::encode(OTHER) && derived == "no such registry"
+        ));
+        // A mirrored tree nothing happened to: no entry, and none is needed.
+        let other_empty = Trees {
+            roots: BTreeMap::from([(tree_id(), one.root_of(&tree_id())), (OTHER, *EMPTY_ROOT)]),
+            read_to: 1,
+        };
+        assert!(matches!(
+            decide(&partial, &other_empty),
+            (Some(AcceptOutcome::Applied(entries)), false) if entries.len() == 1
+        ));
+        // A root that replays but is not the derivation's.
+        let elsewhere = Trees {
+            roots: BTreeMap::from([(tree_id(), [7; 32]), (OTHER, one.root_of(&OTHER))]),
+            read_to: 1,
+        };
+        assert!(matches!(
+            decide(&b1, &elsewhere),
+            (Some(AcceptOutcome::Parked(BatchIngestError::DerivationMismatch { tree_id: named, .. })), true)
+                if named == hex::encode(tree_id())
+        ));
+        // LEZ not read that far: nothing is decided, nothing parks.
+        let behind = Trees {
+            roots: one.roots(),
+            read_to: 0,
+        };
+        assert!(matches!(
+            decide(&b1, &behind),
+            (
+                Some(AcceptOutcome::RetryableFailure(
+                    BatchIngestError::LezNotRead { to: 1 }
+                )),
+                false
+            )
+        ));
+    }
+
+    /// A correction restates the trees from the state the channel stands by: it carries the
+    /// trees that differ from there and no other, a tree a wrong batch changed and the
+    /// correction does not name goes back to what it was, and the difference between two sets
+    /// of trees empties what the target lacks.
+    #[test]
+    fn test_a_correction_restates_every_tree_that_differs() {
+        let (b1, one) = both_trees(&ReplayTree::empty());
+        let (wrong, wrong_state) = batch_of(
+            2,
+            2,
+            &[
+                (tree_id(), vec![Change::insert(1, leaf(9))]),
+                (OTHER, vec![Change::insert(1, leaf(8))]),
+            ],
+            &one,
+        );
+        // LEZ gives another leaf 1 in the first tree and nothing in the other.
+        let (_, truth) = batch_of(2, 2, &[(tree_id(), vec![Change::insert(1, leaf(5))])], &one);
+        let target: BTreeMap<[u8; 32], BTreeMap<u64, [u8; 32]>> = truth
+            .trees
+            .iter()
+            .map(|(tree_id, one)| (*tree_id, one.leaves.clone()))
+            .collect();
+        let mut chain = ZoneChain::new(1);
+        chain.record_publish(entry(1, 0, Some(b1)), None);
+        chain.record_publish(entry(2, 1, Some(wrong)), None);
+        assert_eq!(chain.head_state().roots(), wrong_state.roots());
+        let before = chain.state_before(2, false).unwrap();
+        assert_eq!(before.roots(), one.roots());
+        let restating = before.changes_to(&target);
+        assert_eq!(
+            restating.keys().copied().collect::<Vec<_>>(),
+            vec![tree_id()]
+        );
+        let (correction, _) = batch_of(2, 2, &restating.into_iter().collect::<Vec<_>>(), &before);
+        assert!(is_correction(chain.head_statement(), &correction));
+        assert_eq!(
+            chain.record_publish(entry(3, 2, Some(correction)), None),
+            PublishRecord::Extended
+        );
+        assert_eq!(chain.head_state().roots(), truth.roots());
+        assert_eq!(chain.head_state().root_of(&OTHER), one.root_of(&OTHER));
+        assert_eq!(chain.superseded(), HashSet::from([[2; 32]]));
+        // From the wrong trees to the right ones: a leaf set differently is set again, a leaf
+        // the target lacks is removed; to no tree at all, every leaf is removed.
+        let difference = wrong_state.changes_to(&target);
+        assert_eq!(difference[&tree_id()], vec![Change::insert(1, leaf(5))]);
+        assert_eq!(difference[&OTHER], vec![Change::remove(1)]);
+        let emptied = wrong_state.changes_to(&BTreeMap::new());
+        assert_eq!(emptied[&OTHER], vec![Change::remove(0), Change::remove(1)]);
+        assert_eq!(emptied[&tree_id()].len(), 2);
+        assert!(truth.changes_to(&target).is_empty());
+        // From nothing to the target: every tree built.
+        let built = ReplayTree::empty().changes_to(&target);
+        assert_eq!(built.len(), 2);
+        let mut rebuilt = ReplayTree::empty();
+        for (tree_id, changes) in &built {
+            rebuilt.apply(tree_id, changes).unwrap();
+        }
+        assert_eq!(rebuilt.roots(), truth.roots());
     }
 }

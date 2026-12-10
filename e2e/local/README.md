@@ -6,16 +6,18 @@
 `run.sh` builds and runs everything the zone needs, under this folder, and drives every
 scenario against it: a Bedrock dev node in docker, a LEZ v0.4.1 sequencer built from source and
 inscribing into that node (bedrock mode, no proving), the lez-rln registration program deployed
-with one registry, a Zone sequencer and a Zone indexer reading the LEZ channel. Nothing costs LGO,
+with two registries (`relay`, `mix`), a Zone sequencer and a Zone indexer reading the LEZ channel
+and carrying both registries on one Zone channel. Nothing costs LGO,
 Bedrock finalizes in seconds, a LEZ block closes every 2 s. One command, a coffee, and a folder
 of logs: the way to check a change before it meets the testnet.
 
 ```text
 e2e/local/
   run.sh            one command for all of it; each step on its own too
-  stack.sh          the stack: check, bedrock, payer, lez, program, zone-env, status, down [-v]
+  stack.sh          the stack: check, bedrock, payer, lez, program, program-mix, zone-env, status, down [-v]
   ctl.sh            start, stop and watch the processes from a scenario (zone roles, LEZ sequencer, Bedrock)
-  local.env         the target: ports, payer limits, the program and the registry as deployed (from state/state.json)
+  local.env         the target: ports, payer limits, the program and the first registry as deployed (from state/state.json)
+  local-mix.env     the same target, the scripts working on the second registry (`mix`)
   scenarios/        the failure cases, each on its own
   lez/ lez-rln/     the clones run.sh builds from        (gitignored)
   state/            payer wallet, state.json, the LEZ sequencer home, zone.env, the zone data per role (gitignored)
@@ -59,7 +61,8 @@ docker, the LEZ sequencer: half an hour or more on a laptop); the second starts 
 `bedrock` after a `down` builds the node's docker image again (`down` wipes it with the chain).
 
 `scenarios` runs, in order and each to its own log, the flow (`register`, `proof` from
-`e2e/scenarios/`, `parity` from `e2e/testnet/`) and the failure cases (`scenarios/` here),
+`e2e/scenarios/`, `parity` from `e2e/testnet/`), then `two-registries` and the failure cases
+(`scenarios/` here),
 continues past a failure and exits nonzero if one failed; `bash e2e/local/run.sh scenarios
 register sequencer-kill` runs the ones named. The failure cases each register once more (the
 payer holds its genesis balance, so registrations are free of worry) and end with the indexer
@@ -80,7 +83,7 @@ chain, the sequencer home, the payer and `state.json`. Every step resumes.
 | --- | --- | --- |
 | Bedrock dev node | the LEZ checkout's `bedrock/docker-compose.yml`: one validator, 4 s slots, `security_param` 3, the node binary resolved by `bedrock/tools/resolve_bedrock_node_in_docker.sh`; the epoch lengthened by `run.sh prepare` (below) | `http://127.0.0.1:18080/cryptarchia/info`, `logs/bedrock-node.log` |
 | LEZ sequencer | `sequencer_service` built from the checkout (`cargo build --release -p sequencer_service`, the default `rpc` feature only), `setup` once from the local network config patched by `stack.sh lez` (the payer's INITIAL KEY funded at genesis with 1e13, `block_create_timeout` 2 s, `stale_refund_slots` 50, the dev node as `node_url`, channel `0101..01`, `--create-channel`), then `start` with `RISC0_DEV_MODE=1`; the home under `state/lez-home` | RPC `http://127.0.0.1:3040`, `logs/lez-sequencer.log` |
-| Program and registry | lez-rln `run_setup` from the payer: registration program deployed, one registry (`LEZ_RLN_TREE_LABEL`, default `relay`; active 3600 s, grace 600 s; rate limits 100 to 600) initialized; the ids go to `state/state.json` (`registration_program`, `registry_id` = `logos:local:<config PDA hex>`, `config_pda`, `tree_id`), which `local.env` reads back | `state/state.json`, `logs/stack.log` |
+| Program and registry | lez-rln `run_setup` from the payer: registration program deployed, one registry (`LEZ_RLN_TREE_LABEL`, default `relay`; active 3600 s, grace 600 s; rate limits 100 to 600) initialized, then a second one on the same program (`stack.sh program-mix`: `LEZ_RLN_MIX_LABEL`, default `mix`, rate limits 20 to 100; its ids under the `mix_` keys of `state.json`, read by `local-mix.env`); `zone.env` names both in `REGISTRY_ID`; the ids go to `state/state.json` (`registration_program`, `registry_id` = `logos:local:<config PDA hex>`, `config_pda`, `tree_id`), which `local.env` reads back | `state/state.json`, `logs/stack.log` |
 | Zone | `state/zone.env` with the 0.4 keys: `BEDROCK_URL`, `FUNDING_PK` (the dev node's wallet key `2e03..`, the one the LEZ sequencer spends too; the node's other funded key `ed26..` holds the validator's leader stake and must never be spent, see Troubleshooting), `ZONE_CHANNEL_NAME` `rln-membership-zone:local`, `LEZ_CHANNEL_ID`, `LEZ_FIRST_SLOT` (the node's LIB slot before the LEZ channel was created), `REGISTRATION_PROGRAM`, `REGISTRY_ID`, `POLL_SEC` 5, `HEARTBEAT_SEC` 300, `STALE_REFUND_SLOTS` 30 | `:3000` sequencer, `:3001` indexer, `:3002` rogue; `logs/zone-<role>.log` |
 
 ## The failure cases (`scenarios/`)
@@ -96,6 +99,7 @@ batch whose correction lands a tick later, is waited for and said). Run them aft
 
 | Script | Case | Checks |
 | --- | --- | --- |
+| `two-registries.sh` | two registries of one program on one Zone channel | `/` lists both and an endpoint about one registry refuses a request that names none (400); a registration in the second registry takes its own leaf index, is batched and proved against its own root, at parity with its on-chain config, while the first registry's tree and root do not move; a registration in the first then leaves the second's root where it was; the indexer agrees on both |
 | `indexer-agrees.sh` | the optimistic flow, decided | a second reader applied every batch: same count, roots, membership view (`in_tree`, `status`) and path for the newest membership |
 | `sequencer-restart.sh` | the sequencer is down while LEZ and Bedrock move | the indexer sees the registration `in_tree` and `active` with no batch; on restart the sequencer reconciles (`chain: channel tip .. is our newest batch`) and the catch-up batch starts right after the old tip |
 | `sequencer-kill.sh` | SIGKILL right after a registration | the restart recovers, drops a publish that never chained if any, inserts the leaf in exactly one applied batch, never hits `would not apply` |
@@ -103,7 +107,7 @@ batch whose correction lands a tick later, is waited for and said). Run them aft
 | `publish-retry.sh` | the sequencer cannot pay (`FUNDING_PK` unfunded) | the membership is `in_tree` and `active`, no batch, `in_flight` null, the log says once why; funded again, the batch goes out |
 | `lez-stop.sh` | the LEZ sequencer stops | the zone answers, its adopted LEZ block and head stand still, no ERROR line; LEZ back: the adopted block moves again, a registration goes through |
 | `bedrock-pause.sh` | the Bedrock node paused `BEDROCK_PAUSE_SEC` (default 90) | both readers answer meanwhile, the LIB slot moves again, a registration goes through; above 780 s the silence warning and its recovery line too |
-| `wrong-batch-correction.sh` | a wrong batch under the sequencer's key: a `rogue` sequencer on a copy of its data dir, rebuilt with a `REGISTRY_ID` nothing on LEZ addresses, publishes the empty root over every block | the sequencer takes the entry into its view and publishes a correction from the wrong batch's `from` (`correction batch [`), the roots it re-covers superseded; the indexer parks the wrong batch when Bedrock finalizes it (`parked_count` moves; at once, or at a later tick when LEZ finality trails Bedrock's), then applies the correction, `stall` null; a registration after it is batched on both. A sequencer that stops on a stale SDK tip instead is restarted once; the output says `restarts=` |
+| `wrong-batch-correction.sh` | a wrong batch under the sequencer's key: a `rogue` sequencer on a copy of its data dir, rebuilt with a `REGISTRY_ID` nothing on LEZ addresses, publishes a batch with no entry from the first batch's block: every tree back to empty | the sequencer takes the entry into its view and publishes a correction from the wrong batch's `from` (`correction batch [`), the roots it re-covers superseded; the indexer parks the wrong batch when Bedrock finalizes it (`parked_count` moves; at once, or at a later tick when LEZ finality trails Bedrock's), then applies the correction, `stall` null; a registration after it is batched on both. A sequencer that stops on a stale SDK tip instead is restarted once; the output says `restarts=` |
 
 After a correction the two readers count differently and agree anyway: the wrong batch stays
 parked on the indexer that decided it (its error, the evidence; `parked_count`) and is superseded

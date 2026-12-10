@@ -1,10 +1,12 @@
-# One Zone node per instance as a systemd user service (systemctl --user): several registries,
-# or a sequencer and its indexer, on one machine. Install and operation: README.md, "As a
-# service". `zone@<instance>` reads ~/zone-data/<instance>.conf, a whole configuration of its
-# own (KEY=VALUE lines, a copy of .env.example): its ZONE_CHANNEL_NAME, REGISTRY_ID, DATA_DIR
-# and HTTP_ADDR must differ from every other instance's. Keep DATA_DIR outside the checkout
-# (~/zone-data/<instance>): it holds key.hex. The repository is expected at
-# ~/logos-rln-membership-zone with a release build; adjust the three paths otherwise.
+# One Zone node per instance as a systemd user service (systemctl --user), for several nodes
+# on one machine: another Zone channel, a second indexer. One node carries every registry of
+# its channel (REGISTRY_ID is a list), so several registries need one instance, not several.
+# Install and operation: README.md, "As a service". `zone@<instance>` reads
+# ~/zone-data/<instance>.conf, a whole configuration of its own (KEY=VALUE lines, a copy of
+# .env.example): its ZONE_CHANNEL_NAME, DATA_DIR and HTTP_ADDR must differ from every other
+# instance's. Keep DATA_DIR outside the checkout (~/zone-data/<instance>): it holds key.hex.
+# The repository is expected at ~/logos-rln-membership-zone with a release build; adjust the
+# three paths otherwise.
 
 [Unit]
 Description=RLN Membership Zone (%i)

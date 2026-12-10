@@ -18,8 +18,8 @@ e2e/
 
 | Target | Bedrock | LEZ | Program | Zone | Use |
 | --- | --- | --- | --- | --- | --- |
-| `testnet/` | the node 0.4.0 on the box (synced, `Online`) | LEZ v0.4.1, read from its Bedrock channel; `https://testnet.lez.logos.co` for the scripts and the lez-rln tools | deployed (lez-rln 0.5, two registries: `relay`, `mix`) | one sequencer per registry on the box | the verification flow, per registry: `run.sh all [env file]` = payer, funding, one registration, one proof, parity |
-| `local/` | a dev node in docker (the LEZ checkout's compose) | LEZ v0.4.1 built from source, bedrock mode, no proving | deployed by `stack.sh` (lez-rln 0.5 `run_setup`, one registry) | own, fresh, plus an indexer (and a rogue for one scenario) | the same flow plus parity and the failure cases (`local/scenarios/`), minutes, no LGO |
+| `testnet/` | the node 0.4.0 on the box (synced, `Online`) | LEZ v0.4.1, read from its Bedrock channel; `https://testnet.lez.logos.co` for the scripts and the lez-rln tools | deployed (lez-rln 0.5, two registries: `relay`, `mix`) | one sequencer on the box, carrying both registries on one channel | the verification flow, per registry: `run.sh all [env file]` = payer, funding, one registration, one proof, parity |
+| `local/` | a dev node in docker (the LEZ checkout's compose) | LEZ v0.4.1 built from source, bedrock mode, no proving | deployed by `stack.sh` (lez-rln 0.5 `run_setup`, two registries: `relay`, `mix`) | own, fresh, plus an indexer (and a rogue for one scenario) | the same flow plus parity and the failure cases (`local/scenarios/`), minutes, no LGO |
 
 Everything that holds funds or state lives under `E2E_STATE` (default `e2e/<target>/state`,
 gitignored): the testnet payer wallet holds real funds, and `state.json` holds the identity
@@ -29,7 +29,7 @@ secrets of the memberships the harness registered. Back both up.
 
 `testnet.env` names the deployment (the LEZ channel `0404...04` and the slot it is read from,
 the registration program, the relay registry with its config PDA and tree id) and the funding
-numbers; `testnet-mix.env` is the same deployment's mix registry and the zone that mirrors it;
+numbers; `testnet-mix.env` is the same deployment's mix registry, on the same zone node;
 `run.sh` runs the flow on the env file given (the relay one by default); `provision.sh` gives
 it a funded LEZ payer, one for both registries (a Bedrock deposit
 whose metadata names the payer's initial key, the LEZ 0.4 form); `parity.sh` compares the zone
@@ -53,9 +53,11 @@ with the chain. See `testnet/README.md` for the box preparation and the commands
   counters and immutable fields equal the on-chain `ConfigState`, read with `getAccountView` on
   the public LEZ RPC (the zone itself never calls it). The local target runs it too, against its
   own LEZ sequencer.
-- `local/scenarios/`: the failure cases (sequencer restart and kill, indexer rebuild, an
-  unfunded publisher, LEZ stopped, Bedrock paused, a wrong batch corrected), each ending with
-  the indexer agreeing with the sequencer; `local/README.md` has the table.
+- `local/scenarios/`: two registries on one Zone channel (each with its own leaves, roots and
+  proofs, neither moved by the other) and the failure cases (sequencer restart and kill,
+  indexer rebuild, an unfunded publisher, LEZ stopped, Bedrock paused, a wrong batch
+  corrected), each ending with the indexer agreeing with the sequencer; `local/README.md` has
+  the table.
 
 ## Out of scope
 

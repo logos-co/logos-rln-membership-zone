@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use crate::{
     batch::Batch,
-    channel::{AcceptOutcome, ChannelEntry, PublishRecord, Statement},
+    channel::{AcceptOutcome, ChannelEntry, PublishRecord},
     http::Shared,
     registry::short,
     state::{ChannelStatus, NodeState},
@@ -264,12 +264,12 @@ pub fn report_finalized(entry: &ChannelEntry, l1_slot: u64, outcome: Option<&Acc
     });
     match outcome {
         Some(AcceptOutcome::Applied(_)) => info!(
-            "batch {range} msg {} finalized on Bedrock (slot {l1_slot}): applied, root {}",
+            "batch {range} msg {} finalized on Bedrock (slot {l1_slot}): applied, {}",
             short(&msg),
             entry
                 .batch
                 .as_ref()
-                .map(|b| short(&Statement::from(b).root))
+                .map(Batch::describe_roots)
                 .unwrap_or_default()
         ),
         Some(AcceptOutcome::Parked(e)) => warn!(
@@ -809,15 +809,14 @@ pub async fn on_tick(
             // tree from the first wrong batch on.
             let statement = state.zone.head_statement().expect("a statement to correct");
             warn!(
-                "the channel's root {} at LEZ block {} is not the tree's {}: correction batch \
-                 [{}..{}] restates the tree from there ({} changes), every root it re-covers \
+                "the channel's trees at LEZ block {} are not LEZ's: correction batch [{}..{}] \
+                 restates them from there ({} changes over {} tree(s)), every root it re-covers \
                  is superseded",
-                short(&statement.root),
                 statement.to_lez_block_id,
-                short(&state.head().root()),
                 batch.from_lez_block_id,
                 batch.to_lez_block_id,
-                batch.changes.len()
+                batch.change_count(),
+                batch.entries.len()
             );
             (false, Some(Some(batch)))
         } else {
@@ -879,9 +878,10 @@ pub fn warn_contradicted(state: &NodeState, contradicted_count: &mut usize) {
     *contradicted_count = contradicted.len();
     for e in contradicted {
         warn!(
-            "batch msg {} states root {} at LEZ block {}, LEZ now gives {}: an indexer parks \
-             on it and every later batch",
+            "batch msg {} leaves tree {} at root {} at LEZ block {}, LEZ now gives {}: an \
+             indexer parks on it and every later batch",
             short(&e.msg),
+            short(&e.tree_id),
             short(&e.stated),
             e.to_lez_block_id,
             short(&e.derived)
@@ -926,19 +926,13 @@ pub async fn publish_batch(
             let record = record_published(state, info, checkpoint, batch)?;
             *last_publish_unix = now_unix();
             *failed = false;
-            let described: Vec<_> = batch.changes.iter().map(|c| c.describe()).collect();
             info!(
-                "batch [{}..{}] published as msg {} on {}: root {}, {}{}",
+                "batch [{}..{}] published as msg {} on {}: {}{}",
                 batch.from_lez_block_id,
                 batch.to_lez_block_id,
                 short(&info.this_msg.into()),
                 short(&info.parent_msg.into()),
-                short(&Statement::from(batch).root),
-                if described.is_empty() {
-                    "no changes".into()
-                } else {
-                    described.join("; ")
-                },
+                batch.describe_changes(),
                 describe_record(record)
             );
             if record == PublishRecord::Stale {
