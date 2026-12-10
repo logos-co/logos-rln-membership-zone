@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # e2e/testnet/run.sh: the whole testnet flow, in order, with a PASS/FAIL table.
 #
-#   bash e2e/testnet/run.sh [all|payer|fund|register|proof|parity]
+#   bash e2e/testnet/run.sh [all|payer|fund|register|proof|parity] [network.env]
+#
+# The env file names the registry and the zone node: testnet.env (the default, the relay
+# registry) or testnet-mix.env (the mix registry). Both share the payer and the state.
 #
 # Steps (each is its own script; `all` runs them in this order and stops at the first failure):
 #   payer     provision.sh payer     mint the LEZ payer (no chain)
@@ -14,12 +17,14 @@
 #
 # Builds nothing: the lez-rln 0.5 bins (LEZ_RLN_CHECKOUT: mint_payer, register_member,
 # account_balance) and the zone bins (target/release: generate_proof, verify_proof) must exist;
-# README.md says how. Reads testnet.env; state under e2e/testnet/state.
+# README.md says how. State under e2e/testnet/state.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${2:-$ROOT/testnet.env}"
+[ -f "$ENV_FILE" ] || { printf 'error: no env file %s\n' "$ENV_FILE" >&2; exit 1; }
 # shellcheck source=/dev/null
-. "$ROOT/testnet.env"
+. "$ENV_FILE"
 # shellcheck source=/dev/null
 . "$ROOT/../lib.sh"
 
@@ -41,14 +46,15 @@ for name in generate_proof verify_proof; do
     zone_bin "$name" >/dev/null
 done
 say "lez-rln bins under $LEZ_RLN_CHECKOUT/lez-rln/target, zone bins under $REPO_DIR/target"
+say "registry $REGISTRY_ID, zone $ZONE_HTTP ($ENV_FILE)"
 
 run_step() {
     case "$1" in
-        payer) bash "$ROOT/provision.sh" payer ;;
-        fund) bash "$ROOT/provision.sh" fund ;;
-        register) bash "$ROOT/../scenarios/register.sh" "$ROOT/testnet.env" ;;
-        proof) bash "$ROOT/../scenarios/proof.sh" "$ROOT/testnet.env" ;;
-        parity) bash "$ROOT/parity.sh" "$ROOT/testnet.env" ;;
+        payer) bash "$ROOT/provision.sh" payer "$ENV_FILE" ;;
+        fund) bash "$ROOT/provision.sh" fund "$ENV_FILE" ;;
+        register) bash "$ROOT/../scenarios/register.sh" "$ENV_FILE" ;;
+        proof) bash "$ROOT/../scenarios/proof.sh" "$ENV_FILE" ;;
+        parity) bash "$ROOT/parity.sh" "$ENV_FILE" ;;
     esac
 }
 

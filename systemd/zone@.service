@@ -1,0 +1,26 @@
+# One Zone node per instance as a systemd user service (systemctl --user): several registries,
+# or a sequencer and its indexer, on one machine. Install and operation: README.md, "As a
+# service". `zone@<instance>` reads ~/zone-data/<instance>.conf, a whole configuration of its
+# own (KEY=VALUE lines, a copy of .env.example): its ZONE_CHANNEL_NAME, REGISTRY_ID, DATA_DIR
+# and HTTP_ADDR must differ from every other instance's. Keep DATA_DIR outside the checkout
+# (~/zone-data/<instance>): it holds key.hex. The repository is expected at
+# ~/logos-rln-membership-zone with a release build; adjust the three paths otherwise.
+
+[Unit]
+Description=RLN Membership Zone (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/logos-rln-membership-zone
+EnvironmentFile=%h/zone-data/%i.conf
+Environment=RUST_LOG=warn,zone=info,logos_blockchain=info
+ExecStart=%h/logos-rln-membership-zone/target/release/zone
+# The node stops on SIGINT (Ctrl-C) and saves its state files; stop it the same way.
+KillSignal=SIGINT
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

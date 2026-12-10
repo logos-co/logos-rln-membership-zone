@@ -59,11 +59,12 @@ use crate::{
     state::NodeState,
 };
 
-/// The registration program on the testnet LEZ (0.4): its account id, base58.
-const DEFAULT_REGISTRATION_PROGRAM: &str = "C9RfpF5iMKB9i3CuLTJiw4SxQjZgnUZjLo4wx2nbKjMD";
-/// The `relay` registry on the testnet: `logos:<reference>:<config PDA hex>`.
+/// The registration program on the testnet LEZ (deployment `testnet-v04-2`): its account id,
+/// base58.
+const DEFAULT_REGISTRATION_PROGRAM: &str = "8Yfj5KAZDD9N8Q1rd4wguencJfuKbtNNBWndvJSLFgCc";
+/// The `relay` registry of that deployment: `logos:<reference>:<config PDA hex>`.
 const DEFAULT_REGISTRY_ID: &str =
-    "logos:testnet:e72240617cdefc92c4f7ec302bbc0127e74ea426ec5680fcea4ba3058071c834";
+    "logos:testnet:b6dce6eab0e4ead882f588a25770c29f4c8d1887568efc80f5b1fc76e662660a";
 /// The LEZ channel on Bedrock (one inscription per LEZ block) on the testnet 0.4.
 const LEZ_CHANNEL_ID_HEX: &str = "0404040404040404040404040404040404040404040404040404040404040404";
 

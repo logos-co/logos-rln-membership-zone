@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # e2e/testnet/provision.sh: give the testnet target a funded LEZ payer.
 #
-#   bash e2e/testnet/provision.sh [all|payer|fund|status]
+#   bash e2e/testnet/provision.sh [all|payer|fund|status] [network.env]
+#
+# The env file defaults to testnet.env; the payer is one for every registry of the deployment,
+# so another env file (testnet-mix.env) only changes the zone `status` reads.
 #
 # The testnet has no LEZ faucet. Native balance reaches a LEZ account one way only: notes
 # the Bedrock node's wallet holds (mined PoW rewards on the PoWClaim key) are deposited into
@@ -32,8 +35,10 @@
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${2:-$ROOT/testnet.env}"
+[ -f "$ENV_FILE" ] || { printf 'error: no env file %s\n' "$ENV_FILE" >&2; exit 1; }
 # shellcheck source=/dev/null
-. "$ROOT/testnet.env"
+. "$ENV_FILE"
 # shellcheck source=/dev/null
 . "$ROOT/../lib.sh"
 

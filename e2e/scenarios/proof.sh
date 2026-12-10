@@ -20,11 +20,12 @@ ENV_FILE="${1:?usage: proof.sh <network.env> [leaf_index]}"
 . "$ROOT/lib.sh"
 
 read -r leaf_index recorded_id identity_secret <<< "$(membership_pick "${2:-}")"
-[ -n "${identity_secret:-}" ] || die "no registration to prove on record${2:+ at leaf $2}: run register.sh first"
+[ -n "${identity_secret:-}" ] || die "no registration to prove on record${2:+ at leaf $2} in the registry of tree $TREE_ID: run register.sh first"
 
 generate_proof=$(zone_bin generate_proof)
 verify_proof=$(zone_bin verify_proof)
-proof_file="$E2E_STATE/proof-$leaf_index.json"
+# Named after the registry too: every registry has a leaf 0.
+proof_file="$E2E_STATE/proof-${TREE_ID:0:8}-$leaf_index.json"
 signal="e2e $(date -u +%FT%TZ)"
 
 say "fetching the zone's membership and path for leaf $leaf_index"
@@ -58,7 +59,7 @@ export ZONE_ROOTS
     || die "verify_proof refused a proof over the zone's own path (its output is above)"
 
 say "verifying a tampered proof (another message, same proof) must be refused"
-tampered="$E2E_STATE/proof-$leaf_index-tampered.json"
+tampered="${proof_file%.json}-tampered.json"
 jq '.signal = "not the signal the proof binds"' "$proof_file" > "$tampered"
 set +e
 "$verify_proof" --proof "$tampered" >&2

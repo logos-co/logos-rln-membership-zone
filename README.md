@@ -142,9 +142,9 @@ src/                              the node: sequencer and indexer (MODE), HTTP r
   src/bin/generate_proof.rs       an RLN proof over the zone's /merkle_proof answer (the Module's prover side)
   src/bin/verify_proof.rs         the proof against the zone's /roots window (the validator side)
 e2e/                              end to end: lib.sh, the flow scenarios register.sh and proof.sh, the testnet target (run.sh)
-  e2e/testnet/                    the Logos testnet: testnet.env, provision.sh (a funded LEZ payer), parity.sh (the zone against the on-chain ConfigState)
+  e2e/testnet/                    the Logos testnet: testnet.env (relay), testnet-mix.env (mix), provision.sh (a funded LEZ payer), parity.sh (the zone against the on-chain ConfigState)
   e2e/local/                      the whole stack on one machine: run.sh, stack.sh, ctl.sh, local.env, the fault scenarios
-systemd/                          user units to run the sequencer and an indexer as services
+systemd/                          user units to run the sequencer and an indexer as services; zone@.service for several nodes on one machine
 .env.example                      the node's configuration, every env var with the testnet values
 ```
 
@@ -211,9 +211,9 @@ sets the testnet 0.4 values where they differ.
 | `ZONE_CHANNEL_NAME` | `rln-membership-zone:testnet:v0.4-2` | Zone channel id = `sha256(ZONE_CHANNEL_NAME)`; the default is the testnet 0.4 channel |
 | `ZONE_CHANNEL_ID` | | Zone channel id (64 hex), overriding the name |
 | `LEZ_CHANNEL_ID` | `0404...04` | The LEZ channel on Bedrock: the LEZ blocks come from its inscriptions, through the Zone SDK; the default is the channel LEZ v0.4.1 inscribes on the testnet. The node must have it on chain or the zone refuses to start |
-| `LEZ_FIRST_SLOT` | required | Bedrock slot of the LEZ channel's genesis: a fresh store reads the LEZ channel from the first finalized Bedrock block at or after it (the registry's `Initialize` must come after it). Testnet 0.4: `4500000` (LEZ block 2 is at about slot 4,518,100, 2026-11-30 21:31 UTC) |
-| `REGISTRATION_PROGRAM` | `C9RfpF5iMKB9i3CuLTJiw4SxQjZgnUZjLo4wx2nbKjMD` | The registration program's account id (base58, as LEZ prints it), the testnet 0.4 deployment |
-| `REGISTRY_ID` | `logos:testnet:e72240617cdefc92...8071c834` | The registry mirrored, `logos:<reference>:<64 hex of its config PDA>` (CAIP-10 shape); the default is the testnet `relay` registry (config PDA `GZFUHLEcsGeQFXHeKJGGGWXU1meq385vXGYqnQttW26P`); the `mix` registry is `logos:testnet:2756ac22cb2497e0...c23ea185`. A batch here carries one tree, so each registry needs a Zone channel of its own |
+| `LEZ_FIRST_SLOT` | required | The Bedrock slot a fresh store reads the LEZ channel from: the first finalized Bedrock block at or after it. It must be at or below the node's LIB and before the registry's `Initialize`. The LEZ channel's genesis always is (`4500000`; LEZ block 2 is at about slot 4,518,100, 2026-11-30 21:31 UTC); a later slot reads less: `5280000` for the testnet registries below |
+| `REGISTRATION_PROGRAM` | `8Yfj5KAZDD9N8Q1rd4wguencJfuKbtNNBWndvJSLFgCc` | The registration program's account id (base58, as LEZ prints it), the testnet deployment `testnet-v04-2` |
+| `REGISTRY_ID` | `logos:testnet:b6dce6eab0e4ead8...e662660a` | The registry mirrored, `logos:<reference>:<64 hex of its config PDA>` (CAIP-10 shape); the default is the testnet `relay` registry (config PDA `DJpZwGqe4bWNbqQzAvt8LnEK9PMqVJxqfn4WcjnF81TF`); the `mix` registry is `logos:testnet:c8a324073119e850...e43f27b8`. A batch here carries one tree, so each registry needs a Zone channel of its own (`mix`: `rln-membership-zone:testnet:mix:v0.4-2`) |
 | `REBUILD_TREE` | false | Drop the mirrored registry (`registry.json`, `lez.json`) and read it again from the LEZ channel, keeping the zone channel state and its checkpoint (after a decoder change); one start |
 | `POLL_SEC` | 10 | Seconds between publish checks (the sequencer) or decisions (the indexer) |
 | `HEARTBEAT_SEC` | 3600 | Publish an empty batch over the LEZ blocks adopted since after this long without one |
@@ -222,13 +222,19 @@ sets the testnet 0.4 values where they differ.
 | `HTTP_ADDR` | `127.0.0.1:3000` | HTTP API bind address |
 | `RUST_LOG` | `warn,zone=info,logos_blockchain=error` | The `tracing` filter; `logos_blockchain=info` shows the Zone SDK at work |
 
-The testnet `relay` registry, for reference: `tree_id`
-`1902c28c9b3e2072224c4c9954b524985da6f97ab591c4a036ecb47d6c1def55`,
-price 10,000 atomic per unit of rate limit, active 7,776,000 s (90 days), grace 604,800 s
-(7 days), rate limit 100 to 600. `/` serves the whole mirrored `config`. The program and registry
-ids above are those of the deployment the testnet runs today, made with earlier layouts of the
-program. This code reads a deployment of the pinned layouts; its ids replace them (the binary's
-defaults, `.env.example`, `e2e/testnet/testnet.env`) once it is made.
+The testnet deployment, for reference (lez-rln `testnet-v04-2`, 2026-12-10, one program and two
+registries; `Initialize` of both in LEZ block 11801):
+
+| Registry | `REGISTRY_ID` | Config PDA | `tree_id` | Rate limit |
+| --- | --- | --- | --- | --- |
+| `relay` | `logos:testnet:b6dce6eab0e4ead882f588a25770c29f4c8d1887568efc80f5b1fc76e662660a` | `DJpZwGqe4bWNbqQzAvt8LnEK9PMqVJxqfn4WcjnF81TF` | `b5ae3c947bd0a2bba9bb36e63911f529903a1f39f1460231a477ba2811c1fe2b` | 100 to 600 |
+| `mix` | `logos:testnet:c8a324073119e850d05f91d6fe1b611b03c60e302e504a641ed5d28ee43f27b8` | `EWCpgMroDgMG9o4fqT4aCnMTyB6Cuit4eQ89XsWt6Mrw` | `caaa455b55ba98ae329300e3cc4624d857da3b6d6cbb8a94ec6076f5843cea8c` | 20 to 100 |
+
+Both: price 10,000 atomic per unit of rate limit, active 2,592,000 s (30 days), grace 604,800 s
+(7 days). `/` serves the whole mirrored `config`. The binary's defaults, `.env.example` and
+`e2e/testnet/testnet.env` name the `relay` registry; `e2e/testnet/testnet-mix.env` the `mix` one.
+The earlier testnet deployment (program `C9RfpF5iMKB9i3CuLTJiw4SxQjZgnUZjLo4wx2nbKjMD`) has
+other layouts and is not read by this code.
 
 ### Run
 
@@ -367,6 +373,25 @@ login session. In a shell that is not a login session (a plain `wsl` prompt, a `
 A one-off start with another setting (`REBUILD_TREE=true target/release/zone` under
 `set -a; . ./.env; set +a`) runs with the service stopped.
 
+Several registries on one machine run from the template unit `systemd/zone@.service`, one
+instance per node. `zone@<instance>` reads `~/zone-data/<instance>.conf`, a whole configuration
+of its own (a copy of `.env.example`): `ZONE_CHANNEL_NAME`, `REGISTRY_ID`, `DATA_DIR` and
+`HTTP_ADDR` differ per instance, and `DATA_DIR` stays outside the checkout (it holds `key.hex`).
+The testnet runs `relay` and `mix` this way, both funded by the same node wallet:
+
+```bash
+mkdir -p ~/zone-data && cp systemd/zone@.service ~/.config/systemd/user/
+sed -e "s|^FUNDING_PK=.*|FUNDING_PK=$(yq .public_keys.PoWClaim ~/keystore.yaml)|" \
+    -e "s|^DATA_DIR=.*|DATA_DIR=$HOME/zone-data/relay|" .env.example > ~/zone-data/relay.conf
+sed -e 's|^ZONE_CHANNEL_NAME=.*|ZONE_CHANNEL_NAME=rln-membership-zone:testnet:mix:v0.4-2|' \
+    -e 's|^REGISTRY_ID=.*|REGISTRY_ID=logos:testnet:c8a324073119e850d05f91d6fe1b611b03c60e302e504a641ed5d28ee43f27b8|' \
+    -e "s|^DATA_DIR=.*|DATA_DIR=$HOME/zone-data/mix|" \
+    -e 's|^HTTP_ADDR=.*|HTTP_ADDR=127.0.0.1:3010|' ~/zone-data/relay.conf > ~/zone-data/mix.conf
+systemctl --user daemon-reload
+systemctl --user enable --now zone@relay zone@mix
+journalctl --user -u 'zone@*' -f
+```
+
 ## HTTP API
 
 ```bash
@@ -479,7 +504,7 @@ Start-up refusals, each with the store intact:
   account id`: the two registry keys are malformed.
 - `LEZ_FIRST_SLOT N is past the node's LIB (slot L)`, `no finalized Bedrock block between
   LEZ_FIRST_SLOT N and the LIB L`: a fresh store cannot start reading the LEZ channel there;
-  lower `LEZ_FIRST_SLOT` (the testnet value is `4500000`).
+  lower `LEZ_FIRST_SLOT` (`4500000` is the LEZ channel's genesis on the testnet).
 - `batch [A..B] would not apply on our own head (...); stopping before publishing it`: a bug or a
   store from another configuration; nothing reaches Bedrock.
 - `zone.json follows registry X, REGISTRY_ID says Y`, `registry.json mirrors registry X of

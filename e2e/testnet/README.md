@@ -4,17 +4,48 @@
 # The testnet target
 
 The zone against the Logos testnet 0.4. Real LGO, Bedrock finality in hours. `testnet.env`
-names the deployment; `run.sh` runs the whole flow with a PASS/FAIL table; `provision.sh` gives
-the target a funded LEZ payer; `parity.sh` checks the zone's registry against the program's
-on-chain `ConfigState`; the scenarios in `../scenarios/` register and prove. State lives
-under `e2e/testnet/state/` (gitignored): the payer wallet holds real funds and `state.json` the
+names the deployment and its `relay` registry, `testnet-mix.env` the `mix` registry of the same
+deployment; `run.sh` runs the whole flow with a PASS/FAIL table; `provision.sh` gives the target
+a funded LEZ payer; `parity.sh` checks the zone's registry against the program's on-chain
+`ConfigState`; the scenarios in `../scenarios/` register and prove. State lives under
+`e2e/testnet/state/` (gitignored): the payer wallet holds real funds and `state.json` the
 identity secrets of the registered memberships, back both up.
+
+## The deployment and its registries
+
+One program (lez-rln `testnet-v04-2`, deployed 2026-12-10), two registries, each mirrored by a
+zone node of its own on its own Zone channel. Every script takes the env file of the registry
+it works on; the payer and `state.json` are shared, the memberships on record are kept per
+registry (`registries.<TREE_ID>.memberships.<leaf>`).
+
+| Registry | Env file | Zone channel | Zone API (`ZONE_HTTP`) |
+| --- | --- | --- | --- |
+| `relay` (rate limit 100 to 600) | `testnet.env` (the default) | `rln-membership-zone:testnet:v0.4-2` | `127.0.0.1:3000` |
+| `mix` (rate limit 20 to 100) | `testnet-mix.env` | `rln-membership-zone:testnet:mix:v0.4-2` | `127.0.0.1:3010` |
+
+`ZONE_HTTP` in the environment wins over both files, for a zone on another port:
+`ZONE_HTTP=127.0.0.1:3020 bash e2e/testnet/run.sh parity e2e/testnet/testnet-mix.env`.
+
+Verified on the box 2026-12-10, both registries: parity before and after, one registration
+(leaf 0, in a batch within minutes, the payer as its `holder`), the proof verified and the
+tampered one refused, and each zone holding its own leaf only.
+
+A `state.json` written before the memberships were kept per registry has them at the top-level
+`memberships`, which names no registry; the scripts leave them there and do not read them. One
+record is moved by hand, from the file that holds it to the registry it belongs to (`TREE_ID`
+of the env file):
+
+```bash
+S=e2e/testnet/state/state.json; T=<TREE_ID>; L=<leaf index>
+jq --arg t "$T" --arg l "$L" '.registries[$t].memberships[$l] = .memberships[$l]' "$S" > "$S.new" && mv "$S.new" "$S"
+```
 
 ## Prepare the box
 
-1. The zone running on the box (the repository README, "Run it"): the sequencer, or an indexer
-   for `parity.sh` alone. Its `.env` names the same channel, program and registry as
-   `testnet.env`; the scripts read its API (`ZONE_HTTP`). Build its bins beside it:
+1. The zone running on the box (the repository README, "Run it"; "As a service" for one node
+   per registry): the sequencer, or an indexer for `parity.sh` alone. Its configuration names
+   the same program and registry as the env file; the scripts read its API (`ZONE_HTTP`).
+   Build its bins beside it:
 
    ```bash
    cd ~/logos-rln-membership-zone && cargo build --release --bins   # zone, generate_proof, verify_proof
@@ -38,11 +69,12 @@ identity secrets of the registered memberships, back both up.
    in `testnet.env` points to the checkout, default `~/logos-lez-rln`; a release build is found
    first, a debug one second.
 
-4. The env: `testnet.env` names the deployment; its program and registry ids are replaced once
-   the program of the pinned commit is deployed on the testnet. `LEZ_RLN_GAS_LIMIT` is 2,000,000
+4. The env: `testnet.env` names the deployment (a new deployment replaces `REGISTRATION_PROGRAM`,
+   `REGISTRY_ID`, `CONFIG_PDA` and `TREE_ID` with the values of its lez-rln
+   `deployment.json`). `LEZ_RLN_GAS_LIMIT` is 2,000,000
    (a Register runs about 48K gas); `DEPOSIT_AMOUNT` 50e6 covers the price 1e6 plus the fee
    reserve the lez-rln client declares at that limit (about 38e6 at the floor base fee, refunded
-   down to the ~317K really paid), `PAYER_MIN` 50e6 is what `register.sh` wants the payer to
+   down to the ~329K really paid), `PAYER_MIN` 50e6 is what `register.sh` wants the payer to
    hold. `lib.sh` `lez_rln_env` exports what the lez-rln tools read (`LEE_WALLET_HOME_DIR`,
    `LEE_WALLET_PASSWORD`, `LEZ_RLN_PAYER`, `LEZ_RLN_TREE_ID_HEX`,
    `LEZ_RLN_REGISTRATION_PROGRAM_ID`, `LEZ_RLN_GAS_LIMIT`) and writes the payer's
@@ -53,6 +85,7 @@ identity secrets of the registered memberships, back both up.
 ```bash
 bash e2e/testnet/run.sh all          # payer, fund, register, proof, parity; stops at the first failure
 bash e2e/testnet/run.sh fund         # one step; every step resumes where it left off
+bash e2e/testnet/run.sh all e2e/testnet/testnet-mix.env    # the same flow on the mix registry
 ```
 
 `run.sh` builds nothing: it checks that the lez-rln bins (`mint_payer`, `register_member`,
@@ -94,8 +127,9 @@ still holds the notes it spent.
 ## Parity with on-chain `ConfigState`
 
 ```bash
-bash e2e/testnet/parity.sh                      # e2e/testnet/testnet.env
-bash e2e/testnet/parity.sh path/to/other.env    # another registry or zone node (CONFIG_PDA, ZONE_HTTP)
+bash e2e/testnet/parity.sh                              # e2e/testnet/testnet.env, the relay registry
+bash e2e/testnet/parity.sh e2e/testnet/testnet-mix.env  # the mix registry and its zone
+bash e2e/testnet/parity.sh path/to/other.env            # another registry or zone node (CONFIG_PDA, ZONE_HTTP)
 ```
 
 It reads the config PDA (`CONFIG_PDA`, under `REGISTRATION_PROGRAM`) with `getAccountView` on the

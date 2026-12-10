@@ -31,22 +31,29 @@ state_del() {
 }
 
 # ---- memberships -----------------------------------------------------------------------------
-# Every registration this harness made, by leaf index: `memberships.<leaf>` =
-# {leaf_index, identity_secret, id_commitment}. The secret is born in `register_member` and
-# cannot be read back from anywhere, so it lives here; the id_commitment is what the zone
-# serves for that leaf (cross-checked against `register_member`'s `ID_COMMITMENT=`).
+# Every registration this harness made, per registry and by leaf index:
+# `registries.<TREE_ID>.memberships.<leaf>` = {leaf_index, identity_secret, id_commitment}.
+# Every registry numbers its leaves from 0, so the env's TREE_ID is part of the key. The secret
+# is born in `register_member` and cannot be read back from anywhere, so it lives here; the
+# id_commitment is what the zone serves for that leaf (cross-checked against
+# `register_member`'s `ID_COMMITMENT=`). A state.json of before the registries were told apart
+# keeps its records at the top-level `memberships`, which names no registry: they stay there
+# and are not read (README.md of the testnet target says how to move one).
 
 membership_set() {
-    jq --arg leaf "$1" --arg id "$2" --arg secret "$3" \
-        '.memberships[$leaf] = {leaf_index: ($leaf | tonumber), identity_secret: $secret, id_commitment: $id}' \
+    jq --arg tree "${TREE_ID:?TREE_ID unset}" --arg leaf "$1" --arg id "$2" --arg secret "$3" \
+        '.registries[$tree].memberships[$leaf] = {leaf_index: ($leaf | tonumber), identity_secret: $secret, id_commitment: $id}' \
         "$STATE_JSON" > "$STATE_JSON.tmp" && mv "$STATE_JSON.tmp" "$STATE_JSON"
 }
-# "<leaf> <id_commitment> <identity_secret>" of the leaf given, or of the newest one on record.
+# "<leaf> <id_commitment> <identity_secret>" of the leaf given, or of the newest one on record,
+# in the env's registry.
 membership_pick() {
     if [ -n "${1:-}" ]; then
-        jq -r --arg leaf "$1" '.memberships[$leaf] | select(. != null) | "\($leaf) \(.id_commitment) \(.identity_secret)"' "$STATE_JSON"
+        jq -r --arg tree "${TREE_ID:?TREE_ID unset}" --arg leaf "$1" \
+            '.registries[$tree].memberships[$leaf] | select(. != null) | "\($leaf) \(.id_commitment) \(.identity_secret)"' "$STATE_JSON"
     else
-        jq -r '.memberships // {} | to_entries | sort_by(.key | tonumber) | last | select(. != null) | "\(.key) \(.value.id_commitment) \(.value.identity_secret)"' "$STATE_JSON"
+        jq -r --arg tree "${TREE_ID:?TREE_ID unset}" \
+            '.registries[$tree].memberships // {} | to_entries | sort_by(.key | tonumber) | last | select(. != null) | "\(.key) \(.value.id_commitment) \(.value.identity_secret)"' "$STATE_JSON"
     fi
 }
 
