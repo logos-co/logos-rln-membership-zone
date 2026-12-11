@@ -43,15 +43,16 @@ It does not implement yet:
   size is the reader's;
 - the Module side: no RLN Module reads this node yet, `generate_proof` and `verify_proof` stand
   in for one;
-- LEZ's own validity rule: a LEZ node executes every block of the LEZ channel and skips the
-  ones that fail; this node executes nothing, so it applies any LEZ block that decodes, hashes
-  to its header and chains on the block before. A block LEZ skips for its content (a key of
-  the LEZ committee can inscribe one) is mirrored as if LEZ had applied it, and the mirror
-  stands there while LEZ moves on (`lez.skipped_since_final_count` at `/` grows, an `ERROR`
-  says so).
-  Where a block's validity should come from is an open design decision;
 - the program's escrow: the registration program moves the price of a membership to the
   registry's treasury and holds no deposit to give back.
+
+It trusts the LEZ channel. A LEZ node executes every block of the LEZ channel and skips the ones
+that fail; this node executes nothing and asks no LEZ node, so it applies any LEZ block that
+decodes, hashes to its header and chains on the block before, and skips the ones that do not
+chain. The keys of the LEZ committee are the trusted source of what LEZ holds: a block one of
+them inscribes that LEZ itself skips for its content would be mirrored as if LEZ had applied it,
+and the mirror would stand there while LEZ moves on (`lez.skipped_since_final_count` at `/`
+grows, an `ERROR` says so).
 
 ## How it works
 
@@ -144,7 +145,9 @@ transaction hash, counted (`inconsistency_count` in `/`), and skipped.
 
 ```text
 src/                              the node: sequencer and indexer (MODE), HTTP registry API; src/bin/ the proof tools
-  src/main.rs                     configuration, the two Zone SDK readers (LEZ channel, zone channel), the loop
+  src/lib.rs                      the library (`zone`): the modules below, for a host that embeds the node
+  src/main.rs                     the `zone` binary: the logger, the command line, Ctrl-C
+  src/node.rs                     a node: its configuration (`Config`), the two Zone SDK readers (LEZ channel, zone channel), the loop (`run`)
   src/lez.rs                      the LEZ channel adapter: LEZ's borsh Block hash-checked, the registry's messages of its successful transactions (root call, deliveries, receipts)
   src/registry.rs                 the registry as the zone mirrors it: ConfigState, memberships, the depth-20 tree, the derivation rules; the LEZ chain as two tiers (final + head)
   src/batch.rs                    batch wire format (protobuf)
@@ -448,7 +451,10 @@ fields of the program's states (`tree_id`, `treasury_account_id`, `holder`); the
 `registration_program` is base58, as LEZ prints it; counts end in `_count`; a value that does
 not apply is `null`, never absent. Every root and proof comes with the tree's `depth` (20).
 
-- `/` serves the Zone: `registration_program`, `lez_channel_id`, `zone_channel_id`,
+- `/` serves the Zone: `api_version` (the version of the answers' shape, 1 today: it moves
+  when a key is removed or renamed or a value changes type or meaning, not when a key is
+  added; a reader checks it once and refuses a version it was not written for),
+  `registration_program`, `lez_channel_id`, `zone_channel_id`,
   `sequencer_key` (the key the Zone channel is held by: the sequencer's own, the one an
   indexer was given, `null` on an indexer given none), `mode`,
   `inconsistency_count` (the decoder's and every registry's), `reverted_count` (transactions

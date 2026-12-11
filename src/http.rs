@@ -126,6 +126,12 @@ enum EntryAt {
     View(usize),
 }
 
+/// The version of the answers' shape, served at `/` as `api_version`: it moves when a key is
+/// removed or renamed, or when a value changes type or meaning; a key added to an answer does
+/// not move it. A reader checks it once and refuses a version it was not written for, instead
+/// of failing on a missing key.
+pub const API_VERSION: u32 = 1;
+
 /// The most roots `/roots/{window_size}` serves, whatever the window asked.
 pub const MAX_ROOTS_WINDOW: usize = 100;
 
@@ -547,6 +553,7 @@ async fn summary(
             .map(|mirror| mirror.counts.inconsistencies)
             .sum::<u64>();
     let mut body = json!({
+        "api_version": API_VERSION,
         "registration_program": app.registration_program,
         "lez_channel_id": app.lez_channel_id,
         "zone_channel_id": app.zone_channel_id,
@@ -1734,6 +1741,7 @@ mod test {
         assert_eq!(
             keys_of(&zone),
             [
+                "api_version",
                 "batch_count",
                 "clock_regression_count",
                 "endpoints",
@@ -1755,6 +1763,7 @@ mod test {
                 "zone_channel_id",
             ]
         );
+        assert_eq!(zone["api_version"], json!(API_VERSION));
         assert_eq!(keys_of(&zone["head"]), ["lez_block_id", "lez_timestamp_ms"]);
         assert_eq!(
             keys_of(&zone["lez"]),

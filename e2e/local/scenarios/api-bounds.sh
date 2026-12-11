@@ -5,8 +5,9 @@
 #   bash e2e/local/scenarios/api-bounds.sh e2e/local/local.env
 #
 # Read-only, on both roles:
-#   - `/` serves the channel key (the same on the sequencer and on the indexer given it) and
-#     the finalized LEZ blocks that did not extend the final tier (none on an honest LEZ);
+#   - `/` serves the version of the answers' shape (`api_version`), the channel key (the same
+#     on the sequencer and on the indexer given it) and the finalized LEZ blocks that did not
+#     extend the final tier (none on an honest LEZ);
 #   - `/roots/{window}` serves 100 roots at most whatever the window asked, each with the batch
 #     that made it first and 10 batches at most (`batch_count` says how many carry it); a batch
 #     states no root and no `superseded` of its own; a window of 0 is empty;
@@ -47,6 +48,7 @@ key=$(zone_field sequencer .sequencer_key)
 printf '%s' "$key" | grep -Eq '^[0-9a-f]{64}$' || die "the sequencer serves no channel key: '$key'"
 [ "$(zone_field indexer .sequencer_key)" = "$key" ] || die "the indexer was not given the sequencer's channel key"
 for role in sequencer indexer; do
+    is "$role" / '.api_version == 1' "the answers' shape is of another version than this scenario reads" '.api_version'
     is "$role" / '.lez.skipped_count == 0 and .lez.skipped_since_final_count == 0 and .lez.last_skipped == null' \
         "a finalized LEZ block was skipped on an honest LEZ" '.lez'
     is "$role" / '(.registries | length) == 1 and (has("config") or has("tree") or has("tree_id") | not) and (.lez | has("adopted_block_id") | not) and (.head | has("root") | not)' \
