@@ -179,7 +179,8 @@ lez_l1_lag() {
 }
 
 # One line on where a membership stands, from the zone's /merkle_proof answer (the
-# leaf `in_tree` or not, `status` active / grace_period / expired, `ended` slash / erase), or
+# leaf `in_tree` or not, `status` active / grace_period / expired / ended, `ended` slash /
+# erase), or
 # unknown; always with how long LEZ has not inscribed.
 membership_status() {
     local answer="$1" lag

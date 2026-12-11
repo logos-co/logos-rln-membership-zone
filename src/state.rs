@@ -35,7 +35,7 @@ use crate::{
     lez::{Block, StoredBlock},
     registry::{
         Adopted, BlockIngestError, EMPTY_ROOT, Finalized, LezChain, Mirror, REGISTRY_FILE,
-        Registry, parse_32, write_atomic,
+        Registry, parse_32, short, write_atomic,
     },
 };
 
@@ -925,6 +925,27 @@ impl NodeState {
         }
         self.trim_pending();
         orphaned
+    }
+
+    /// Refuses the first finalized entry an indexer reads when it does not rest on the
+    /// channel's root: the channel has messages from before the slot this node read it from
+    /// (`ZONE_FIRST_SLOT`), so every batch it would decide lacks the ones before. The
+    /// sequencer wrote the channel's first message itself and is not asked.
+    pub fn check_channel_read_from_its_root(&self, entry: &ChannelEntry) -> Result<()> {
+        if !self.indexer {
+            return Ok(());
+        }
+        if let Some(unread) = self.zone.unread_history_before(entry) {
+            bail!(
+                "finalized channel entry msg {} rests on msg {}, which this node never read: \
+                 the Zone channel has messages from before the slot it was read from; start \
+                 again on an empty DATA_DIR with ZONE_FIRST_SLOT before the channel's first \
+                 message (0 reads the channel from the chain's first block)",
+                short(&entry.msg.into()),
+                short(&unread.into())
+            );
+        }
+        Ok(())
     }
 
     /// A finalized inscription of the channel (the SDK stream or the finality scan). A publish
@@ -2589,5 +2610,41 @@ mod test {
         );
         assert!(NodeState::open(&dir, REGISTRATION, &both, false, false).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An indexer that joined a channel after its first message (a `ZONE_FIRST_SLOT` past it)
+    /// refuses the first finalized entry it reads, naming the setting; one read from the
+    /// channel's root goes on, and so does everything after the first final entry. The
+    /// sequencer, which wrote the first message itself, is never asked.
+    #[test]
+    fn test_an_indexer_refuses_a_channel_read_from_after_its_first_message() {
+        let heartbeat = Batch::of(1, 1, vec![], vec![]);
+        let mut indexer = NodeState::open_temporary(true).unwrap();
+        let late = indexer
+            .check_channel_read_from_its_root(&entry(5, Some(4), &heartbeat))
+            .unwrap_err()
+            .to_string();
+        assert!(late.contains("ZONE_FIRST_SLOT"), "{late}");
+        assert!(late.contains("never read"), "{late}");
+        // Nothing was applied by the refusal.
+        assert!(indexer.zone.final_entries().is_empty());
+        assert!(
+            indexer
+                .check_channel_read_from_its_root(&entry(1, None, &heartbeat))
+                .is_ok()
+        );
+        indexer.apply_zone_finalized(entry(1, None, &heartbeat), 10);
+        assert_eq!(indexer.zone.final_entries().len(), 1);
+        assert!(
+            indexer
+                .check_channel_read_from_its_root(&entry(9, Some(8), &heartbeat))
+                .is_ok()
+        );
+        let sequencer = NodeState::open_temporary(false).unwrap();
+        assert!(
+            sequencer
+                .check_channel_read_from_its_root(&entry(5, Some(4), &heartbeat))
+                .is_ok()
+        );
     }
 }

@@ -223,7 +223,8 @@ pub enum Ended {
     Erase,
 }
 
-/// Where a membership stands on the LEZ clock.
+/// Where a membership stands: on the LEZ clock while the program holds it, `Ended` once a
+/// `Slash` or an `Erase` cleared it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -233,6 +234,8 @@ pub enum Status {
     GracePeriod,
     /// Its grace period is over: out of the tree, erasable.
     Expired,
+    /// Slashed or erased: the program holds it no more, whatever the clock says.
+    Ended,
 }
 
 /// A membership as the zone tracks it: the program's own `MembershipState` (which carries its
@@ -266,9 +269,12 @@ impl Membership {
         self.state.expiry_timestamp_ms()
     }
 
-    /// Where the membership stands at `now_ms` (the LEZ clock the tree is at).
+    /// Where the membership stands at `now_ms` (the LEZ clock the tree is at): `Ended` once a
+    /// `Slash` or an `Erase` ended it, by the clock before that.
     pub fn status(&self, now_ms: u64) -> Status {
-        if is_expired(
+        if self.is_ended() {
+            Status::Ended
+        } else if is_expired(
             self.state.grace_period_start_timestamp_ms,
             secs_to_millis(self.state.grace_period_duration_sec),
             now_ms,
@@ -2139,6 +2145,12 @@ mod test {
         let membership = registry.membership(&id_commitment).unwrap();
         assert_eq!(membership.ended.map(|(e, _)| e), Some(Ended::Slash));
         assert!(!membership.in_tree);
+        // Slashed inside its active period: ended, not active.
+        assert_eq!(membership.status(3_000), Status::Ended);
+        assert_eq!(
+            registry.membership(&id(1)).unwrap().status(3_000),
+            Status::Active
+        );
         assert!(registry.membership(&id(1)).unwrap().in_tree);
     }
 

@@ -55,9 +55,9 @@ with the chain. See `testnet/README.md` for the box preparation and the commands
   own LEZ sequencer.
 - `local/scenarios/`: two registries on one Zone channel (each with its own leaves, roots and
   proofs, neither moved by the other) and the failure cases (sequencer restart and kill,
-  indexer rebuild, an unfunded publisher, LEZ stopped, Bedrock paused, a wrong batch
-  corrected), each ending with the indexer agreeing with the sequencer; `local/README.md` has
-  the table.
+  indexer rebuild, an indexer joining on an empty data dir, an unfunded publisher, LEZ
+  stopped, Bedrock paused, a wrong batch corrected), each ending with the indexer agreeing
+  with the sequencer; `local/README.md` has the table.
 
 ## Out of scope
 

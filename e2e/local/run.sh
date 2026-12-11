@@ -41,6 +41,8 @@
 #   sequencer-restart                sequencer down while LEZ and Bedrock move; reconcile, catch up
 #   sequencer-kill                   SIGKILL right after a registration; one batch, nothing lost
 #   indexer-rebuild                  REBUILD_TREE on the indexer ends where it was
+#   indexer-fresh                    an indexer on an empty data dir joins the channel: refused from a
+#                                    slot past its first message, agreeing from LEZ_FIRST_SLOT
 #   publish-retry                    unfunded sequencer cannot publish; publishes once funded
 #   lez-stop                         LEZ sequencer down: the zone's head stands, no error; back: catch up
 #   bedrock-pause                    Bedrock node paused (BEDROCK_PAUSE_SEC); resume
@@ -243,7 +245,7 @@ step_zone() {
 }
 
 SCENARIOS="register proof parity indexer-agrees two-registries sequencer-restart sequencer-kill \
-indexer-rebuild publish-retry lez-stop bedrock-pause wrong-batch-correction"
+indexer-rebuild indexer-fresh publish-retry lez-stop bedrock-pause wrong-batch-correction"
 
 # scenario_script <name>: the flow scenarios live in e2e/scenarios/, parity in e2e/testnet/, the
 # failure cases here.

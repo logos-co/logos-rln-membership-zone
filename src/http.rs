@@ -926,6 +926,8 @@ mod test {
             .await
             .unwrap();
         assert_eq!(ended["in_tree"], false);
+        // Not `active`, whatever the clock says: the program holds it no more.
+        assert_eq!(ended["status"], json!("ended"));
         assert_eq!(ended["ended"], json!("slash"));
         assert_eq!(ended["ended_at"]["lez_tx_hash"], json!("07".repeat(32)));
         assert_eq!(ended["ended_at"]["lez_block_id"], 5);

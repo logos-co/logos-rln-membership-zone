@@ -741,6 +741,27 @@ impl ZoneChain {
         })
     }
 
+    /// The message a finalized `entry` rests on that this node never read, while the final
+    /// tier holds no entry yet: the first entry of a channel chains on the root, so anything
+    /// else (through the view entries it chains on) means the channel has messages from
+    /// before the slot it was read from. `None` when the entry rests on the root, or once the
+    /// final tier holds an entry.
+    pub fn unread_history_before(&self, entry: &ChannelEntry) -> Option<MsgId> {
+        if !self.final_entries.is_empty() || self.final_msg != MsgId::root() {
+            return None;
+        }
+        let mut rests_on = entry.parent;
+        let mut hops = 0;
+        while let Some(held) = self.view.iter().find(|held| held.msg == rests_on) {
+            rests_on = held.parent;
+            hops += 1;
+            if hops > self.view.len() {
+                break;
+            }
+        }
+        (rests_on != MsgId::root()).then_some(rests_on)
+    }
+
     /// The view and `final_msg` in their persisted form, every entry with its batch, so the
     /// restored view replays to the same outcomes (a parked entry keeps its cause, a
     /// contradicted one is still seen).
@@ -2145,5 +2166,33 @@ mod test {
             rebuilt.apply(tree_id, changes).unwrap();
         }
         assert_eq!(rebuilt.roots(), truth.roots());
+    }
+
+    /// A channel's first entry chains on the root, so the first finalized entry a node reads
+    /// must rest on it, directly or through the view entries it chains on. One that rests on
+    /// a message the node never read means the channel was read from after its first message.
+    /// Once the final tier holds an entry the question is closed.
+    #[test]
+    fn test_the_first_finalized_entry_rests_on_the_channel_root() {
+        let mut chain = ZoneChain::new(1);
+        // On the root itself.
+        assert_eq!(chain.unread_history_before(&entry(1, 0, None)), None);
+        // On a message nobody read.
+        assert_eq!(
+            chain.unread_history_before(&entry(5, 4, None)),
+            Some(msg(4))
+        );
+        // Through the view, down to the root.
+        chain.apply_extension(vec![entry(1, 0, None), entry(2, 1, None)], None);
+        assert_eq!(chain.unread_history_before(&entry(2, 1, None)), None);
+        assert_eq!(chain.unread_history_before(&entry(3, 2, None)), None);
+        // Through the view, down to a message nobody read.
+        let mut late = ZoneChain::new(1);
+        late.apply_extension(vec![entry(5, 4, None), entry(6, 5, None)], None);
+        assert_eq!(late.unread_history_before(&entry(6, 5, None)), Some(msg(4)));
+        assert_eq!(late.unread_history_before(&entry(7, 6, None)), Some(msg(4)));
+        // A final tier that holds an entry already started somewhere: nothing to say.
+        chain.apply_finalized(entry(1, 0, None), 10, None);
+        assert_eq!(chain.unread_history_before(&entry(9, 8, None)), None);
     }
 }

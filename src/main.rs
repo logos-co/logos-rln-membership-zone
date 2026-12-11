@@ -52,7 +52,7 @@ use crate::{
     lez::on_lez_blocks_processed,
     publish::{
         FINALITY_SCAN_SEC, TickCounters, ZoneBlocks, ZoneChannel, channel_on_chain,
-        check_channel_on_chain, checkpoint_at_lib, lez_checkpoint_at, now_unix,
+        check_channel_on_chain, checkpoint_at_lib, checkpoint_at_slot, now_unix,
         on_blocks_processed, on_tick, reconcile_finality, wait_for_following, watch_l1,
     },
     registry::{Mirror, RegistryId, parse_32, short},
@@ -122,6 +122,11 @@ struct Args {
     /// there (the registry's `Initialize` must be after it).
     #[arg(long, env = "LEZ_FIRST_SLOT")]
     lez_first_slot: u64,
+    /// The Bedrock slot a node with no Zone SDK checkpoint reads a Zone channel that is already
+    /// on chain from (an indexer on a fresh data dir): before the channel's first message.
+    /// `LEZ_FIRST_SLOT` when not set.
+    #[arg(long, env = "ZONE_FIRST_SLOT")]
+    zone_first_slot: Option<u64>,
     /// The registration program's account id (base58, as LEZ prints it).
     #[arg(long, default_value = DEFAULT_REGISTRATION_PROGRAM, env = "REGISTRATION_PROGRAM")]
     registration_program: String,
@@ -309,7 +314,28 @@ async fn main() -> Result<()> {
     let checkpoint = match &channel {
         Some(channel) => {
             if indexer {
-                checkpoint
+                match checkpoint {
+                    Some(checkpoint) => Some(checkpoint),
+                    // A fresh data dir on a channel that has messages: without a checkpoint
+                    // the SDK walks the channel's finalized history from the chain's genesis,
+                    // 100 slots a page (tens of minutes on the testnet, more every day). It
+                    // starts at the slot configured instead; the first finalized entry read
+                    // must then be the channel's first (`check_channel_read_from_its_root`).
+                    None => {
+                        let first_slot = args.zone_first_slot.unwrap_or(args.lez_first_slot);
+                        let checkpoint =
+                            checkpoint_at_slot(&node, first_slot, "ZONE_FIRST_SLOT").await?;
+                        let slot = u64::from(checkpoint.lib_slot);
+                        info!(
+                            "chain: channel on chain (tip {}..), fresh data dir: read from \
+                             Bedrock slot {slot} on",
+                            &channel.tip_message[..channel.tip_message.len().min(8)]
+                        );
+                        // The finality scan starts where the SDK does.
+                        state.write().expect("state lock").seed_scan_cursor(slot);
+                        Some(checkpoint)
+                    }
+                }
             } else {
                 let after = check_channel_on_chain(
                     channel,
@@ -338,9 +364,13 @@ async fn main() -> Result<()> {
                         );
                     }
                     if pending_dropped > 0 {
-                        warn!(
-                            "{pending_dropped} pending publish(es) in the Zone SDK checkpoint while \
-                             nothing of ours is in flight (stale, from an earlier run): dropped"
+                        // Every restart with batches on the channel that are not final yet:
+                        // the SDK still tracks them, the channel's tip on chain is past them.
+                        info!(
+                            "{pending_dropped} publish(es) the Zone SDK checkpoint still \
+                             tracked while nothing of ours is in flight (in a Bedrock block \
+                             and not final yet, or left by an earlier run): untracked, the \
+                             next batch chains on the channel's tip"
                         );
                     }
                     if dropped > 0 || aligned || pending_dropped > 0 {
@@ -397,7 +427,8 @@ async fn main() -> Result<()> {
     let lez_checkpoint = match stored {
         Some(checkpoint) => checkpoint,
         None => {
-            let checkpoint = lez_checkpoint_at(&node, args.lez_first_slot).await?;
+            let checkpoint =
+                checkpoint_at_slot(&node, args.lez_first_slot, "LEZ_FIRST_SLOT").await?;
             info!(
                 "lez: fresh store, the LEZ channel is read from Bedrock slot {} on",
                 u64::from(checkpoint.lib_slot)

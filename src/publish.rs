@@ -139,13 +139,17 @@ pub async fn checkpoint_at_lib(node: &NodeHttpClient) -> Result<SequencerCheckpo
     })
 }
 
-/// The Zone SDK checkpoint the LEZ channel's reader starts from on a fresh store: at the first
-/// finalized Bedrock block at or after `first_slot` (the slot of the LEZ channel's genesis), so
-/// the SDK backfills the LEZ channel from there and nothing before. Read-only, so the rest is
+/// The Zone SDK checkpoint a reader starts a channel from on a fresh store: at the first
+/// finalized Bedrock block at or after `first_slot`, so the SDK backfills the channel from
+/// there and nothing before. `first_slot` is before the first message the reader needs
+/// (`setting` names it in the errors: `LEZ_FIRST_SLOT` for the LEZ channel; `ZONE_FIRST_SLOT`
+/// for a Zone channel an indexer joins, `LEZ_FIRST_SLOT` when that is not set, since a
+/// channel's first batch comes after the LEZ blocks it is about). Read-only, so the rest is
 /// what a cold start computes: root tip, nothing pending, no channel note.
-pub async fn lez_checkpoint_at(
+pub async fn checkpoint_at_slot(
     node: &NodeHttpClient,
     first_slot: u64,
+    setting: &str,
 ) -> Result<SequencerCheckpoint> {
     let lib = u64::from(
         node.consensus_info()
@@ -155,7 +159,7 @@ pub async fn lez_checkpoint_at(
             .lib_slot,
     );
     if first_slot > lib {
-        bail!("LEZ_FIRST_SLOT {first_slot} is past the node's LIB (slot {lib})");
+        bail!("{setting} {first_slot} is past the node's LIB (slot {lib})");
     }
     let mut page_from = first_slot;
     while page_from <= lib {
@@ -177,7 +181,7 @@ pub async fn lez_checkpoint_at(
         }
         page_from = page_to + 1;
     }
-    bail!("no finalized Bedrock block between LEZ_FIRST_SLOT {first_slot} and the LIB {lib}")
+    bail!("no finalized Bedrock block between {setting} {first_slot} and the LIB {lib}")
 }
 
 /// Refuse to start a sequencer on a channel this data dir cannot continue. The Zone SDK learns
@@ -321,6 +325,7 @@ pub async fn reconcile_finality(
             for tx in &block.transactions {
                 for info in channel_inscriptions(tx, channel_id) {
                     let entry = entry_of(&info);
+                    state.check_channel_read_from_its_root(&entry)?;
                     let outcome = state.apply_zone_finalized(entry.clone(), l1_slot);
                     if !matches!(outcome, Some(AcceptOutcome::AlreadyApplied)) {
                         report_finalized(&entry, l1_slot, outcome.as_ref());
@@ -449,6 +454,10 @@ pub async fn on_blocks_processed(
                 continue;
             };
             let entry = entry_of(info);
+            state
+                .read()
+                .expect("state lock")
+                .check_channel_read_from_its_root(&entry)?;
             let outcome = state
                 .write()
                 .expect("state lock")

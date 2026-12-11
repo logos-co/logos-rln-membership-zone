@@ -218,6 +218,7 @@ sets the testnet 0.4 values where they differ.
 | `ZONE_CHANNEL_ID` | | Zone channel id (64 hex), overriding the name |
 | `LEZ_CHANNEL_ID` | `0404...04` | The LEZ channel on Bedrock: the LEZ blocks come from its inscriptions, through the Zone SDK; the default is the channel LEZ v0.4.1 inscribes on the testnet. The node must have it on chain or the zone refuses to start |
 | `LEZ_FIRST_SLOT` | required | The Bedrock slot a fresh store reads the LEZ channel from: the first finalized Bedrock block at or after it. It must be at or below the node's LIB and before the registry's `Initialize`. The LEZ channel's genesis always is (`4500000`; LEZ block 2 is at about slot 4,518,100, 2026-11-30 21:31 UTC); a later slot reads less: `5280000` for the testnet registries below |
+| `ZONE_FIRST_SLOT` | `LEZ_FIRST_SLOT` | The Bedrock slot an indexer on an empty `DATA_DIR` reads the Zone channel from when the channel is already on chain: before the channel's first message (a channel's first batch comes after the LEZ blocks it is about, hence the default). `0` reads it from the chain's first block: every slot since, 100 a page. A node with a stored checkpoint, and the sequencer, ignore it |
 | `REGISTRATION_PROGRAM` | `8Yfj5KAZDD9N8Q1rd4wguencJfuKbtNNBWndvJSLFgCc` | The registration program's account id (base58, as LEZ prints it), the testnet deployment `testnet-v04-2` |
 | `REGISTRY_ID` | the testnet `relay` and `mix` registries | The registries the Zone channel carries, each `logos:<reference>:<64 hex of its config PDA>` (CAIP-10 shape), separated by commas; no registry twice, the order changes nothing. Every node of the channel is given the same list: a node with another list derives other batches and parks, or is parked. The default is `logos:testnet:b6dce6eab0e4ead8...e662660a,logos:testnet:c8a324073119e850...e43f27b8` |
 | `REBUILD_TREE` | false | Drop the mirrored registries (`registry.json`, `lez.json`) and read it again from the LEZ channel, keeping the zone channel state and its checkpoint (after a decoder change); one start |
@@ -229,7 +230,7 @@ sets the testnet 0.4 values where they differ.
 | `RUST_LOG` | `warn,zone=info,logos_blockchain=error` | The `tracing` filter; `logos_blockchain=info` shows the Zone SDK at work |
 
 The testnet deployment, for reference (lez-rln `testnet-v04-2`, 2026-12-10, one program and two
-registries; `Initialize` of both in LEZ block 11801):
+registries; `Initialize` in LEZ block 11801 for `relay`, 11809 for `mix`):
 
 | Registry | `REGISTRY_ID` | Config PDA | `tree_id` | Rate limit |
 | --- | --- | --- | --- | --- |
@@ -273,9 +274,9 @@ The log goes to stdout through `tracing`. What happens:
    LEZ blocks adopted on Bedrock are replayed over it into the head (the first live block after
    the backfill carries both); an adopted block that skips blocks is deferred and applied once
    the head reaches it. The other follows the zone channel: from the LIB when it has no message
-   on chain yet (seconds), from genesis the first time it has history (30 to 60 minutes on the
-   testnet), from the checkpoint in `zone.json` after that. Then `ready` and `LEZ channel
-   ready`; the tick starts when both are.
+   on chain yet (seconds), from `ZONE_FIRST_SLOT` when an indexer on an empty `DATA_DIR` joins
+   a channel that has messages (`LEZ_FIRST_SLOT` when it is not set), from the checkpoint in
+   `zone.json` after that. Then `ready` and `LEZ channel ready`; the tick starts when both are.
 5. Every `POLL_SEC` the sequencer publishes when due (changes from adopted LEZ blocks not yet
    covered, `HEARTBEAT_SEC` passed, or nothing published yet), at most one batch in flight, each
    batch checked against its own head first so nothing it would park reaches Bedrock, and cut to
@@ -352,6 +353,13 @@ trails the sequencer's by LEZ finality; `/` serves `stall`. An indexer can run o
 batch it could not decide yet is decided when LEZ finality reaches it; after `REBUILD_TREE=true`
 it decides again what its old tree parked (a parked batch a later correction already answered
 stays parked).
+
+An indexer started on an empty `DATA_DIR` while the channel is already on chain reads the
+channel from `ZONE_FIRST_SLOT` (`LEZ_FIRST_SLOT` when it is not set) and logs `chain: channel
+on chain (tip ..), fresh data dir: read from Bedrock slot N on`; without it the Zone SDK would
+walk the channel's finalized history from the chain's genesis, tens of minutes on the testnet
+and more every day. The first finalized entry it reads must then be the channel's first: one
+that rests on a message the indexer never read stops it (Troubleshooting).
 
 ### As a service
 
@@ -471,7 +479,8 @@ not apply is `null`, never absent. Every root and proof comes with the tree's `d
   membership; hex), `rate_commitment` (the leaf, `poseidon(id_commitment, rate_limit)`),
   `rate_limit`, `grace_period_start_timestamp_ms`, `active_duration_sec`,
   `grace_period_duration_sec` (the program's `MembershipState`), `expires_at_ms` (the end of the
-  grace period), `status` (`active`, `grace_period` or `expired`, on the head's clock),
+  grace period), `status` (`active`, `grace_period` or `expired` on the head's clock, `ended`
+  once a `Slash` or an `Erase` ended it, whatever the clock says),
   `in_tree`, `ended` (`slash`, `erase` or `null`), `registered` and `ended_at` (each
   `lez_block_id` and `lez_tx_hash`; `ended_at` `null` while not ended), `newest_published`,
   `newest_finalized`, and `proof` (the Merkle proof at the newest valid root, the tree of the
@@ -525,7 +534,13 @@ Start-up refusals, each with the store intact:
   account id`: the two registry keys are malformed.
 - `LEZ_FIRST_SLOT N is past the node's LIB (slot L)`, `no finalized Bedrock block between
   LEZ_FIRST_SLOT N and the LIB L`: a fresh store cannot start reading the LEZ channel there;
-  lower `LEZ_FIRST_SLOT` (`4500000` is the LEZ channel's genesis on the testnet).
+  lower `LEZ_FIRST_SLOT` (`4500000` is the LEZ channel's genesis on the testnet). The same two
+  lines with `ZONE_FIRST_SLOT` are about the slot a fresh indexer reads the Zone channel from.
+- `finalized channel entry msg X rests on msg Y, which this node never read`: an indexer on a
+  fresh `DATA_DIR` read the Zone channel from a slot past the channel's first message, so the
+  batches before are missing and it stops. Empty its `DATA_DIR` (an indexer has no key
+  there) and start it with `ZONE_FIRST_SLOT` before the channel's first message; `0` reads
+  the channel from the chain's first block (tens of minutes on the testnet).
 - `batch [A..B] would not apply on our own head (...); stopping before publishing it`: a bug or a
   store from another configuration; nothing reaches Bedrock.
 - `zone.json follows the registries [X], REGISTRY_ID says [Y]`, `registry.json mirrors the
@@ -643,8 +658,8 @@ out refused by the sequencer before it publishes and parked by an indexer, a cor
 only the trees that differ, and the API answering for the registry named. From there the logic
 is exercised end to end on the testnet (`e2e/testnet/`, then `parity.sh` against on-chain
 `ConfigState`) and on one machine (`e2e/local/`: the Bedrock dev node, a LEZ sequencer, the
-lez-rln program with two registries and both zone roles; twelve scenarios, from register to a
-wrong batch corrected).
+lez-rln program with two registries and both zone roles; thirteen scenarios, from register to
+a wrong batch corrected).
 
 ## References
 
