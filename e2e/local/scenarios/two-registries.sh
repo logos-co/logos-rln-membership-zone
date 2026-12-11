@@ -36,7 +36,7 @@ mix_tree=$(local_state mix_tree_id)
 # One registry's view of a role: where its tree is and what the channel carries of it.
 view_of() { # <role> <registry id>
     curl -sS -m 30 "http://$(zone_role_http "$1")/?registry=$2" \
-        | jq -c '{tree_id, next: .tree.next_index, live: .tree.live_leaf_count, root: .head.root, published: .newest_published.root}'
+        | jq -c '.registries[0] | {tree_id: .config.tree_id, next: .config.next_index, live: .tree.live_leaf_count, root: .tree.root, published: .newest_published.root}'
 }
 
 lez_rln_env
@@ -46,7 +46,7 @@ zone_wait_http indexer 30
 # Asked without a name, the zone lists its registries and answers for none.
 expected=$(jq -cn --arg a "$relay_tree" --arg b "$mix_tree" '[$a, $b] | sort')
 for role in sequencer indexer; do
-    listed=$(curl -sS -m 30 "http://$(zone_role_http "$role")/" | jq -c '[.registries[].tree_id] | sort')
+    listed=$(curl -sS -m 30 "http://$(zone_role_http "$role")/" | jq -c '[.registries[].config.tree_id] | sort')
     [ "$listed" = "$expected" ] || die "the $role lists the trees $listed, the stack has $expected"
     code=$(curl -s -o /dev/null -w '%{http_code}' -m 30 "http://$(zone_role_http "$role")/roots/5")
     [ "$code" = 400 ] || die "the $role answers /roots/5 without a registry with HTTP $code, not 400"

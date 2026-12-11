@@ -184,6 +184,26 @@ pub async fn checkpoint_at_slot(
     bail!("no finalized Bedrock block between {setting} {first_slot} and the LIB {lib}")
 }
 
+/// Refuse a channel whose accredited key is not the sequencer's (`ZONE_SEQUENCER_KEY`, given
+/// to an indexer). A channel id is the hash of a public name and the first inscription on an
+/// unused id makes its signer the channel's only key, so whoever inscribes first on a name
+/// owns it: a reader that knows the name alone follows whoever that is.
+pub fn check_sequencer_key(channel: &ChannelOnChain, expected: &[u8; 32]) -> Result<()> {
+    let expected = hex::encode(expected);
+    if channel
+        .accredited_keys
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(&expected))
+    {
+        return Ok(());
+    }
+    bail!(
+        "channel is on chain with accredited keys {:?}, not the sequencer's ({expected}, \
+         ZONE_SEQUENCER_KEY): another key holds this channel, nothing it carries is read",
+        channel.accredited_keys
+    )
+}
+
 /// Refuse to start a sequencer on a channel this data dir cannot continue. The Zone SDK learns
 /// a channel's tip from finalized history only, so without a checkpoint it chains the next
 /// batch on the root; on a channel that already has messages that batch is invalid
@@ -1124,5 +1144,22 @@ mod test {
         state.write().unwrap().apply_zone_conflict(vec![]);
         warn_lineage_gap(&state, &mut said);
         assert_eq!(said, None);
+    }
+
+    /// An indexer given the sequencer's key reads a channel that key holds (hex in either
+    /// case) and refuses one another key holds.
+    #[test]
+    fn test_an_indexer_refuses_a_channel_another_key_holds() {
+        let held_by = |key: String| ChannelOnChain {
+            accredited_keys: vec![key],
+            tip_message: "00".repeat(32),
+        };
+        assert!(check_sequencer_key(&held_by(hex::encode([7; 32])), &[7; 32]).is_ok());
+        assert!(check_sequencer_key(&held_by(hex::encode_upper([0xab; 32])), &[0xab; 32]).is_ok());
+        let refused = check_sequencer_key(&held_by(hex::encode([8; 32])), &[7; 32])
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("ZONE_SEQUENCER_KEY"), "{refused}");
+        assert!(refused.contains(&hex::encode([8; 32])), "{refused}");
     }
 }

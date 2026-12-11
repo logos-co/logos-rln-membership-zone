@@ -24,7 +24,7 @@ use prost::Message as _;
 use rln_layouts::MEMBERSHIP_TREE_DEPTH;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     batch::{Batch, Change, FIRST_TREE_NUMBER, TreeChange, TreeEntry, group_by_tree},
@@ -51,6 +51,13 @@ const STATE_FILE_WARN_BYTES: usize = 1 << 20;
 impl Derivation for LezChain {
     fn derived_roots_at(&self, to_lez_block_id: u64) -> Option<BTreeMap<[u8; 32], [u8; 32]>> {
         self.final_registry().roots_at(to_lez_block_id)
+    }
+
+    fn lez_read_to(&self) -> Option<(u64, u64)> {
+        Some((
+            self.final_registry().lez_block_id,
+            self.final_read_to_slot(),
+        ))
     }
 }
 
@@ -288,6 +295,31 @@ pub struct NodeState {
     /// order): by block id, in memory only, applied again after every LEZ channel block once the
     /// head reaches them, dropped once the final tier passes them.
     deferred: BTreeMap<u64, Block>,
+    /// The finalized LEZ blocks skipped since this start (in memory only).
+    lez_skipped: LezSkipped,
+}
+
+/// After this many finalized LEZ blocks skipped in a row the tier is reported as standing
+/// (`ERROR`, and again every ten times as many).
+const LEZ_SKIPPED_ALARM: u64 = 10;
+
+/// The finalized LEZ blocks that did not extend the final tier: how many since this start, how
+/// many since the tier last moved (a tier that stands while LEZ moves on holds a block LEZ
+/// skipped, or files of different runs), and the newest one.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct LezSkipped {
+    pub count: u64,
+    pub since_final: u64,
+    pub last: Option<SkippedBlock>,
+}
+
+/// A finalized LEZ block the final tier skipped.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedBlock {
+    pub lez_block_id: u64,
+    #[serde(with = "hex::serde")]
+    pub hash: [u8; 32],
+    pub reason: String,
 }
 
 impl NodeState {
@@ -439,9 +471,14 @@ impl NodeState {
             final_written,
             final_rewrite: files.final_rewrite,
             deferred: BTreeMap::new(),
+            lez_skipped: LezSkipped::default(),
         };
         for (block_id, changes) in restored_view {
             state.add_pending(block_id, changes);
+        }
+        // The stored LEZ checkpoint is never ahead of the final tier (it is saved after it).
+        if let Some(slot) = state.lez_checkpoint.as_ref().and_then(lib_slot_of) {
+            state.lez.read_through(slot);
         }
         Ok(state)
     }
@@ -567,6 +604,11 @@ impl NodeState {
     /// The zone channel's checkpoint is kept whole (`set_checkpoint`): there `last_msg_id` is
     /// the parent of the next publish.
     pub fn set_lez_checkpoint(&mut self, checkpoint: Value) {
+        // The finalized LEZ blocks the SDK reported up to its LIB are applied by now: the
+        // final tier holds every LEZ block inscribed through that slot.
+        if let Some(slot) = lib_slot_of(&checkpoint) {
+            self.lez.read_through(slot);
+        }
         self.lez_checkpoint = Some(lez_checkpoint_shape(checkpoint));
     }
 
@@ -665,8 +707,10 @@ impl NodeState {
     }
 
     /// A LEZ block Bedrock finalized (the SDK's `finalized` on the LEZ channel): onto the final
-    /// tier. A block skipping blocks before it is fatal: the LEZ channel's checkpoint ran ahead
-    /// of the final tier, which only a rebuild mends.
+    /// tier. One that does not extend the tier is skipped, as LEZ's nodes skip it, and counted
+    /// (`lez_skipped`): never fatal, since a member of the LEZ committee can inscribe such a
+    /// block at will. The checkpoint of the LEZ channel is saved after the registry, so a
+    /// restart never finds it ahead of the tier: a gap here is the channel's, not ours.
     pub fn apply_lez_finalized(&mut self, block: &Block) -> Result<()> {
         match self.lez.apply_finalized(block)? {
             Finalized::Applied {
@@ -682,16 +726,45 @@ impl NodeState {
                 if new_to_head {
                     self.add_pending(block.block_id(), changes);
                 }
+                self.lez_skipped.since_final = 0;
                 Ok(())
             }
             Finalized::AlreadyApplied => Ok(()),
-            Finalized::Gap { expected } => bail!(
-                "finalized LEZ block {} skips LEZ blocks {expected}..{}: the LEZ channel \
-                 checkpoint is ahead of the final tier; start once with REBUILD_TREE=true",
-                block.block_id(),
-                block.block_id() - 1
-            ),
+            Finalized::Skipped(reason) => {
+                let skipped = &mut self.lez_skipped;
+                skipped.count += 1;
+                skipped.since_final += 1;
+                skipped.last = Some(SkippedBlock {
+                    lez_block_id: block.block_id(),
+                    hash: block.hash(),
+                    reason: reason.to_string(),
+                });
+                let (since, at) = (skipped.since_final, self.lez.final_registry().lez_block_id);
+                warn!(
+                    "finalized LEZ block {} ({}) does not extend the final tier at LEZ block \
+                     {at}: {reason}; skipped, as LEZ's nodes skip a block that does not extend \
+                     their tip ({since} since the tier last moved)",
+                    block.block_id(),
+                    short(&block.hash())
+                );
+                if since == LEZ_SKIPPED_ALARM || since % (10 * LEZ_SKIPPED_ALARM) == 0 {
+                    error!(
+                        "the final tier has stood at LEZ block {at} for {since} finalized LEZ \
+                         blocks: either the tier holds a block LEZ itself skipped (this node \
+                         executes nothing and cannot tell; compare LEZ block {} with a LEZ \
+                         node), or registry.json and lez.json are of different runs \
+                         (REBUILD_TREE=true reads the LEZ channel again)",
+                        at
+                    );
+                }
+                Ok(())
+            }
         }
+    }
+
+    /// The finalized LEZ blocks that did not extend the final tier since this start.
+    pub fn lez_skipped(&self) -> &LezSkipped {
+        &self.lez_skipped
     }
 
     /// The applied batches after which a tree the channel states is not what the trees mirrored
@@ -1101,6 +1174,11 @@ fn sorted_registries(registry: &Registry) -> Vec<String> {
         .collect();
     registries.sort_unstable();
     registries
+}
+
+/// The LIB slot of a Zone SDK checkpoint as JSON.
+fn lib_slot_of(checkpoint: &Value) -> Option<u64> {
+    checkpoint.get("lib_slot").and_then(Value::as_u64)
 }
 
 /// A Zone SDK checkpoint of the LEZ channel as JSON, reduced to its LIB and finalized config
@@ -2646,5 +2724,199 @@ mod test {
                 .check_channel_read_from_its_root(&entry(5, Some(4), &heartbeat))
                 .is_ok()
         );
+    }
+
+    /// A finalized LEZ block that does not extend the final tier (blocks missing before it,
+    /// another parent, another block at the final block's id) is skipped and counted, as LEZ's
+    /// nodes skip it: the node goes on, and the block that does extend the tier still applies.
+    /// A member of the LEZ committee can inscribe such a block at will, so none of them may
+    /// stop the node.
+    #[test]
+    fn test_a_finalized_lez_block_that_does_not_extend_the_tier_is_skipped_and_counted() {
+        let mut state = NodeState::open_temporary(true).unwrap();
+        state
+            .apply_lez_finalized(&chained(1, 0, 1, vec![]))
+            .unwrap();
+        assert_eq!(state.lez_skipped().count, 0);
+        // Blocks missing before it.
+        state
+            .apply_lez_finalized(&chained(3, 2, 3, vec![]))
+            .unwrap();
+        // Another parent.
+        state
+            .apply_lez_finalized(&chained(2, 7, 2, vec![registered(9)]))
+            .unwrap();
+        let skipped = state.lez_skipped().clone();
+        assert_eq!((skipped.count, skipped.since_final), (2, 2));
+        let last = skipped.last.unwrap();
+        assert_eq!((last.lez_block_id, last.hash), (2, [2; 32]));
+        assert!(
+            last.reason.contains("not on the final block"),
+            "{}",
+            last.reason
+        );
+        assert_eq!(state.lez.final_registry().lez_block_id, 1);
+        assert!(state.head().only().live().is_empty());
+        // The block that extends the tier applies: the tier moves, the run of skips ends.
+        state
+            .apply_lez_finalized(&chained(2, 1, 2, vec![registered(1)]))
+            .unwrap();
+        assert_eq!(state.lez.final_registry().lez_block_id, 2);
+        assert_eq!(state.head().only().live().len(), 1);
+        assert_eq!(
+            (state.lez_skipped().count, state.lez_skipped().since_final),
+            (2, 0)
+        );
+        // Another block at the final block's id: said, the tier keeps the one it applied. The
+        // same block again says nothing.
+        state
+            .apply_lez_finalized(&chained(2, 1, 8, vec![registered(5)]))
+            .unwrap();
+        state
+            .apply_lez_finalized(&chained(2, 1, 2, vec![registered(1)]))
+            .unwrap();
+        let skipped = state.lez_skipped();
+        assert_eq!((skipped.count, skipped.since_final), (3, 1));
+        assert!(
+            skipped
+                .last
+                .as_ref()
+                .unwrap()
+                .reason
+                .contains("applied another block")
+        );
+        assert_eq!(state.head().only().live().len(), 1);
+        // The chain goes on from the block the tier holds.
+        state
+            .apply_lez_finalized(&chained(3, 2, 3, vec![]))
+            .unwrap();
+        assert_eq!(state.lez.final_registry().lez_block_id, 3);
+    }
+
+    /// The indexer's derivation says how far it has read the finalized LEZ channel: the LEZ
+    /// block of its final tier and the LIB slot of the newest LEZ channel checkpoint (never
+    /// moved back, absent before the first one).
+    #[test]
+    fn test_the_lez_derivation_says_how_far_the_finalized_channel_was_read() {
+        let mut state = NodeState::open_temporary(true).unwrap();
+        assert_eq!(state.lez.lez_read_to(), Some((0, 0)));
+        state
+            .apply_lez_finalized(&chained(1, 0, 1, vec![]))
+            .unwrap();
+        state.set_lez_checkpoint(json!({"lib": 9, "lib_slot": 700}));
+        assert_eq!(state.lez.lez_read_to(), Some((1, 700)));
+        state.set_lez_checkpoint(json!({"lib": 9, "lib_slot": 650}));
+        state.set_lez_checkpoint(json!({"lib": 9}));
+        assert_eq!(state.lez.lez_read_to(), Some((1, 700)));
+        // The sequencer's own head follows no finality: a batch past it only waits.
+        assert_eq!(Head(state.head()).lez_read_to(), None);
+    }
+
+    /// An indexer, with its own mirror as the derivation: a final batch that ends far past
+    /// anything LEZ holds waits while the LEZ channel is read up to the batch's Bedrock slot
+    /// and a margin, then is parked as ahead of LEZ (the stall names it), and the batch after
+    /// it, which continues the frozen tip, ends the stall. Before, that one batch kept every
+    /// later one waiting for good, with nothing parked and no stall served.
+    #[test]
+    fn test_an_indexer_parks_a_batch_ahead_of_lez_and_the_next_batch_ends_the_stall() {
+        use crate::channel::LEZ_AHEAD_MARGIN_SLOTS;
+        let mut state = NodeState::open_temporary(true).unwrap();
+        state
+            .apply_lez_finalized(&block(1, vec![registered(1)]))
+            .unwrap();
+        state
+            .apply_lez_finalized(&block(2, vec![registered(2)]))
+            .unwrap();
+        let leaf = |state: &NodeState, index: u64| {
+            let mirror = state.head().only();
+            mirror
+                .membership_at(index)
+                .unwrap()
+                .1
+                .rate_commitment
+                .to_vec()
+        };
+        let root_at =
+            |state: &NodeState, block: u64| state.head().only().root_at(block).unwrap().to_vec();
+        let honest = Batch::of(
+            1,
+            1,
+            vec![Change::insert(0, leaf(&state, 0))],
+            root_at(&state, 1),
+        );
+        assert!(matches!(
+            state.apply_zone_finalized(entry(1, None, &honest), 10),
+            Some(AcceptOutcome::Applied(_))
+        ));
+        // Final in Bedrock slot 20, the LEZ channel read through slot 20: it may be early.
+        let far = Batch::of(2, u64::MAX - 1, vec![], vec![]);
+        state.set_lez_checkpoint(json!({"lib": 9, "lib_slot": 20}));
+        assert!(matches!(
+            state.apply_zone_finalized(entry(2, Some(1), &far), 20),
+            Some(AcceptOutcome::RetryableFailure(
+                BatchIngestError::LezNotRead { .. }
+            ))
+        ));
+        // The batch that continues the tip waits behind it.
+        let next = Batch::of(
+            2,
+            2,
+            vec![Change::insert(1, leaf(&state, 1))],
+            root_at(&state, 2),
+        );
+        assert!(matches!(
+            state.apply_zone_finalized(entry(3, Some(2), &next), 30),
+            Some(AcceptOutcome::RetryableFailure(_))
+        ));
+        assert_eq!(state.retry_replays(), 0);
+        assert!(state.zone.stall().is_none());
+        // The LEZ channel is read past the margin and LEZ is still at block 2: ahead of LEZ.
+        state.set_lez_checkpoint(json!({"lib": 9, "lib_slot": 20 + LEZ_AHEAD_MARGIN_SLOTS}));
+        assert_eq!(state.retry_replays(), 1);
+        let stall = state.zone.stall().unwrap();
+        assert_eq!(stall.msg, [2; 32]);
+        assert!(matches!(
+            stall.error,
+            BatchIngestError::AheadOfLez {
+                to,
+                lez_block_id: 2,
+                ..
+            } if to == u64::MAX - 1
+        ));
+        assert_eq!(stall.l1_slot, 20);
+        assert_eq!(state.zone.parked(), 1);
+        // The next batch applies on the frozen tip: the stall is over, the wrong batch stays
+        // parked.
+        assert_eq!(state.retry_replays(), 1);
+        assert!(state.zone.stall().is_none());
+        assert_eq!(state.zone.final_statement().unwrap().to_lez_block_id, 2);
+        assert_eq!(state.zone.parked(), 1);
+        assert_eq!(
+            state.zone.head_state().roots(),
+            state.head().roots_at(2).unwrap()
+        );
+    }
+
+    /// How far the finalized LEZ channel was read comes back from disk with the LEZ
+    /// checkpoint (which is saved after the registry, so it is never ahead of the final
+    /// tier): an indexer that restarts still knows when a batch is ahead of LEZ.
+    #[test]
+    fn test_reopen_restores_how_far_the_lez_channel_was_read() {
+        let dir = dir("read-to");
+        {
+            let mut state = open(&dir, false, true).unwrap();
+            state
+                .apply_lez_finalized(&block(1, vec![registered(1)]))
+                .unwrap();
+            state.set_lez_checkpoint(json!({"lib": 9, "lib_slot": 700}));
+            state.save().unwrap();
+        }
+        let state = open(&dir, false, true).unwrap();
+        assert_eq!(state.lez.lez_read_to(), Some((1, 700)));
+        // A rebuild drops the mirror and the LEZ checkpoint together: nothing is read yet.
+        drop(state);
+        let rebuilt = open(&dir, true, true).unwrap();
+        assert_eq!(rebuilt.lez.lez_read_to(), Some((0, 0)));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

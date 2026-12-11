@@ -42,7 +42,9 @@
 #   sequencer-kill                   SIGKILL right after a registration; one batch, nothing lost
 #   indexer-rebuild                  REBUILD_TREE on the indexer ends where it was
 #   indexer-fresh                    an indexer on an empty data dir joins the channel: refused from a
-#                                    slot past its first message, agreeing from LEZ_FIRST_SLOT
+#                                    slot past its first message or with another key than the
+#                                    sequencer's, agreeing from LEZ_FIRST_SLOT
+#   api-bounds                       the HTTP answers are bounded and state each fact once
 #   publish-retry                    unfunded sequencer cannot publish; publishes once funded
 #   lez-stop                         LEZ sequencer down: the zone's head stands, no error; back: catch up
 #   bedrock-pause                    Bedrock node paused (BEDROCK_PAUSE_SEC); resume
@@ -232,7 +234,7 @@ step_up() {
     stack zone-env
 }
 
-zone_summary() { zone_at "$1" / 2>/dev/null | jq -c '{mode, batch_count, in_flight, stall, lez: .lez.adopted_block_id, head: .head.lez_block_id, newest: .newest_published}' || echo 'no answer'; }
+zone_summary() { zone_at "$1" / 2>/dev/null | jq -c '{mode, batch_count, in_flight, stall, head: .head.lez_block_id, lez_final: .lez.finalized_block_id, newest: .registries[0].newest_published}' || echo 'no answer'; }
 
 step_zone() {
     load_e2e
@@ -245,7 +247,8 @@ step_zone() {
 }
 
 SCENARIOS="register proof parity indexer-agrees two-registries sequencer-restart sequencer-kill \
-indexer-rebuild indexer-fresh publish-retry lez-stop bedrock-pause wrong-batch-correction"
+indexer-rebuild indexer-fresh api-bounds publish-retry lez-stop bedrock-pause \
+wrong-batch-correction"
 
 # scenario_script <name>: the flow scenarios live in e2e/scenarios/, parity in e2e/testnet/, the
 # failure cases here.

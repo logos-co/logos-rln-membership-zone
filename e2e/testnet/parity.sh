@@ -129,12 +129,14 @@ chain_config = {
 }
 
 # ---- the zone -------------------------------------------------------------------------------
-zone_config = summary.get("config")
-zone_tree = summary.get("tree") or {}
+# `/?registry=` lists the registry named alone: its keys are in its object.
+registry = (summary.get("registries") or [{}])[0]
+zone_config = registry.get("config")
+zone_tree = registry.get("tree") or {}
 zone_head = summary.get("head") or {}
-live = memberships.get("live") or []
-expired = memberships.get("expired") or []
-ended = memberships.get("ended") or []
+# The counts are the whole lists' sizes; the lists themselves are one page (`limit`, `offset`).
+def count(kind):
+    return memberships.get(kind + "_count", len(memberships.get(kind) or []))
 
 rows = []
 def row(check, ok, detail):
@@ -146,16 +148,16 @@ row("(i)   tree.depth", zone_tree.get("depth") == EXPECTED_DEPTH,
 row("      tree.capacity", zone_tree.get("capacity") == EXPECTED_CAPACITY,
     f"expected {EXPECTED_CAPACITY}, zone {zone_tree.get('capacity')}")
 
-# (ii) next_index
+# (ii) next_index (the config's: the zone states it once)
 chain_next = chain_config["next_index"]
-row("(ii)  tree.next_index", zone_tree.get("next_index") == chain_next,
-    f"on chain {chain_next}, zone {zone_tree.get('next_index')}")
+zone_next = (zone_config or {}).get("next_index")
+row("(ii)  config.next_index", zone_next == chain_next, f"on chain {chain_next}, zone {zone_next}")
 
-# (iii) config: counters, next_index, and immutable fields
+# (iii) config: counters and immutable fields
 if zone_config is None:
     row("(iii) config", False, "the zone has not read the registry's Initialize yet (config is null)")
 else:
-    for key in ("total_registrations", "current_total_rate_limit", "next_index"):
+    for key in ("total_registrations", "current_total_rate_limit"):
         row(f"(iii) config.{key}", zone_config.get(key) == chain_config[key],
             f"on chain {chain_config[key]}, zone {zone_config.get(key)}")
     counters = ("total_registrations", "current_total_rate_limit", "next_index")
@@ -163,11 +165,11 @@ else:
            and str(zone_config.get(k)).lower() != str(chain_config[k]).lower()]
     row("      config (immutable fields)", not bad, "all equal" if not bad else f"differ: {bad}")
 
-zone_root = (zone_head.get("root") or "").lower()
+zone_root = (zone_tree.get("root") or "").lower()
 rows.append(("INFO", "      memberships",
-             f"{len(live)} live, {len(expired)} expired, {len(ended)} ended; head root {zone_root[:16]}.."))
+             f"{count('live')} live, {count('expired')} expired, {count('ended')} ended; head root {zone_root[:16]}.."))
 rows.append(("INFO", "      head", f"zone at LEZ block {zone_head.get('lez_block_id')}, LEZ sequencer at "
-             f"block {last_block}; a lag explains a transient mismatch, inconsistencies={summary.get('inconsistencies')}"))
+             f"block {last_block}; a lag explains a transient mismatch, inconsistency_count={summary.get('inconsistency_count')}"))
 
 width = max(len(r[1]) for r in rows)
 for status, check, detail in rows:

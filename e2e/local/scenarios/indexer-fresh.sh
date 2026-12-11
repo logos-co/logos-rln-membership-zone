@@ -5,14 +5,17 @@
 #   bash e2e/local/scenarios/indexer-fresh.sh e2e/local/local.env
 #
 # A node with no Zone SDK checkpoint on a channel that is on chain reads the channel from
-# ZONE_FIRST_SLOT (LEZ_FIRST_SLOT when it is not set), not from the chain's genesis. Two
+# ZONE_FIRST_SLOT (LEZ_FIRST_SLOT when it is not set), not from the chain's genesis. Three
 # starts on an emptied data dir:
 #   1. ZONE_FIRST_SLOT at the node's LIB, past the channel's first message: the indexer starts,
 #      and stops at the first finalized entry it reads, which rests on a message it never read
 #      (the log names ZONE_FIRST_SLOT). A registration makes that entry come.
-#   2. No ZONE_FIRST_SLOT: the channel is read from LEZ_FIRST_SLOT, every batch is decided
-#      again against the tree of the finalized LEZ blocks, and the indexer ends where the
-#      sequencer is, carrying every root it carried before.
+#   2. ZONE_SEQUENCER_KEY another key than the sequencer's: refused at start (the channel is
+#      held by the sequencer's key).
+#   3. No ZONE_FIRST_SLOT, the sequencer's key (ctl.sh gives it): the channel is read from
+#      LEZ_FIRST_SLOT, every batch is decided again against the tree of the finalized LEZ
+#      blocks, and the indexer ends where the sequencer is, carrying every root it carried
+#      before.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -56,13 +59,27 @@ done
 [ -z "$(zone_role_pid indexer)" ] || die "the indexer still runs after refusing the channel"
 say "indexer: stopped on the refusal"
 
-# ---- 2. read from LEZ_FIRST_SLOT: agrees with the sequencer -----------------------------------
+# ---- 2. given another key than the sequencer's: refused at start ------------------------------
+rm -rf "$data"
+mark=$(log_mark "$log")
+zone_start indexer ZONE_SEQUENCER_KEY="$(printf '%064d' 1)"
+line=$(zone_wait_log indexer "$mark" "not the sequencer's" 60)
+say "indexer, another ZONE_SEQUENCER_KEY: $line"
+for i in $(seq 1 30); do
+    [ -z "$(zone_role_pid indexer)" ] && break
+    sleep 1
+done
+[ -z "$(zone_role_pid indexer)" ] || die "the indexer still runs on a channel another key holds"
+
+# ---- 3. read from LEZ_FIRST_SLOT, the sequencer's key: agrees with the sequencer --------------
 rm -rf "$data"
 mark=$(log_mark "$log")
 zone_start indexer
 zone_wait_http indexer 120
 line=$(zone_wait_log indexer "$mark" 'fresh data dir: read from Bedrock slot' 60)
 say "indexer, no ZONE_FIRST_SLOT: $line"
+zone_wait_log indexer "$mark" 'channel key: [0-9a-f]{64} expected' 120 > /dev/null \
+    || die "the indexer was not given the sequencer's channel key"
 zone_wait_log indexer "$mark" ' ready$' 300 > /dev/null
 zone_log_has indexer "$mark" 'never read' && die "the indexer refused a channel read from LEZ_FIRST_SLOT"
 zone_wait_agree 600
@@ -71,6 +88,6 @@ while IFS= read -r line; do
     [ -z "$line" ] && continue
     printf '%s\n' "$sig_after" | grep -q -F -x -- "$line" || die "root entry '$line' is gone on the fresh indexer"
 done <<< "$sig_before"
-after=$(zone_at indexer / | jq -c '{batch_count, root: .newest_published.root, live: .tree.live_leaf_count}')
+after=$(zone_at indexer / | jq -c '{batch_count, root: .registries[0].newest_published.root, live: .registries[0].tree.live_leaf_count}')
 say "fresh indexer: $after, every root it had is still there"
 echo "INDEXER_FRESH leaf=$leaf_index refused_at=$late $after"

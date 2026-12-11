@@ -26,7 +26,7 @@ zone_wait_http sequencer 30
 zone_wait_http indexer 30
 [ "$(zone_field sequencer .batch_count)" -ge 1 ] || die "the sequencer published no batch yet: run register.sh first"
 zone_wait_agree 300
-old_to=$(zone_field sequencer .newest_published.to_lez_block_id)
+old_to=$(zone_field sequencer '.registries[0].newest_published.to_lez_block_id')
 say "newest batch ends at LEZ block $old_to"
 
 zone_stop sequencer
@@ -53,7 +53,7 @@ say "reconciled: $line"
 membership=$(membership_wait_batched "$id_commitment" 600)
 to=$(printf '%s' "$membership" | jq -r '.proof.to_lez_block_id')
 from=$(zone_at sequencer /roots/50 | jq -r --argjson to "$to" \
-    '[.roots[].batches[] | select(.to_lez_block_id == $to and .superseded == false)] | first | .from_lez_block_id')
+    '[.roots[].batches[] | select(.to_lez_block_id == $to)] | first | .from_lez_block_id')
 [ "$from" = "$((old_to + 1))" ] || die "the catch-up batch starts at LEZ block $from, the old tip ended at $old_to"
 say "catch-up batch [$from..$to] chains on the old tip"
 zone_wait_agree 300

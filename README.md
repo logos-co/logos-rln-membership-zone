@@ -43,6 +43,13 @@ It does not implement yet:
   size is the reader's;
 - the Module side: no RLN Module reads this node yet, `generate_proof` and `verify_proof` stand
   in for one;
+- LEZ's own validity rule: a LEZ node executes every block of the LEZ channel and skips the
+  ones that fail; this node executes nothing, so it applies any LEZ block that decodes, hashes
+  to its header and chains on the block before. A block LEZ skips for its content (a key of
+  the LEZ committee can inscribe one) is mirrored as if LEZ had applied it, and the mirror
+  stands there while LEZ moves on (`lez.skipped_since_final_count` at `/` grows, an `ERROR`
+  says so).
+  Where a block's validity should come from is an open design decision;
 - the program's escrow: the registration program moves the price of a membership to the
   registry's treasury and holds no deposit to give back.
 
@@ -131,7 +138,7 @@ whose secret does not match, an internal message (`InitMembership`, `Release`, `
 submitted by a transaction, a message for the registry sent to the wrong account, an
 undecodable message to the program, or a successful transaction naming an actor of the program
 without a message to it. It is never fatal: logged at ERROR with the LEZ block and the
-transaction hash, counted (`inconsistencies` in `/`), and skipped.
+transaction hash, counted (`inconsistency_count` in `/`), and skipped.
 
 ## Repository layout
 
@@ -219,6 +226,7 @@ sets the testnet 0.4 values where they differ.
 | `LEZ_CHANNEL_ID` | `0404...04` | The LEZ channel on Bedrock: the LEZ blocks come from its inscriptions, through the Zone SDK; the default is the channel LEZ v0.4.1 inscribes on the testnet. The node must have it on chain or the zone refuses to start |
 | `LEZ_FIRST_SLOT` | required | The Bedrock slot a fresh store reads the LEZ channel from: the first finalized Bedrock block at or after it. It must be at or below the node's LIB and before the registry's `Initialize`. The LEZ channel's genesis always is (`4500000`; LEZ block 2 is at about slot 4,518,100, 2026-11-30 21:31 UTC); a later slot reads less: `5280000` for the testnet registries below |
 | `ZONE_FIRST_SLOT` | `LEZ_FIRST_SLOT` | The Bedrock slot an indexer on an empty `DATA_DIR` reads the Zone channel from when the channel is already on chain: before the channel's first message (a channel's first batch comes after the LEZ blocks it is about, hence the default). `0` reads it from the chain's first block: every slot since, 100 a page. A node with a stored checkpoint, and the sequencer, ignore it |
+| `ZONE_SEQUENCER_KEY` | | The sequencer's channel key (64 hex), for an indexer: it refuses a channel another key holds. A channel id is the hash of a public name and the first inscription on an unused id owns it, so a reader that knows the name alone follows whoever inscribed first. The sequencer logs its key at start (`channel key: ...`) and serves it as `sequencer_key` at `/`. Not set, an indexer warns and reads the channel whoever holds it |
 | `REGISTRATION_PROGRAM` | `8Yfj5KAZDD9N8Q1rd4wguencJfuKbtNNBWndvJSLFgCc` | The registration program's account id (base58, as LEZ prints it), the testnet deployment `testnet-v04-2` |
 | `REGISTRY_ID` | the testnet `relay` and `mix` registries | The registries the Zone channel carries, each `logos:<reference>:<64 hex of its config PDA>` (CAIP-10 shape), separated by commas; no registry twice, the order changes nothing. Every node of the channel is given the same list: a node with another list derives other batches and parks, or is parked. The default is `logos:testnet:b6dce6eab0e4ead8...e662660a,logos:testnet:c8a324073119e850...e43f27b8` |
 | `REBUILD_TREE` | false | Drop the mirrored registries (`registry.json`, `lez.json`) and read it again from the LEZ channel, keeping the zone channel state and its checkpoint (after a decoder change); one start |
@@ -337,11 +345,15 @@ blocks **finalized** on Bedrock, which can never be rewritten under it. A batch 
 tip (`from_lez_block_id`), every entry's `changes` must replay on its tree to its `root_after`,
 no tree may be left out or invented, and every tree's root must be
 the indexer's own tree at `to_lez_block_id`. The outcome is `applied`; `parked` with the `error`
-(`kind` `unexpected_block_id`, `hash_mismatch`, `deserialize` or `derivation_mismatch`), after
-which the tip is frozen and every later batch parks too, the first one recorded as the `stall`,
-until a correction applies on the frozen tip; or a retryable failure (`lez_not_read`: the
-finalized LEZ blocks have not reached the batch yet; every batch behind it waits), decided again
-at every poll. No funds, no publishing.
+(`kind` `unexpected_block_id`, `hash_mismatch`, `deserialize`, `derivation_mismatch` or
+`ahead_of_lez`), after which the tip is frozen and every later batch parks too, the first one
+recorded as the `stall`, until a correction applies on the frozen tip; or a retryable failure
+(`lez_not_read`: the finalized LEZ blocks have not reached the batch yet; every batch behind it
+waits), decided again at every poll. A wait has an end: a batch final in a Bedrock block covers
+LEZ blocks inscribed before it, so once the finalized LEZ channel is read 1,800 slots past that
+block and still does not hold the batch's last LEZ block, the batch is `ahead_of_lez` and
+parked (a batch ending at a block LEZ will not reach for years would otherwise keep every
+later batch waiting, with no stall to show). No funds, no publishing.
 
 ```bash
 set -a; . ./.env; set +a
@@ -410,7 +422,7 @@ journalctl --user -u 'zone@*' -f
 ```bash
 R='registry=logos:testnet:b6dce6eab0e4ead882f588a25770c29f4c8d1887568efc80f5b1fc76e662660a'
 curl -s localhost:3000/ | jq                       # the Zone: channels, counters, stall, and every registry it carries
-curl -s "localhost:3000/?$R" | jq                  # the same with that registry's keys at the top level
+curl -s "localhost:3000/?$R" | jq                  # the same, `registries` holding that registry alone
 curl -s "localhost:3000/roots/5?$R" | jq           # the registry's newest 5 roots: the changes that made each, its batches on Bedrock
 curl -s "localhost:3000/merkle_proof/0?$R" | jq    # its membership at leaf 0 and the proof at its newest valid root
 curl -s "localhost:3000/merkle_proof/<id_commitment hex>?$R" | jq   # the same, by identity commitment
@@ -418,13 +430,16 @@ curl -s "localhost:3000/memberships?$R" | jq       # its live, expired and ended
 curl -s localhost:3000/health
 ```
 
-A Zone carries one or more registries. `/` is about the Zone; every other endpoint is about one
-registry, named by `?registry=`: its registry id (`logos:<reference>:<hex>`), its config PDA in
-hex or its `tree_id` in hex. A request that names none is refused with 400 on a Zone of several
-registries and answered for the only one on a Zone of one; a name the Zone does not carry is 404.
+A Zone carries one or more registries. `/` is about the Zone and lists its registries (the one
+a request names alone); every other endpoint is about one registry, named by `?registry=`: its
+registry id (`logos:<reference>:<hex>`), its config PDA in hex or its `tree_id` in hex. On those
+a request that names none is refused with 400 on a Zone of several registries and answered for
+the only one on a Zone of one; a name the Zone does not carry is 404 everywhere.
 
-Words used the same way in every answer: `head` is where the registry's tree is
-(`lez_block_id`, `lez_timestamp_ms`, the clock expiry runs on, and `root`); a batch's
+Every answer states a fact once. Words used the same way in every answer: `head` is where the
+LEZ chain is adopted to (`lez_block_id`, `lez_timestamp_ms`, the clock expiry runs on) with, on
+the endpoints about one registry, that registry's `root` there (at `/` it is the registry's
+`tree.root`); a batch's
 `channel_status` is the Zone SDK's word for where it stands on Bedrock, `pending` (published, no
 Bedrock block yet), `adopted` (in a block on the current branch) or `finalized` (`l1_slot` the
 slot that finalized it). 32-byte field elements and LEZ hashes are hex (field elements
@@ -433,37 +448,48 @@ fields of the program's states (`tree_id`, `treasury_account_id`, `holder`); the
 `registration_program` is base58, as LEZ prints it; counts end in `_count`; a value that does
 not apply is `null`, never absent. Every root and proof comes with the tree's `depth` (20).
 
-- `/` serves the Zone: `registration_program`, `lez_channel_id`, `zone_channel_id`, `mode`,
-  `inconsistencies` (the decoder's and every registry's), `reverted` (transactions to the
-  registration program their receipts say the program reverted: nothing applied),
-  `clock_regressions` (LEZ blocks dated before the previous one: applied all the same),
+- `/` serves the Zone: `registration_program`, `lez_channel_id`, `zone_channel_id`,
+  `sequencer_key` (the key the Zone channel is held by: the sequencer's own, the one an
+  indexer was given, `null` on an indexer given none), `mode`,
+  `inconsistency_count` (the decoder's and every registry's), `reverted_count` (transactions
+  to the registration program their receipts say the program reverted: nothing applied),
+  `clock_regression_count` (LEZ blocks dated before the previous one: applied all the same),
   `pending_change_count`, `batch_count` (applied and not superseded), `stall` (`msg`,
   `l1_slot`, `error` with its `kind` and, for a root, the `tree_id` it is about,
-  `orphans_since`; or `null`), `in_flight` (our batch no Bedrock block holds yet), `lez`
-  (`adopted_block_id`, `finalized_block_id`), `orphaned_count` (publishes of ours a reorg
+  `parked_after_count`, the batches parked after it; or `null`), `in_flight` (our batch no
+  Bedrock block holds yet), `lez`
+  (`finalized_block_id`, the adopted one being `head.lez_block_id`, and the finalized LEZ
+  blocks that did not
+  extend the final tier since this start: `skipped_count`, `skipped_since_final_count` since
+  the tier last moved, `last_skipped` with its `lez_block_id`, `hash` and `reason`; a tier
+  that stands while `skipped_since_final_count` grows holds a block LEZ skipped),
+  `orphaned_count` (publishes of ours a reorg
   orphaned, published again; cumulative), `superseded_count` (batches a correction superseded),
   `parked_count` (batches this node decided wrong and keeps parked; a wrong batch is parked on
   the indexer that decided it and superseded on the sequencer that applied it undecided, so
   `superseded_count + parked_count` is what the two nodes share), `endpoints`, `head`
   (`lez_block_id`, `lez_timestamp_ms`), and `registries`, one object per registry carried:
-  `registry_id`, `tree_id` (`null` until the registry's `Initialize` was read), `config` (the
+  `registry_id`, `config` (the
   mirrored `ConfigState`: `tree_id`, `price_per_unit` as a decimal string,
   `treasury_account_id`, `total_registrations`, `max_total_rate_limit`,
   `current_total_rate_limit`, `active_duration_for_new_memberships_sec`,
   `grace_period_duration_for_new_memberships_sec`, `min_rate_limit`, `max_rate_limit`,
-  `next_index`; `null` until the `Initialize` was read), `tree` (`depth`, `next_index`,
-  `capacity`, `live_leaf_count`, `expired_leaf_count`, `root`), `messages` (`register`,
-  `extend`, `slash`, `erase`: the registry's messages applied), `inconsistencies` (the messages
-  its rules refused), `newest_published`, `newest_finalized` (each `root` and
-  `to_lez_block_id`, or `null`). With `?registry=`, or on a Zone of one registry, the keys of
-  that registry are at the top level too (but `inconsistencies`, which stays the Zone's) and
-  `head` carries its `root`.
+  `next_index`; `null` until the `Initialize` was read), `tree` (`depth`,
+  `capacity`, `live_leaf_count`, `expired_leaf_count`, `root`), `messages` (`register_count`,
+  `extend_count`, `slash_count`, `erase_count`: the registry's messages applied),
+  `inconsistency_count` (the messages its rules refused), `newest_published`,
+  `newest_finalized` (each `root` and `to_lez_block_id`, or `null`). With `?registry=` the list
+  holds that registry alone; the answer has one shape either way, a registry's keys in its
+  object and never at the top level.
 - `/roots/{window_size}` lists the registry's `tree_id`, `depth` and the `roots` batches carry
-  for its tree, newest first, one entry per run of batches carrying the same root: `root`,
-  `from_lez_block_id`, `to_lez_block_id`, and `batches` (the producing one first), each with
-  `msg_id`, `parent_msg`, the range, `root`, `changes` (`kind` `insert` with the
+  for its tree, newest first (100 at most, whatever the window asked), one entry per run of
+  batches carrying the same root: `root`, `from_lez_block_id`, `to_lez_block_id`,
+  `batch_count` (how many batches carry it) and `batches` (the producing one first, then the
+  newest that carry it, 10 at most), each with
+  `msg_id`, `parent_msg`, the range, `changes` (`kind` `insert` with the
   `rate_commitment` or `remove`, `leaf_index`, `lez_tx_hash`: the `Register`, `Slash` or `Erase`
-  behind it, `null` for an expiry), `channel_status`, `l1_slot`, `superseded`. A batch that
+  behind it, `null` for an expiry), `channel_status`, `l1_slot` (a batch carries its run's
+  `root`, and only the batches the channel stands by are listed). A batch that
   leaves the registry's tree alone (a heartbeat, a batch of the Zone's other registries)
   carries the root on with no `changes`. A root the tree comes back to is a new entry.
   `slashed` lists the memberships a `Slash` ended in a LEZ block after the oldest root served:
@@ -482,15 +508,19 @@ not apply is `null`, never absent. Every root and proof comes with the tree's `d
   grace period), `status` (`active`, `grace_period` or `expired` on the head's clock, `ended`
   once a `Slash` or an `Erase` ended it, whatever the clock says),
   `in_tree`, `ended` (`slash`, `erase` or `null`), `registered` and `ended_at` (each
-  `lez_block_id` and `lez_tx_hash`; `ended_at` `null` while not ended), `newest_published`,
+  `lez_block_id` and `lez_tx_hash`; `ended_at` `null` while not ended),
   `newest_finalized`, and `proof` (the Merkle proof at the newest valid root, the tree of the
   newest batch that applied: `depth`, `rate_commitment`, `path_elements` (20),
   `identity_path_index` (20), `root`, `to_lez_block_id`; `null` while no batch carries the leaf,
-  or once it left that tree).
+  or once it left that tree). The `proof` object stands on its own (it repeats the leaf for
+  that): a prover, `generate_proof` or lez-rln's `path_root` takes it as it is. Its `root` and
+  `to_lez_block_id` are the registry's newest published root.
 - `/memberships` lists the registry's `tree_id` and its `live` (the leaf is in the tree),
   `expired` (the expiry step removed the leaf, no `Erase` yet) and `ended` (a `Slash` or an
   `Erase`) memberships at the LEZ head, by leaf index, with the same keys as `/merkle_proof`
-  minus the proof.
+  minus the proof. One page per list: `?limit=` (1,000 at most, and by default) and
+  `?offset=`, echoed as `limit` and `offset`; `live_count`, `expired_count` and `ended_count`
+  are the whole lists' sizes.
 
 ## Parity with on-chain `ConfigState`
 
@@ -501,14 +531,14 @@ public LEZ sequencer JSON-RPC (the one place that RPC is used; the zone itself n
 and checks `tree.depth` (20), `tree.capacity` (2^20), `next_index`, `total_registrations`,
 `current_total_rate_limit` and every immutable `ConfigState` field against the zone's `/`; see
 `e2e/testnet/README.md`. Run it after a fresh replay, after every program or decoder change, and
-whenever `inconsistencies` moves.
+whenever `inconsistency_count` moves.
 
 ## Monitoring
 
 ```bash
-curl -s localhost:3000/ | jq '{in_flight, batch_count, pending_change_count, inconsistencies, stall, orphaned_count, superseded_count, parked_count, lez, head, newest_published}'
-curl -s localhost:3000/ | jq '{tree, messages, config: {total_registrations: .config.total_registrations, current_total_rate_limit: .config.current_total_rate_limit}}'
-watch -n 10 'curl -s localhost:3000/roots/3 | jq -c ".roots[] | {root, to_lez_block_id, batches: [.batches[] | {channel_status, l1_slot}]}"'
+curl -s localhost:3000/ | jq '{in_flight, batch_count, pending_change_count, inconsistency_count, stall, orphaned_count, superseded_count, parked_count, lez, head}'
+curl -s localhost:3000/ | jq '.registries[] | {registry_id, tree, messages, newest_published, newest_finalized, total_registrations: .config.total_registrations}'
+watch -n 10 "curl -s 'localhost:3000/roots/3?\$R' | jq -c '.roots[] | {root, to_lez_block_id, batches: [.batches[] | {channel_status, l1_slot}]}'"
 curl -s localhost:8080/cryptarchia/info | jq '.cryptarchia_info | {slot, height, lib_slot, state}'   # height must move
 curl -s localhost:8080/wallet/$(yq .public_keys.PoWClaim ~/keystore.yaml)/balance | jq
 curl -s localhost:8080/mempool/view | jq
@@ -518,7 +548,7 @@ bash e2e/testnet/parity.sh    # the zone's ConfigState counters and next_index a
 
 Worth watching: the wallet balance before and after a batch lands (the real fee), `lib_slot`
 against `slot` (finality), how long a batch stays `in_flight`, the LEZ lag (LEZ inscribing),
-`inconsistencies` (any move is a message the rules could not apply: read the ERROR line with the
+`inconsistency_count` (any move is a message the rules could not apply: read the ERROR line with the
 block and the transaction), the node's `height` (a node whose `height` stands still, `Online`
 or not, is stuck: restart it, the zone follows).
 
@@ -551,10 +581,18 @@ Start-up refusals, each with the store intact:
 - `Error: data/registry.json` (or `config`, or `lez.json`) with `Caused by: missing field ...`
   or `Unexpected length of input` at start: state files written for other layouts of the
   program; use a fresh `DATA_DIR`.
-- `finalized LEZ block N does not chain on the final tier (...): start once with
-  REBUILD_TREE=true`, `finalized LEZ block N skips LEZ blocks A..B: the LEZ channel checkpoint is
-  ahead of the final tier`: the mirror and `lez.json` disagree; `REBUILD_TREE=true` once reads
-  the LEZ channel again from `LEZ_FIRST_SLOT` (minutes).
+- `finalized LEZ block N (H..) does not extend the final tier at LEZ block M: ...; skipped`
+  (WARN): the LEZ channel holds a block that skips blocks, chains on another parent or has
+  the id of the final block with another hash. LEZ's nodes skip such a block and so does the
+  zone; a few, with the tier moving on, are a faulty LEZ sequencer. `the final tier has stood
+  at LEZ block M for N finalized LEZ blocks` (ERROR, at 10 and every 100): the tier holds a
+  block LEZ itself skipped (compare block M with a LEZ node: this node cannot tell, it
+  executes nothing, and a rebuild reads the same channel to the same block), or
+  `registry.json` and `lez.json` are of different runs (`REBUILD_TREE=true` once reads the LEZ
+  channel again from `LEZ_FIRST_SLOT`, minutes).
+- `channel is on chain with accredited keys [...], not the sequencer's (..., ZONE_SEQUENCER_KEY)`:
+  an indexer was given the sequencer's key and another key holds the channel of that name
+  (it inscribed first), or the key given is wrong. Nothing the channel carries is read.
 - The channel checks of the sequencer (`channel is on chain with accredited keys ..., not ours`,
   `channel is on chain (tip X..) but this data dir holds no batch`, `... holds no Zone SDK
   checkpoint`): the data dir does not continue the channel on chain; restore it or start a new
@@ -624,7 +662,7 @@ While running:
   state is still there; stop, `rm -f data/*.json data/*.jsonl` (keep `key.hex`), start again.
 - `parity.sh` reports a `FAIL`: the zone is behind (its `head` row: `head.lez_block_id` against
   the LEZ tip), or an inconsistency the ERROR log names; a counter that stays different with
-  `inconsistencies` at zero points at the derivation rules.
+  `inconsistency_count` at zero points at the derivation rules.
 
 ## Cleanup
 
@@ -658,7 +696,7 @@ out refused by the sequencer before it publishes and parked by an indexer, a cor
 only the trees that differ, and the API answering for the registry named. From there the logic
 is exercised end to end on the testnet (`e2e/testnet/`, then `parity.sh` against on-chain
 `ConfigState`) and on one machine (`e2e/local/`: the Bedrock dev node, a LEZ sequencer, the
-lez-rln program with two registries and both zone roles; thirteen scenarios, from register to
+lez-rln program with two registries and both zone roles; fourteen scenarios, from register to
 a wrong batch corrected).
 
 ## References

@@ -204,7 +204,7 @@ step_status() {
     fi
     [ -n "$(state_get pending_deposit)" ] \
         && say "pending:  deposit $(state_get pending_deposit) of $(state_get pending_amount)"
-    say "zone:     $(zone / | jq -c '{head, tree, inconsistencies, stall, newest_published, newest_finalized}' 2>/dev/null || echo 'not running')"
+    say "zone:     $(zone / | jq -c '{head, inconsistency_count, stall} + (.registries[0] | {tree, newest_published, newest_finalized})' 2>/dev/null || echo 'not running')"
 }
 
 case "$STEP" in

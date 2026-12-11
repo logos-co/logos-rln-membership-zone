@@ -41,7 +41,7 @@ fi
 
 membership_wait_batched "$id_commitment" 600 > /dev/null
 inserts=$(zone_at sequencer /roots/50 | jq --argjson leaf "$leaf_index" \
-    '[.roots[].batches[] | select(.superseded == false) | .changes[]
+    '[.roots[].batches[] | .changes[]
       | select(.leaf_index == $leaf and .kind == "insert")] | length')
 [ "$inserts" = 1 ] || die "leaf $leaf_index is inserted by $inserts applied batches, not one"
 if zone_log_has sequencer "$mark" 'would not apply|panicked'; then

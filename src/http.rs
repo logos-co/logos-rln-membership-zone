@@ -1,14 +1,17 @@
 //! The HTTP API a Module's node reads (its registry access): the valid roots with the batches
 //! that carry them, the Merkle proof of a leaf at the newest valid root (the tree of the newest
 //! applied batch, so a validator holds the root the proof is made against), a membership's
-//! state as the LEZ head knows it. A Zone carries one or more registries: `/` lists them, and
-//! every other endpoint is about one, named by `?registry=` (its registry id, its config PDA in
-//! hex or its `tree_id` in hex; optional while the Zone carries one registry). 32-byte field elements are hex, little-endian (RLN-API
-//! Appendix B); LEZ hashes, channel ids and the 32-byte fields of the program's states (the
-//! `tree_id`, the treasury, a membership's `holder`) are hex; the registration program's account
-//! id is base58, as LEZ prints it. Every answer
-//! carries `head`: `lez_block_id` and `lez_timestamp_ms`, the LEZ block the tree is at, and the
-//! tree's `root` there (ahead of the batches while changes wait). Where a batch stands on
+//! state as the LEZ head knows it. A Zone carries one or more registries: `/` lists them (the
+//! one a request names alone), and every other endpoint is about one, named by `?registry=`
+//! (its registry id, its config PDA in hex or its `tree_id` in hex; optional while the Zone
+//! carries one registry). An answer states a fact once, and a count ends in `_count` (the
+//! mirrored `ConfigState` keeps the program's own field names). 32-byte field elements are
+//! hex, little-endian (RLN-API Appendix B); LEZ hashes, channel ids and the 32-byte fields of
+//! the program's states (the `tree_id`, the treasury, a membership's `holder`) are hex; the
+//! registration program's account id is base58, as LEZ prints it. Every answer carries `head`:
+//! `lez_block_id` and `lez_timestamp_ms`, the LEZ block the trees are at, and, on the endpoints
+//! about one registry, its tree's `root` there (ahead of the batches while changes wait; at `/`
+//! that root is the registry's `tree.root`). Where a batch stands on
 //! Bedrock is its `channel_status`, the Zone SDK's word: `pending` (published, no Bedrock block
 //! yet), `adopted` (in a block on the current branch), `finalized` (with the `l1_slot`). Only the
 //! batches that applied and no correction superseded are served as roots; the first that did
@@ -96,18 +99,42 @@ pub struct EntryView {
     pub to_lez_block_id: Option<u64>,
     /// The root of the registry's tree after the batch: the one its entry for the tree states,
     /// or, when the batch did not change the tree, the root the channel stood by before it.
+    /// Served once per run of batches (`RootWindowEntry::root`), not per batch.
+    #[serde(skip)]
     pub root: Option<String>,
     /// The changes the batch made to the registry's tree: none when it has no entry for it.
     pub changes: Vec<ChangeRecord>,
     pub channel_status: ChannelStatus,
     /// The L1 slot of the block that finalized it; `null` before.
     pub l1_slot: Option<u64>,
-    /// A later correction re-covered its span: its root is not valid any more.
+    /// A later correction re-covered its span: its root is not valid any more. Never served:
+    /// `/roots` lists the batches the channel stands by.
+    #[serde(skip)]
     pub superseded: bool,
     /// Why its batch did not apply, when it did not (retryable: not decided yet).
     #[serde(skip)]
     pub error: Option<BatchIngestError>,
+    /// Where the entry is in the channel state, to read its changes when they are served.
+    #[serde(skip)]
+    at: EntryAt,
 }
+
+/// An entry of the final tier or of the view, by its position.
+#[derive(Debug, Clone, Copy)]
+enum EntryAt {
+    Final(usize),
+    View(usize),
+}
+
+/// The most roots `/roots/{window_size}` serves, whatever the window asked.
+pub const MAX_ROOTS_WINDOW: usize = 100;
+
+/// The most batches listed for one root: the one that produced it and the newest ones that
+/// carry it (a root may stand for months of heartbeats; `batch_count` says how many there are).
+pub const MAX_ROOT_BATCHES: usize = 10;
+
+/// The most memberships `/memberships` lists per kind in one answer (`limit`, `offset`).
+pub const MAX_MEMBERSHIPS_PAGE: usize = 1_000;
 
 impl EntryView {
     #[expect(clippy::too_many_arguments, reason = "one field each")]
@@ -121,6 +148,7 @@ impl EntryView {
         superseded: bool,
         head: &Mirror,
         carried: &mut [u8; 32],
+        at: EntryAt,
     ) -> Self {
         let entry = batch.and_then(|b| head.tree_id().and_then(|tree_id| b.entry(&tree_id)));
         // An entry without a batch has nothing to apply and nothing to park on.
@@ -140,18 +168,40 @@ impl EntryView {
             from_lez_block_id: batch.map(|b| b.from_lez_block_id),
             to_lez_block_id: batch.map(|b| b.to_lez_block_id),
             root: root.map(hex::encode),
-            changes: entry.map_or_else(Vec::new, |entry| {
-                entry
-                    .changes
-                    .iter()
-                    .filter_map(|change| ChangeRecord::from_change(change, head))
-                    .collect()
-            }),
+            changes: vec![],
             channel_status,
             l1_slot,
             superseded,
             error,
+            at,
         }
+    }
+
+    /// The entry with the changes its batch made to the registry's tree, each with the LEZ
+    /// transaction behind it: read for the entries a request serves, never for the whole
+    /// history.
+    pub fn with_changes(mut self, state: &NodeState, head: &Mirror) -> Self {
+        let batch = match self.at {
+            EntryAt::Final(i) => state
+                .zone
+                .final_entries()
+                .get(i)
+                .and_then(|entry| entry.batch_ref()),
+            EntryAt::View(i) => state
+                .zone
+                .view()
+                .get(i)
+                .and_then(|entry| entry.batch.as_ref()),
+        };
+        let entry = batch.and_then(|b| head.tree_id().and_then(|tree_id| b.entry(&tree_id)));
+        self.changes = entry.map_or_else(Vec::new, |entry| {
+            entry
+                .changes
+                .iter()
+                .filter_map(|change| ChangeRecord::from_change(change, head))
+                .collect()
+        });
+        self
     }
 
     /// Whether the entry carries a batch the replay applied that no correction superseded: its
@@ -162,7 +212,8 @@ impl EntryView {
 }
 
 /// Every entry of the channel, final tier first then the view, as the API shows them for the
-/// registry `head` mirrors.
+/// registry `head` mirrors, without their changes (`EntryView::with_changes`): one pass over
+/// the channel, nothing decoded and no membership looked up.
 pub fn entries(state: &NodeState, head: &Mirror) -> Vec<EntryView> {
     let superseded = state.zone.superseded();
     // The root the channel stands by for this registry: the empty tree's until a batch names it.
@@ -171,21 +222,23 @@ pub fn entries(state: &NodeState, head: &Mirror) -> Vec<EntryView> {
         .zone
         .final_entries()
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(i, f)| {
             EntryView::new(
                 f.msg,
                 f.parent,
-                f.batch().as_ref(),
+                f.batch_ref(),
                 ChannelStatus::Finalized,
                 Some(f.l1_slot),
                 f.error.as_ref(),
                 superseded.contains(&f.msg),
                 head,
                 &mut carried,
+                EntryAt::Final(i),
             )
         })
         .collect();
-    for (entry, outcome) in state.zone.view_outcomes() {
+    for (i, (entry, outcome)) in state.zone.view_outcomes().enumerate() {
         let msg: [u8; 32] = entry.msg.into();
         let status = if state.is_pending(&msg) {
             ChannelStatus::Pending
@@ -202,14 +255,19 @@ pub fn entries(state: &NodeState, head: &Mirror) -> Vec<EntryView> {
             superseded.contains(&msg),
             head,
             &mut carried,
+            EntryAt::View(i),
         ));
     }
     out
 }
 
-/// The batches carrying one root, the one that produced it first (its changes made the root).
+/// The batches carrying one root, the one that produced it first (its changes made the root),
+/// then the newest that carry it, `MAX_ROOT_BATCHES` at most; `batch_count` is how many batches
+/// the run holds and `carried_to` the LEZ block the newest of them ends at.
 pub struct RootEntry {
     pub entries: Vec<EntryView>,
+    pub batch_count: usize,
+    carried_to: u64,
 }
 
 impl RootEntry {
@@ -218,11 +276,7 @@ impl RootEntry {
     }
 
     pub fn carried_to_lez_block_id(&self) -> u64 {
-        self.entries
-            .iter()
-            .filter_map(|e| e.to_lez_block_id)
-            .max()
-            .unwrap_or_default()
+        self.carried_to
     }
 }
 
@@ -231,18 +285,37 @@ impl RootEntry {
 /// after it (heartbeats and the batches of the Zone's other registries, as a rule). A root the
 /// tree comes back to later is a new run.
 pub fn roots_of(state: &NodeState, head: &Mirror, window_size: usize) -> Vec<RootEntry> {
-    let mut runs: Vec<RootEntry> = vec![];
+    let mut runs: Vec<Vec<EntryView>> = vec![];
     for entry in entries(state, head).into_iter().filter(EntryView::applied) {
         match runs.last_mut() {
-            Some(run) if run.produced_by().root == entry.root => run.entries.push(entry),
-            _ => runs.push(RootEntry {
-                entries: vec![entry],
-            }),
+            Some(run) if run[0].root == entry.root => run.push(entry),
+            _ => runs.push(vec![entry]),
         }
     }
     runs.reverse();
-    runs.truncate(window_size);
-    runs
+    runs.truncate(window_size.min(MAX_ROOTS_WINDOW));
+    runs.into_iter()
+        .map(|mut run| {
+            let batch_count = run.len();
+            let carried_to = run
+                .iter()
+                .filter_map(|e| e.to_lez_block_id)
+                .max()
+                .unwrap_or_default();
+            // The producing batch, then the newest that carry the root.
+            if batch_count > MAX_ROOT_BATCHES {
+                run.drain(1..=batch_count - MAX_ROOT_BATCHES);
+            }
+            RootEntry {
+                entries: run
+                    .into_iter()
+                    .map(|entry| entry.with_changes(state, head))
+                    .collect(),
+                batch_count,
+                carried_to,
+            }
+        })
+        .collect()
 }
 
 /// The newest applied entry, a finalized one only when `finalized_only`.
@@ -262,6 +335,9 @@ pub struct AppState {
     pub registration_program: String,
     pub zone_channel_id: String,
     pub lez_channel_id: String,
+    /// The key the Zone channel is held by, hex: the sequencer's own, the one an indexer was
+    /// given (`ZONE_SEQUENCER_KEY`); `None` on an indexer given none.
+    pub sequencer_key: Option<String>,
     /// `sequencer` or `indexer`.
     pub mode: String,
 }
@@ -272,6 +348,14 @@ pub struct AppState {
 #[derive(Debug, Default, Deserialize)]
 pub struct RegistryQuery {
     registry: Option<String>,
+}
+
+/// The part of a list a request asks for: `?limit=` (`MAX_MEMBERSHIPS_PAGE` at most, and by
+/// default) and `?offset=`.
+#[derive(Debug, Default, Deserialize)]
+pub struct PageQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -340,6 +424,8 @@ struct RootWindowEntry {
     root: String,
     from_lez_block_id: u64,
     to_lez_block_id: u64,
+    /// How many batches carry the root; `batches` lists `MAX_ROOT_BATCHES` of them at most.
+    batch_count: usize,
     batches: Vec<EntryView>,
 }
 
@@ -350,6 +436,7 @@ impl RootWindowEntry {
             root: produced_by.root.clone().unwrap_or_default(),
             from_lez_block_id: produced_by.from_lez_block_id.unwrap_or_default(),
             to_lez_block_id: run.carried_to_lez_block_id(),
+            batch_count: run.batch_count,
             batches: run.entries,
         }
     }
@@ -395,9 +482,9 @@ fn config_view(head: &Mirror) -> Value {
     }
 }
 
-/// One registry of the Zone as `/` shows it: its ids, its mirrored config, its tree's counters
-/// and root at the LEZ head, the messages applied to it, the inconsistencies its rules met and
-/// its newest roots on the channel.
+/// One registry of the Zone as `/` shows it: its id, its mirrored config (which carries its
+/// `tree_id` and its `next_index`), its tree's counters and root at the LEZ head, the messages
+/// applied to it, the inconsistencies its rules met and its newest roots on the channel.
 fn registry_view(app: &AppState, state: &NodeState, mirror: &Mirror) -> Value {
     let registry_id = app
         .registries
@@ -406,39 +493,42 @@ fn registry_view(app: &AppState, state: &NodeState, mirror: &Mirror) -> Value {
         .map(RegistryId::canonical);
     json!({
         "registry_id": registry_id,
-        "tree_id": mirror.tree_id().map(hex::encode),
         "config": config_view(mirror),
         "tree": {
             "depth": MEMBERSHIP_TREE_DEPTH,
-            "next_index": mirror.next_index(),
             "capacity": LEAF_CAPACITY,
             "live_leaf_count": mirror.live().len(),
             "expired_leaf_count": mirror.expired().len(),
             "root": hex::encode(mirror.root()),
         },
         "messages": {
-            "register": mirror.counts.register,
-            "extend": mirror.counts.extend,
-            "slash": mirror.counts.slash,
-            "erase": mirror.counts.erase,
+            "register_count": mirror.counts.register,
+            "extend_count": mirror.counts.extend,
+            "slash_count": mirror.counts.slash,
+            "erase_count": mirror.counts.erase,
         },
-        "inconsistencies": mirror.counts.inconsistencies,
+        "inconsistency_count": mirror.counts.inconsistencies,
         "newest_published": root_ref(newest(state, mirror, false)),
         "newest_finalized": root_ref(newest(state, mirror, true)),
     })
 }
 
 /// The Zone: its channels, where the LEZ chain and the zone channel stand, and `registries`,
-/// one object per registry it carries (`registry_view`). The keys of one registry are also at
-/// the top level, with `head`, when the request names it (`?registry=`) or the Zone carries
-/// that one alone. `inconsistencies` counts the decoder's and every registry's.
+/// one object per registry it carries (`registry_view`), the one the request names alone when
+/// it names one (`?registry=`). One shape whatever the request: a registry's keys are in its
+/// object, never at the top level. `inconsistency_count` counts the decoder's and every
+/// registry's.
 async fn summary(
     State(app): State<AppState>,
     Query(query): Query<RegistryQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let state = app.state.read().expect("state lock");
     let head = state.head();
-    let one = named(head, &query)?;
+    // The registry the request names, when it names one: the answer lists that one alone.
+    let one = match query.registry.as_deref().map(str::trim) {
+        Some(wanted) if !wanted.is_empty() => named(head, &query)?,
+        _ => None,
+    };
     let first = &head.mirrors()[0];
     let applied = entries(&state, first)
         .iter()
@@ -447,6 +537,7 @@ async fn summary(
     let registries: Vec<Value> = head
         .mirrors()
         .iter()
+        .filter(|mirror| one.is_none_or(|one| one.config_account() == mirror.config_account()))
         .map(|mirror| registry_view(&app, &state, mirror))
         .collect();
     let inconsistencies = head.counts.inconsistencies
@@ -459,18 +550,21 @@ async fn summary(
         "registration_program": app.registration_program,
         "lez_channel_id": app.lez_channel_id,
         "zone_channel_id": app.zone_channel_id,
+        "sequencer_key": app.sequencer_key,
         "mode": app.mode,
         "registries": registries,
-        "inconsistencies": inconsistencies,
-        "reverted": head.counts.reverted,
-        "clock_regressions": head.counts.clock_regressions,
+        "inconsistency_count": inconsistencies,
+        "reverted_count": head.counts.reverted,
+        "clock_regression_count": head.counts.clock_regressions,
         "pending_change_count": state.pending_changes.len(),
         "batch_count": applied,
         "stall": state.zone.stall(),
         "in_flight": state.in_flight().map(hex::encode),
         "lez": {
-            "adopted_block_id": head.lez_block_id,
             "finalized_block_id": state.lez.final_registry().lez_block_id,
+            "skipped_count": state.lez_skipped().count,
+            "skipped_since_final_count": state.lez_skipped().since_final,
+            "last_skipped": state.lez_skipped().last,
         },
         "orphaned_count": state.orphaned_count(),
         "superseded_count": state.zone.superseded().len(),
@@ -483,24 +577,12 @@ async fn summary(
             "/health"
         ],
     });
-    let Some(mirror) = one else {
-        body["head"] = json!({
-            "lez_block_id": head.lez_block_id,
-            "lez_timestamp_ms": head.lez_timestamp_ms,
-        });
-        return Ok(Json(body));
-    };
-    if let (Some(flat), Value::Object(of_one)) =
-        (body.as_object_mut(), registry_view(&app, &state, mirror))
-    {
-        for (key, value) in of_one {
-            // `inconsistencies` stays the Zone's total at the top level.
-            if key != "inconsistencies" {
-                flat.insert(key, value);
-            }
-        }
-    }
-    Ok(with_head(&state, mirror, body))
+    // Where the LEZ chain is adopted to; a registry's root there is its `tree.root`.
+    body["head"] = json!({
+        "lez_block_id": head.lez_block_id,
+        "lez_timestamp_ms": head.lez_timestamp_ms,
+    });
+    Ok(Json(body))
 }
 
 /// The newest `window_size` roots of one registry a batch carries, newest first, each with
@@ -633,37 +715,53 @@ async fn merkle_proof(
     });
     let mut body = membership_view(id_commitment, membership, state.head().lez_timestamp_ms);
     body["tree_id"] = json!(mirror.tree_id().map(hex::encode));
-    body["newest_published"] = root_ref(newest(&state, mirror, false));
+    // The newest published root is the proof's own (`proof.root`, `proof.to_lez_block_id`).
     body["newest_finalized"] = root_ref(newest(&state, mirror, true));
     body["proof"] = proof.unwrap_or(Value::Null);
     Ok(with_head(&state, mirror, body))
 }
 
-/// Every membership of one registry at the LEZ head: `live` (the leaf is in the tree),
+/// The memberships of one registry at the LEZ head: `live` (the leaf is in the tree),
 /// `expired` (the expiry step removed the leaf, no `Erase` yet: with `live`, the memberships the
 /// program still holds) and `ended` (a `Slash` or an `Erase`), the same keys per membership, by
-/// leaf index.
+/// leaf index. Each list holds `limit` memberships at most from `offset` on
+/// (`MAX_MEMBERSHIPS_PAGE` at most, and by default); `live_count`, `expired_count` and
+/// `ended_count` are the whole lists' sizes.
 async fn memberships(
     State(app): State<AppState>,
     Query(query): Query<RegistryQuery>,
+    Query(page): Query<PageQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let state = app.state.read().expect("state lock");
     let mirror = selected(state.head(), &query)?;
     let now_ms = state.head().lez_timestamp_ms;
-    let views = |selected: Vec<([u8; 32], &Membership)>| -> Vec<Value> {
+    let limit = page
+        .limit
+        .unwrap_or(MAX_MEMBERSHIPS_PAGE)
+        .min(MAX_MEMBERSHIPS_PAGE);
+    let offset = page.offset.unwrap_or(0);
+    let views = |selected: &[([u8; 32], &Membership)]| -> Vec<Value> {
         selected
-            .into_iter()
-            .map(|(id, m)| membership_view(id, m, now_ms))
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(id, m)| membership_view(*id, m, now_ms))
             .collect()
     };
+    let (live, expired, ended) = (mirror.live(), mirror.expired(), mirror.ended());
     Ok(with_head(
         &state,
         mirror,
         json!({
             "tree_id": mirror.tree_id().map(hex::encode),
-            "live": views(mirror.live()),
-            "expired": views(mirror.expired()),
-            "ended": views(mirror.ended()),
+            "limit": limit,
+            "offset": offset,
+            "live_count": live.len(),
+            "expired_count": expired.len(),
+            "ended_count": ended.len(),
+            "live": views(&live),
+            "expired": views(&expired),
+            "ended": views(&ended),
         }),
     ))
 }
@@ -688,6 +786,11 @@ mod test {
         },
         registry::fr_to_bytes_le,
     };
+
+    /// The first page of a list, the default.
+    fn whole() -> Query<PageQuery> {
+        Query(PageQuery::default())
+    }
 
     /// No inscription bound in the tests: every batch fits.
     const MAX: usize = usize::MAX;
@@ -782,6 +885,7 @@ mod test {
             registration_program: "test".into(),
             zone_channel_id: "aa".repeat(32),
             lez_channel_id: "01".repeat(32),
+            sequencer_key: Some("0c".repeat(32)),
             mode: mode.into(),
         }
     }
@@ -932,7 +1036,9 @@ mod test {
         assert_eq!(ended["ended_at"]["lez_tx_hash"], json!("07".repeat(32)));
         assert_eq!(ended["ended_at"]["lez_block_id"], 5);
         assert!(ended["proof"].is_null());
-        let Json(all) = memberships(State(app.clone()), any()).await.unwrap();
+        let Json(all) = memberships(State(app.clone()), any(), whole())
+            .await
+            .unwrap();
         assert_eq!(all["live"].as_array().unwrap().len(), 1);
         assert_eq!(all["expired"].as_array().unwrap().len(), 0);
         assert_eq!(
@@ -1051,19 +1157,40 @@ mod test {
             overview["stall"]["error"]["kind"],
             json!("derivation_mismatch")
         );
-        assert_eq!(overview["stall"]["orphans_since"], 1);
+        assert_eq!(overview["stall"]["parked_after_count"], 1);
         assert_eq!(overview["stall"]["l1_slot"], 20);
         assert_eq!(overview["batch_count"], 1);
         assert_eq!(overview["superseded_count"], 0);
-        assert_eq!(overview["tree_id"], json!(hex::encode(tree_id())));
-        assert_eq!(overview["config"]["total_registrations"], 1);
-        assert_eq!(overview["config"]["current_total_rate_limit"], 100);
-        assert_eq!(overview["config"]["next_index"], 1);
-        assert_eq!(overview["config"]["price_per_unit"], json!("10000"));
-        assert_eq!(overview["tree"]["depth"], MEMBERSHIP_TREE_DEPTH);
-        assert_eq!(overview["tree"]["next_index"], 1);
-        assert_eq!(overview["messages"]["register"], 1);
-        assert_eq!(overview["inconsistencies"], 0);
+        assert_eq!(
+            overview["registries"][0]["config"]["tree_id"],
+            json!(hex::encode(tree_id()))
+        );
+        assert_eq!(
+            overview["registries"][0]["config"]["total_registrations"],
+            1
+        );
+        assert_eq!(
+            overview["registries"][0]["config"]["current_total_rate_limit"],
+            100
+        );
+        assert_eq!(overview["registries"][0]["config"]["next_index"], 1);
+        assert_eq!(
+            overview["registries"][0]["config"]["price_per_unit"],
+            json!("10000")
+        );
+        assert_eq!(
+            overview["registries"][0]["tree"]["depth"],
+            MEMBERSHIP_TREE_DEPTH
+        );
+        // Each fact once: the next index is the config's, the tree id too.
+        assert!(
+            overview["registries"][0]["tree"]
+                .get("next_index")
+                .is_none()
+        );
+        assert!(overview.get("tree_id").is_none());
+        assert_eq!(overview["registries"][0]["messages"]["register_count"], 1);
+        assert_eq!(overview["inconsistency_count"], 0);
         let Json(roots) = roots(State(app.clone()), Path(5), any()).await.unwrap();
         assert_eq!(roots["roots"].as_array().unwrap().len(), 1);
         assert_eq!(roots["depth"], MEMBERSHIP_TREE_DEPTH);
@@ -1100,7 +1227,7 @@ mod test {
         assert_eq!(after["superseded_count"], 1);
         assert_eq!(after["batch_count"], 1);
         assert_eq!(
-            after["newest_finalized"]["root"],
+            after["registries"][0]["newest_finalized"]["root"],
             json!(hex::encode(app.state.read().unwrap().head().only().root()))
         );
     }
@@ -1120,8 +1247,11 @@ mod test {
             ]
         );
         assert_eq!(all[0].l1_slot, Some(500));
-        assert_eq!(all[0].changes.len(), 1);
-        assert_eq!(all[0].changes[0].kind, ChangeKind::Insert);
+        // The changes are read for the entries a request serves, not for every entry.
+        assert!(all.iter().all(|e| e.changes.is_empty()));
+        let first = all[0].clone().with_changes(&state, state.head().only());
+        assert_eq!(first.changes.len(), 1);
+        assert_eq!(first.changes[0].kind, ChangeKind::Insert);
         assert!(all.iter().all(EntryView::applied));
         // One root, carried by three batches to block 3.
         let roots = roots_of(&state, state.head().only(), 5);
@@ -1148,23 +1278,33 @@ mod test {
         let Json(overview) = summary(State(app.clone()), any()).await.unwrap();
         assert_eq!(overview["batch_count"], 3);
         assert_eq!(overview["in_flight"], json!(hex::encode([3; 32])));
-        assert_eq!(overview["lez"]["adopted_block_id"], 3);
+        // The adopted LEZ block is the head's.
+        assert!(overview["lez"].get("adopted_block_id").is_none());
         assert_eq!(overview["lez"]["finalized_block_id"], 0);
-        assert_eq!(overview["tree"]["live_leaf_count"], 1);
-        assert_eq!(overview["tree"]["capacity"], LEAF_CAPACITY);
+        assert_eq!(overview["registries"][0]["tree"]["live_leaf_count"], 1);
+        assert_eq!(overview["registries"][0]["tree"]["capacity"], LEAF_CAPACITY);
         assert!(overview["stall"].is_null());
         assert_eq!(overview["head"]["lez_block_id"], 3);
-        assert_eq!(overview["newest_finalized"]["to_lez_block_id"], 1);
-        assert_eq!(overview["registry_id"], json!(registry_id().canonical()));
+        assert_eq!(
+            overview["registries"][0]["newest_finalized"]["to_lez_block_id"],
+            1
+        );
+        assert_eq!(
+            overview["registries"][0]["registry_id"],
+            json!(registry_id().canonical())
+        );
 
         let Json(roots) = roots(State(app.clone()), Path(5), any()).await.unwrap();
         assert_eq!(roots["roots"].as_array().unwrap().len(), 1);
         assert_eq!(roots["roots"][0]["from_lez_block_id"], 1);
         assert_eq!(roots["roots"][0]["to_lez_block_id"], 3);
-        assert_eq!(roots["roots"][0]["root"], overview["head"]["root"]);
+        assert_eq!(
+            roots["roots"][0]["root"],
+            overview["registries"][0]["tree"]["root"]
+        );
         assert_eq!(roots["slashed"], json!([]));
-        assert_eq!(overview["reverted"], 0);
-        assert_eq!(overview["clock_regressions"], 0);
+        assert_eq!(overview["reverted_count"], 0);
+        assert_eq!(overview["clock_regression_count"], 0);
         assert_eq!(
             roots["roots"][0]["batches"][0]["channel_status"],
             "finalized"
@@ -1204,7 +1344,9 @@ mod test {
             .unwrap_err();
         assert_eq!(code, StatusCode::BAD_REQUEST);
 
-        let Json(all) = memberships(State(app.clone()), any()).await.unwrap();
+        let Json(all) = memberships(State(app.clone()), any(), whole())
+            .await
+            .unwrap();
         assert_eq!(all["live"].as_array().unwrap().len(), 1);
         assert_eq!(all["live"][0]["holder"], json!(hex::encode(PAYER)));
         assert_eq!(all["expired"].as_array().unwrap().len(), 0);
@@ -1233,11 +1375,13 @@ mod test {
         assert!(expired["ended"].is_null());
         assert!(expired["proof"].is_null());
         assert_eq!(expired["expires_at_ms"], 4_000);
-        let Json(all) = memberships(State(app.clone()), any()).await.unwrap();
+        let Json(all) = memberships(State(app.clone()), any(), whole())
+            .await
+            .unwrap();
         assert_eq!(all["expired"].as_array().unwrap().len(), 1);
         let Json(overview) = summary(State(app), any()).await.unwrap();
-        assert_eq!(overview["tree"]["expired_leaf_count"], 1);
-        assert_eq!(overview["tree"]["next_index"], 2);
+        assert_eq!(overview["registries"][0]["tree"]["expired_leaf_count"], 1);
+        assert_eq!(overview["registries"][0]["config"]["next_index"], 2);
     }
     /// A Zone of two registries: `/` lists both and takes no side; every other endpoint
     /// answers for the registry named, by its registry id, its config PDA or its tree id, and
@@ -1291,16 +1435,16 @@ mod test {
             registries[0]["registry_id"],
             json!(registry_id().canonical())
         );
-        assert_eq!(registries[0]["tree_id"], json!(relay_tree));
-        assert_eq!(registries[0]["tree"]["next_index"], json!(1));
+        assert_eq!(registries[0]["config"]["tree_id"], json!(relay_tree));
+        assert_eq!(registries[0]["config"]["next_index"], json!(1));
         assert_eq!(registries[0]["tree"]["root"], json!(relay_root));
         assert_eq!(
             registries[1]["registry_id"],
             json!(mix_registry_id.canonical())
         );
-        assert_eq!(registries[1]["tree"]["next_index"], json!(2));
+        assert_eq!(registries[1]["config"]["next_index"], json!(2));
         assert_eq!(registries[1]["config"]["max_rate_limit"], json!(100));
-        assert_eq!(registries[1]["messages"]["register"], json!(2));
+        assert_eq!(registries[1]["messages"]["register_count"], json!(2));
         assert_eq!(registries[1]["newest_published"]["root"], json!(mix_root));
         assert_eq!(
             registries[0]["newest_published"]["to_lez_block_id"],
@@ -1311,26 +1455,35 @@ mod test {
         assert!(overview["head"].get("root").is_none());
         assert_eq!(overview["head"]["lez_block_id"], json!(2));
         assert_eq!(overview["batch_count"], json!(2));
-        assert_eq!(overview["inconsistencies"], json!(0));
+        assert_eq!(overview["inconsistency_count"], json!(0));
 
-        // Named three ways, the same registry answers, with its keys at the top level.
+        // Named three ways, the same registry answers, alone in `registries`: one shape, its
+        // keys in its object and never at the top level.
         for name in [
             mix_registry_id.canonical(),
             hex::encode(mix_config_account().value()),
             format!("0x{}", mix_tree.to_uppercase()),
         ] {
             let Json(one) = summary(State(app.clone()), of(&name)).await.unwrap();
-            assert_eq!(one["tree_id"], json!(mix_tree));
-            assert_eq!(one["registry_id"], json!(mix_registry_id.canonical()));
-            assert_eq!(one["head"]["root"], json!(mix_root));
-            assert_eq!(one["tree"]["live_leaf_count"], json!(2));
-            assert_eq!(one["registries"].as_array().unwrap().len(), 2);
+            assert_eq!(one["registries"][0]["config"]["tree_id"], json!(mix_tree));
+            assert_eq!(
+                one["registries"][0]["registry_id"],
+                json!(mix_registry_id.canonical())
+            );
+            assert_eq!(one["registries"][0]["tree"]["root"], json!(mix_root));
+            assert!(one["head"].get("root").is_none());
+            assert_eq!(one["registries"][0]["tree"]["live_leaf_count"], json!(2));
+            assert_eq!(one["registries"].as_array().unwrap().len(), 1);
+            assert!(one.get("config").is_none() && one.get("tree").is_none());
+            assert_eq!(one["batch_count"], overview["batch_count"]);
         }
 
         // The other endpoints need the name, and know the registries of the Zone alone.
         let (code, _) = roots(State(app.clone()), Path(5), any()).await.unwrap_err();
         assert_eq!(code, StatusCode::BAD_REQUEST);
-        let (code, _) = memberships(State(app.clone()), any()).await.unwrap_err();
+        let (code, _) = memberships(State(app.clone()), any(), whole())
+            .await
+            .unwrap_err();
         assert_eq!(code, StatusCode::BAD_REQUEST);
         let (code, _) = merkle_proof(State(app.clone()), Path("0".into()), any())
             .await
@@ -1364,7 +1517,9 @@ mod test {
         assert_eq!(carriers.len(), 2);
         assert_eq!(carriers[0]["changes"].as_array().unwrap().len(), 1);
         assert_eq!(carriers[1]["changes"], json!([]));
-        assert_eq!(carriers[1]["root"], json!(relay_root));
+        // A batch of the run carries the run's root: said once, on the run.
+        assert!(carriers[1].get("root").is_none());
+        assert!(carriers[1].get("superseded").is_none());
         assert_eq!(relay["head"]["root"], json!(relay_root));
         // The mix registry made two, newest first.
         let Json(mix) = roots(State(app.clone()), Path(5), of(&mix_tree))
@@ -1414,12 +1569,14 @@ mod test {
             .unwrap_err();
         assert_eq!(code, StatusCode::NOT_FOUND);
 
-        let Json(of_mix_registry) = memberships(State(app.clone()), of(&mix_tree))
+        let Json(of_mix_registry) = memberships(State(app.clone()), of(&mix_tree), whole())
             .await
             .unwrap();
         assert_eq!(of_mix_registry["live"].as_array().unwrap().len(), 2);
         assert_eq!(of_mix_registry["tree_id"], json!(mix_tree));
-        let Json(of_relay) = memberships(State(app), of(&relay_tree)).await.unwrap();
+        let Json(of_relay) = memberships(State(app), of(&relay_tree), whole())
+            .await
+            .unwrap();
         assert_eq!(of_relay["live"].as_array().unwrap().len(), 1);
     }
 
@@ -1441,10 +1598,451 @@ mod test {
         assert_eq!(unnamed["roots"].as_array().unwrap().len(), 1);
         let Json(overview) = summary(State(app.clone()), any()).await.unwrap();
         assert_eq!(overview["registries"].as_array().unwrap().len(), 1);
-        assert_eq!(overview["tree_id"], json!(hex::encode(tree_id())));
+        assert_eq!(
+            overview["registries"][0]["config"]["tree_id"],
+            json!(hex::encode(tree_id()))
+        );
         let (code, _) = roots(State(app), Path(5), of(&"ab".repeat(32)))
             .await
             .unwrap_err();
         assert_eq!(code, StatusCode::NOT_FOUND);
+    }
+
+    /// The answers are bounded whatever the history holds: a root lists the batch that made
+    /// it and the newest that carry it (`MAX_ROOT_BATCHES`, with `batch_count` for the rest),
+    /// and a window is `MAX_ROOTS_WINDOW` roots at most, whatever the request asks.
+    #[test]
+    fn test_a_root_lists_its_newest_batches_and_the_window_is_bounded() {
+        let mut state = NodeState::open_temporary(false).unwrap();
+        // Twelve batches carry the first root: the one that made it, then a heartbeat per block.
+        for n in 1..=12u8 {
+            let messages = if n == 1 { vec![registered(1)] } else { vec![] };
+            state
+                .apply_lez_adopted(&block(u64::from(n), messages))
+                .unwrap();
+            let batch = state.next_batch(MAX).unwrap();
+            let parent = if n == 1 {
+                MsgId::root()
+            } else {
+                MsgId::from([n - 1; 32])
+            };
+            state.record_publish(MsgId::from([n; 32]), parent, &batch);
+        }
+        let roots = roots_of(&state, state.head().only(), usize::MAX);
+        assert_eq!(roots.len(), 1);
+        let root = &roots[0];
+        assert_eq!(root.batch_count, 12);
+        assert_eq!(root.entries.len(), MAX_ROOT_BATCHES);
+        assert_eq!(root.produced_by().msg_id, hex::encode([1; 32]));
+        assert_eq!(root.produced_by().changes.len(), 1);
+        assert_eq!(root.entries[1].msg_id, hex::encode([4; 32]));
+        assert_eq!(root.entries.last().unwrap().msg_id, hex::encode([12; 32]));
+        assert_eq!(root.carried_to_lez_block_id(), 12);
+    }
+
+    /// `/memberships` serves one page per kind (`limit`, `offset`; a bounded default) with the
+    /// size of every list, so a reader counts without reading them all.
+    #[tokio::test]
+    async fn test_memberships_are_served_by_page_with_their_counts() {
+        let mut state = NodeState::open_temporary(false).unwrap();
+        state
+            .apply_lez_adopted(&block(1, vec![registered(1), registered(2), registered(3)]))
+            .unwrap();
+        let app = app(state, "sequencer");
+        let Json(all) = memberships(State(app.clone()), any(), whole())
+            .await
+            .unwrap();
+        assert_eq!(all["limit"], MAX_MEMBERSHIPS_PAGE);
+        assert_eq!(all["offset"], 0);
+        assert_eq!(all["live_count"], 3);
+        assert_eq!(all["expired_count"], 0);
+        assert_eq!(all["ended_count"], 0);
+        assert_eq!(all["live"].as_array().unwrap().len(), 3);
+        let page = Query(PageQuery {
+            limit: Some(2),
+            offset: Some(1),
+        });
+        let Json(part) = memberships(State(app.clone()), any(), page).await.unwrap();
+        assert_eq!(part["live_count"], 3);
+        let live = part["live"].as_array().unwrap();
+        assert_eq!(live.len(), 2);
+        assert_eq!(
+            (&live[0]["leaf_index"], &live[1]["leaf_index"]),
+            (&json!(1), &json!(2))
+        );
+        // A limit above the bound is the bound; an offset past the end is an empty page.
+        let page = Query(PageQuery {
+            limit: Some(usize::MAX),
+            offset: Some(7),
+        });
+        let Json(past) = memberships(State(app), any(), page).await.unwrap();
+        assert_eq!(past["limit"], MAX_MEMBERSHIPS_PAGE);
+        assert!(past["live"].as_array().unwrap().is_empty());
+    }
+
+    /// `/` serves what an operator watches after the audit: the finalized LEZ blocks that did
+    /// not extend the final tier (how many, how many since the tier last moved, the newest
+    /// with its reason) and the key the Zone channel is held by.
+    #[tokio::test]
+    async fn test_summary_serves_the_skipped_lez_blocks_and_the_channel_key() {
+        let mut state = NodeState::open_temporary(true).unwrap();
+        state
+            .apply_lez_finalized(&block(1, vec![registered(1)]))
+            .unwrap();
+        let app_before = app(NodeState::open_temporary(true).unwrap(), "indexer");
+        let Json(quiet) = summary(State(app_before), any()).await.unwrap();
+        assert_eq!(quiet["lez"]["skipped_count"], 0);
+        assert!(quiet["lez"]["last_skipped"].is_null());
+        // Block 3 before block 2: skipped, the tier stays at block 1.
+        state.apply_lez_finalized(&block(3, vec![])).unwrap();
+        let app = app(state, "indexer");
+        let Json(overview) = summary(State(app), any()).await.unwrap();
+        assert_eq!(overview["sequencer_key"], json!("0c".repeat(32)));
+        assert_eq!(overview["lez"]["finalized_block_id"], 1);
+        assert_eq!(overview["lez"]["skipped_count"], 1);
+        assert_eq!(overview["lez"]["skipped_since_final_count"], 1);
+        assert_eq!(overview["lez"]["last_skipped"]["lez_block_id"], 3);
+        let reason = overview["lez"]["last_skipped"]["reason"].as_str().unwrap();
+        assert!(reason.contains("skips LEZ blocks 2..2"), "{reason}");
+        // The mirror is where it was: one membership, no inconsistency.
+        assert_eq!(overview["registries"][0]["tree"]["live_leaf_count"], 1);
+        assert_eq!(overview["inconsistency_count"], 0);
+    }
+
+    /// The keys of an object of `value`, sorted.
+    fn keys_of(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Every answer states a fact once and names it by the conventions: these are the keys
+    /// each answer has, no more. A count ends in `_count`; a registry's `tree_id` and
+    /// `next_index` are its config's; the adopted LEZ block is the head's; a registry's root at
+    /// the head is its `tree.root` at `/` and `head.root` on the endpoints about one registry;
+    /// a batch states neither its run's root nor `superseded`; a proof's root is not repeated
+    /// as the newest published one; `/` has one shape, a registry's keys in its object.
+    #[tokio::test]
+    async fn test_every_answer_states_a_fact_once() {
+        let app = state();
+        let Json(zone) = summary(State(app.clone()), any()).await.unwrap();
+        assert_eq!(
+            keys_of(&zone),
+            [
+                "batch_count",
+                "clock_regression_count",
+                "endpoints",
+                "head",
+                "in_flight",
+                "inconsistency_count",
+                "lez",
+                "lez_channel_id",
+                "mode",
+                "orphaned_count",
+                "parked_count",
+                "pending_change_count",
+                "registration_program",
+                "registries",
+                "reverted_count",
+                "sequencer_key",
+                "stall",
+                "superseded_count",
+                "zone_channel_id",
+            ]
+        );
+        assert_eq!(keys_of(&zone["head"]), ["lez_block_id", "lez_timestamp_ms"]);
+        assert_eq!(
+            keys_of(&zone["lez"]),
+            [
+                "finalized_block_id",
+                "last_skipped",
+                "skipped_count",
+                "skipped_since_final_count"
+            ]
+        );
+        let registry = &zone["registries"][0];
+        assert_eq!(
+            keys_of(registry),
+            [
+                "config",
+                "inconsistency_count",
+                "messages",
+                "newest_finalized",
+                "newest_published",
+                "registry_id",
+                "tree",
+            ]
+        );
+        assert_eq!(
+            keys_of(&registry["tree"]),
+            [
+                "capacity",
+                "depth",
+                "expired_leaf_count",
+                "live_leaf_count",
+                "root"
+            ]
+        );
+        assert_eq!(
+            keys_of(&registry["messages"]),
+            [
+                "erase_count",
+                "extend_count",
+                "register_count",
+                "slash_count"
+            ]
+        );
+        assert_eq!(
+            keys_of(&registry["newest_published"]),
+            ["root", "to_lez_block_id"]
+        );
+        // The mirrored `ConfigState` keeps the program's own field names.
+        assert!(registry["config"].get("tree_id").is_some());
+        assert!(registry["config"].get("next_index").is_some());
+
+        let Json(window) = roots(State(app.clone()), Path(5), any()).await.unwrap();
+        assert_eq!(
+            keys_of(&window),
+            ["depth", "head", "roots", "slashed", "tree_id"]
+        );
+        assert_eq!(
+            keys_of(&window["head"]),
+            ["lez_block_id", "lez_timestamp_ms", "root"]
+        );
+        let root = &window["roots"][0];
+        assert_eq!(
+            keys_of(root),
+            [
+                "batch_count",
+                "batches",
+                "from_lez_block_id",
+                "root",
+                "to_lez_block_id"
+            ]
+        );
+        assert_eq!(
+            keys_of(&root["batches"][0]),
+            [
+                "changes",
+                "channel_status",
+                "from_lez_block_id",
+                "l1_slot",
+                "msg_id",
+                "parent_msg",
+                "to_lez_block_id",
+            ]
+        );
+        assert_eq!(
+            keys_of(&root["batches"][0]["changes"][0]),
+            ["kind", "leaf_index", "lez_tx_hash", "rate_commitment"]
+        );
+
+        let Json(member) = merkle_proof(State(app.clone()), Path("0".into()), any())
+            .await
+            .unwrap();
+        assert_eq!(
+            keys_of(&member),
+            [
+                "active_duration_sec",
+                "ended",
+                "ended_at",
+                "expires_at_ms",
+                "grace_period_duration_sec",
+                "grace_period_start_timestamp_ms",
+                "head",
+                "holder",
+                "id_commitment",
+                "in_tree",
+                "leaf_index",
+                "newest_finalized",
+                "proof",
+                "rate_commitment",
+                "rate_limit",
+                "registered",
+                "status",
+                "tree_id",
+            ]
+        );
+        // The proof stands on its own: its leaf is the membership's, repeated on purpose.
+        assert_eq!(
+            keys_of(&member["proof"]),
+            [
+                "depth",
+                "identity_path_index",
+                "path_elements",
+                "rate_commitment",
+                "root",
+                "to_lez_block_id",
+            ]
+        );
+        assert_eq!(
+            member["proof"]["rate_commitment"],
+            member["rate_commitment"]
+        );
+
+        let Json(list) = memberships(State(app), any(), whole()).await.unwrap();
+        assert_eq!(
+            keys_of(&list),
+            [
+                "ended",
+                "ended_count",
+                "expired",
+                "expired_count",
+                "head",
+                "limit",
+                "live",
+                "live_count",
+                "offset",
+                "tree_id",
+            ]
+        );
+        // A listed membership has the keys `/merkle_proof` serves for it, less the answer's own.
+        let mut listed = keys_of(&list["live"][0]);
+        listed.extend(["head", "newest_finalized", "proof", "tree_id"]);
+        listed.sort_unstable();
+        assert_eq!(listed, keys_of(&member));
+    }
+
+    /// A commitment registered again after its slash is one membership, the new one, at its
+    /// new leaf: by commitment the new leaf answers, the old leaf index names nobody, the
+    /// lists hold it once, and the slash is no longer listed with its secret (the commitment
+    /// is a paying member again; the roots that held the old leaf prove nothing the new
+    /// membership does not).
+    #[tokio::test]
+    async fn test_a_commitment_registered_again_after_a_slash_is_served_at_its_new_leaf() {
+        let mut state = NodeState::open_temporary(false).unwrap();
+        let mut published = 0u8;
+        let mut publish = |state: &mut NodeState| {
+            published += 1;
+            let batch = state.next_batch(MAX).unwrap();
+            let parent = if published == 1 {
+                MsgId::root()
+            } else {
+                MsgId::from([published - 1; 32])
+            };
+            state.record_publish(MsgId::from([published; 32]), parent, &batch);
+        };
+        let keys = keys();
+        let commitment = fr_to_bytes_le(&keys.id_commitment());
+        state
+            .apply_lez_adopted(&block(1, vec![registered(1), register(commitment)]))
+            .unwrap();
+        publish(&mut state);
+        state
+            .apply_lez_adopted(&block(2, vec![slash(&keys, 7)]))
+            .unwrap();
+        publish(&mut state);
+        let app_slashed = app(state, "sequencer");
+        let Json(slashed) = roots(State(app_slashed.clone()), Path(5), any())
+            .await
+            .unwrap();
+        assert_eq!(slashed["slashed"].as_array().unwrap().len(), 1);
+        assert_eq!(slashed["slashed"][0]["leaf_index"], 1);
+
+        // Registered again: leaf 2.
+        {
+            let mut state = app_slashed.state.write().unwrap();
+            state
+                .apply_lez_adopted(&block(3, vec![register(commitment)]))
+                .unwrap();
+            publish(&mut state);
+        }
+        let app = app_slashed;
+        let by_commitment = hex::encode(commitment);
+        let Json(member) = merkle_proof(State(app.clone()), Path(by_commitment), any())
+            .await
+            .unwrap();
+        assert_eq!(member["leaf_index"], 2);
+        assert_eq!(member["status"], json!("active"));
+        assert!(member["ended"].is_null());
+        assert_eq!(member["in_tree"], true);
+        assert!(!member["proof"].is_null());
+        let Json(at_new_leaf) = merkle_proof(State(app.clone()), Path("2".into()), any())
+            .await
+            .unwrap();
+        assert_eq!(at_new_leaf["id_commitment"], member["id_commitment"]);
+        let (code, _) = merkle_proof(State(app.clone()), Path("1".into()), any())
+            .await
+            .unwrap_err();
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        let Json(list) = memberships(State(app.clone()), any(), whole())
+            .await
+            .unwrap();
+        assert_eq!(
+            (&list["live_count"], &list["ended_count"]),
+            (&json!(2), &json!(0))
+        );
+        let Json(window) = roots(State(app), Path(5), any()).await.unwrap();
+        assert!(window["slashed"].as_array().unwrap().is_empty());
+        // Three roots: both leaves, leaf 0 alone after the slash, then leaf 0 and leaf 2.
+        assert_eq!(window["roots"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            window["roots"][0]["batches"][0]["changes"][0]["leaf_index"],
+            2
+        );
+    }
+
+    /// An indexer serves a batch that ends ahead of LEZ as its stall, with the cause under its
+    /// own name and the Bedrock slot once (the stall's), counts it parked and leaves it out of
+    /// the roots. Before, such a batch waited for good: no stall, nothing parked, a node that
+    /// looked healthy.
+    #[tokio::test]
+    async fn test_an_indexer_serves_a_batch_ahead_of_lez_as_its_stall() {
+        let mut state = NodeState::open_temporary(true).unwrap();
+        state
+            .apply_lez_finalized(&block(1, vec![registered(1)]))
+            .unwrap();
+        let honest = state.next_batch(MAX).unwrap();
+        let mut far = honest.clone();
+        far.from_lez_block_id = 2;
+        far.to_lez_block_id = u64::MAX - 1;
+        far.entries = vec![];
+        state.apply_zone_finalized(
+            ChannelEntry {
+                msg: MsgId::from([1; 32]),
+                parent: MsgId::root(),
+                batch: Some(honest),
+            },
+            10,
+        );
+        state.apply_zone_finalized(
+            ChannelEntry {
+                msg: MsgId::from([2; 32]),
+                parent: MsgId::from([1; 32]),
+                batch: Some(far),
+            },
+            20,
+        );
+        // Waiting: the LEZ channel is not read past the batch's slot and the margin yet.
+        let app = app(state, "indexer");
+        let Json(waiting) = summary(State(app.clone()), any()).await.unwrap();
+        assert!(waiting["stall"].is_null());
+        assert_eq!(waiting["parked_count"], 0);
+        {
+            let mut state = app.state.write().unwrap();
+            let past = 20 + crate::channel::LEZ_AHEAD_MARGIN_SLOTS;
+            state.set_lez_checkpoint(json!({"lib": 9, "lib_slot": past}));
+            assert_eq!(state.retry_replays(), 1);
+        }
+        let Json(stalled) = summary(State(app.clone()), any()).await.unwrap();
+        let stall = &stalled["stall"];
+        assert_eq!(stall["msg"], json!(hex::encode([2; 32])));
+        assert_eq!(stall["l1_slot"], 20);
+        assert_eq!(stall["parked_after_count"], 0);
+        assert_eq!(stall["error"]["kind"], json!("ahead_of_lez"));
+        assert_eq!(stall["error"]["lez_block_id"], 1);
+        assert!(stall["error"].get("l1_slot").is_none());
+        assert_eq!(stalled["parked_count"], 1);
+        assert_eq!(stalled["batch_count"], 1);
+        // The roots are the honest batch's alone.
+        let Json(window) = roots(State(app), Path(5), any()).await.unwrap();
+        assert_eq!(window["roots"].as_array().unwrap().len(), 1);
+        assert_eq!(window["roots"][0]["batch_count"], 1);
+        assert_eq!(window["roots"][0]["to_lez_block_id"], 1);
     }
 }

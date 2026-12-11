@@ -27,7 +27,7 @@ zone_wait_http sequencer 30
 zone_wait_http indexer 30
 [ "$(zone_field sequencer .batch_count)" -ge 1 ] || die "the sequencer published no batch yet: run register.sh first"
 zone_wait_agree 300
-summary() { zone_at "$1" / | jq -c '{batch_count, root: .newest_published.root, live: .tree.live_leaf_count, expired: .tree.expired_leaf_count}'; }
+summary() { zone_at "$1" / | jq -c '{batch_count} + (.registries[0] | {root: .newest_published.root, live: .tree.live_leaf_count, expired: .tree.expired_leaf_count})'; }
 before=$(summary indexer)
 sig_before=$(roots_signature indexer)
 say "indexer before: $before"

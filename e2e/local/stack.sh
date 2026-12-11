@@ -315,7 +315,7 @@ step_status() {
     say "LEZ sequencer $LEZ_SEQUENCER_URL: block $(lez_last_block || echo down) (pids $(lez_seq_pids | tr '\n' ' '))"
     say "payer: $(state_get payer) balance $(lez_balance "$(state_get payer)" 2>/dev/null || echo ?)"
     say "program: $(state_get registration_program) registry $(state_get registry_id) tree $(state_get tree_id) first slot $(state_get lez_first_slot)"
-    say "zone $ZONE_HTTP: $(zone / 2>/dev/null | jq -c '{mode, batch_count, in_flight, stall, lez: .lez.adopted_block_id, head: .head.lez_block_id}' || echo down)"
+    say "zone $ZONE_HTTP: $(zone / 2>/dev/null | jq -c '{mode, batch_count, in_flight, stall, head: .head.lez_block_id, lez_final: .lez.finalized_block_id}' || echo down)"
 }
 
 step_down() {

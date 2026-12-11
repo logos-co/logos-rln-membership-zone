@@ -143,10 +143,9 @@ per check:
 ```text
 PASS (i)   tree.depth                        expected 20, zone 20
 PASS       tree.capacity                     expected 1048576, zone 1048576
-PASS (ii)  tree.next_index                   on chain 18, zone 18
+PASS (ii)  config.next_index                 on chain 18, zone 18
 PASS (iii) config.total_registrations        on chain 17, zone 17
 PASS (iii) config.current_total_rate_limit   on chain 8300, zone 8300
-PASS (iii) config.next_index                 on chain 18, zone 18
 PASS       config (immutable fields)         all equal
 INFO       memberships                       17 live, 0 expired, 1 ended; head root d79f0ebb..
 INFO       head                              zone at LEZ block 2978, LEZ sequencer at block 2978; ...
@@ -158,7 +157,7 @@ lasting one is an inconsistency (the zone's ERROR log names the block and the tr
 counts it) or a derivation bug.
 
 Run it after a fresh replay from `LEZ_FIRST_SLOT`, after a program or decoder change, and
-whenever `inconsistencies` moves.
+whenever `inconsistency_count` moves.
 
 ## Out of scope
 

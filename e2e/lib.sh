@@ -228,7 +228,7 @@ root_wait_insert() {
     local leaf="$1" found="" i
     for i in $(seq 1 180); do
         found=$(zone /roots/20 | jq -r --argjson leaf "$leaf" \
-            '.roots[] | .batches[] | select(any(.changes[]; .kind == "insert" and .leaf_index == $leaf)) | "\(.root) \(.channel_status)"' | head -1)
+            '.roots[] | . as $r | .batches[] | select(any(.changes[]; .kind == "insert" and .leaf_index == $leaf)) | "\($r.root) \(.channel_status)"' | head -1)
         if [ -n "$found" ]; then
             say "  a batch inserting leaf $leaf carries root ${found%% *} (${found##* } on Bedrock)"
             echo "$found"

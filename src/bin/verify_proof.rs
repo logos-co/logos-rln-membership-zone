@@ -251,6 +251,20 @@ async fn run(args: &Args) -> Result<bool> {
         ),
     }
 
+    if !root_is_accepted(&valid_roots, &values.root()) {
+        if valid_roots.is_empty() {
+            println!("no root in the window counts: the proof is refused");
+        } else {
+            println!(
+                "the proof's root is none of the {} root(s) the verifier accepts: the proof is \
+                 refused",
+                valid_roots.len()
+            );
+        }
+        println!("VERIFIED=false");
+        return Ok(false);
+    }
+
     // RFC "Slashed before removed": a root from before a `Slash` still holds the slashed leaf.
     // `y = identity_secret + x * a_1` and the nullifier is `poseidon(a_1)`, so one hash per
     // revealed secret tells whether the proof was made with it.
@@ -295,6 +309,15 @@ async fn run(args: &Args) -> Result<bool> {
     Ok(verified)
 }
 
+/// Whether `root` is one of the roots the verifier accepts. Asked here and not left to
+/// Zerokit: `verify_with_roots` checks no root at all when the list it is given is empty, so
+/// a window with no root that counts (a node with no applied batch, `--finalized-only` before
+/// a batch is final, `--window-size 0`) would let a proof over any tree through. A validator
+/// must refuse on an empty window.
+fn root_is_accepted(valid_roots: &[Fr], root: &Fr) -> bool {
+    valid_roots.contains(root)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
@@ -311,6 +334,16 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// No root that counts accepts no proof: the empty list is a refusal, never "do not
+    /// check" (what Zerokit's `verify_with_roots` makes of it).
+    #[test]
+    fn test_an_empty_window_accepts_no_root() {
+        let root = Fr::from(7u64);
+        assert!(!root_is_accepted(&[], &root));
+        assert!(!root_is_accepted(&[Fr::from(8u64)], &root));
+        assert!(root_is_accepted(&[Fr::from(8u64), root], &root));
+    }
 
     /// The zone's `/roots` answer as read here: extra keys are ignored, a root counts once a
     /// batch carries it, finalized when asked.

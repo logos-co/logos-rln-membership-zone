@@ -52,8 +52,8 @@ use crate::{
     lez::on_lez_blocks_processed,
     publish::{
         FINALITY_SCAN_SEC, TickCounters, ZoneBlocks, ZoneChannel, channel_on_chain,
-        check_channel_on_chain, checkpoint_at_lib, checkpoint_at_slot, now_unix,
-        on_blocks_processed, on_tick, reconcile_finality, wait_for_following, watch_l1,
+        check_channel_on_chain, check_sequencer_key, checkpoint_at_lib, checkpoint_at_slot,
+        now_unix, on_blocks_processed, on_tick, reconcile_finality, wait_for_following, watch_l1,
     },
     registry::{Mirror, RegistryId, parse_32, short},
     state::NodeState,
@@ -127,6 +127,11 @@ struct Args {
     /// `LEZ_FIRST_SLOT` when not set.
     #[arg(long, env = "ZONE_FIRST_SLOT")]
     zone_first_slot: Option<u64>,
+    /// The sequencer's channel key (64 hex, the Zone channel's accredited key), for an
+    /// indexer: it refuses a channel another key holds. The sequencer logs its own at start
+    /// and serves it at `/`.
+    #[arg(long, env = "ZONE_SEQUENCER_KEY")]
+    zone_sequencer_key: Option<String>,
     /// The registration program's account id (base58, as LEZ prints it).
     #[arg(long, default_value = DEFAULT_REGISTRATION_PROGRAM, env = "REGISTRATION_PROGRAM")]
     registration_program: String,
@@ -272,12 +277,30 @@ async fn main() -> Result<()> {
     }
 
     // HTTP API, the same in both modes.
+    // The Zone SDK on the node: the sequencer with its accredited key and the wallet key that
+    // pays; the indexer with a throwaway key, since it only reads (it never funds a
+    // transaction either, the funding key is a name to the SDK).
+    let signing_key = if indexer {
+        reader_key()
+    } else {
+        load_or_create_key(&args.data_dir.join("key.hex"))?
+    };
+    // The key the channel must be held by: the sequencer's own, the one an indexer was given.
+    let sequencer_key: Option<[u8; 32]> = if indexer {
+        args.zone_sequencer_key
+            .as_deref()
+            .map(|key| parse_32(key, "ZONE_SEQUENCER_KEY"))
+            .transpose()?
+    } else {
+        Some(signing_key.public_key().to_bytes())
+    };
     let app = AppState {
         state: state.clone(),
         registries: registry_ids.clone(),
         registration_program: registration.to_string(),
         zone_channel_id: hex::encode(channel_id.as_ref()),
         lez_channel_id: hex::encode(lez_channel_id.as_ref()),
+        sequencer_key: sequencer_key.map(hex::encode),
         mode: format!("{:?}", args.mode).to_lowercase(),
     };
     let listener = tokio::net::TcpListener::bind(&args.http_addr)
@@ -289,14 +312,6 @@ async fn main() -> Result<()> {
         }
     });
 
-    // The Zone SDK on the node: the sequencer with its accredited key and the wallet key that
-    // pays; the indexer with a throwaway key, since it only reads (it never funds a
-    // transaction either, the funding key is a name to the SDK).
-    let signing_key = if indexer {
-        reader_key()
-    } else {
-        load_or_create_key(&args.data_dir.join("key.hex"))?
-    };
     let funding_pk = match (&args.funding_pk, indexer) {
         (Some(pk), _) => parse_funding_pk(pk)?,
         (None, true) => unfunded()?.funding_pk,
@@ -314,6 +329,9 @@ async fn main() -> Result<()> {
     let checkpoint = match &channel {
         Some(channel) => {
             if indexer {
+                if let Some(expected) = &sequencer_key {
+                    check_sequencer_key(channel, expected)?;
+                }
                 match checkpoint {
                     Some(checkpoint) => Some(checkpoint),
                     // A fresh data dir on a channel that has messages: without a checkpoint
@@ -518,6 +536,23 @@ async fn main() -> Result<()> {
             short(&msg)
         );
     }
+    match (&sequencer_key, indexer) {
+        (Some(key), false) => info!(
+            "channel key: {} (give it to the indexers as ZONE_SEQUENCER_KEY)",
+            hex::encode(key)
+        ),
+        (Some(key), true) => info!(
+            "channel key: {} expected (ZONE_SEQUENCER_KEY): a channel another key holds is \
+             refused",
+            hex::encode(key)
+        ),
+        (None, _) => warn!(
+            "no ZONE_SEQUENCER_KEY: this indexer reads the channel whoever holds it (the first \
+             inscription on a channel name owns it); set it to the sequencer's channel key"
+        ),
+    }
+    // An indexer that started before the channel existed checks its holder once it does.
+    let mut key_checked = !indexer || sequencer_key.is_none() || channel.is_some();
     info!("waiting for the Zone SDK to be ready...");
 
     let zone_channel = ZoneChannel {
@@ -557,6 +592,13 @@ async fn main() -> Result<()> {
                     }
                     SdkNotice::BlocksProcessed { checkpoint, channel_update, finalized, .. } => {
                         counters.zone_block_unix = now_unix();
+                        if !key_checked
+                            && let Some(expected) = &sequencer_key
+                            && let Some(on_chain) = channel_on_chain(&node_url, channel_id).await?
+                        {
+                            check_sequencer_key(&on_chain, expected)?;
+                            key_checked = true;
+                        }
                         let tip: [u8; 32] = channel_view.borrow().tip_message.into();
                         on_blocks_processed(
                             &mut zone_sdk,

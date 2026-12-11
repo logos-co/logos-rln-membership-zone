@@ -362,6 +362,9 @@ pub struct Mirror {
     tree: OptimalMerkleTree<PoseidonHash>,
     /// Memberships by identity commitment, the latest per commitment.
     memberships: HashMap<[u8; 32], Membership>,
+    /// The commitment of the membership at each leaf index (a leaf index is given once; a
+    /// commitment registered again after its end keeps only its newest membership).
+    by_leaf: HashMap<u64, [u8; 32]>,
     pub counts: Counts,
     /// Last LEZ `block_id` applied.
     pub lez_block_id: u64,
@@ -382,6 +385,7 @@ impl Mirror {
             config: None,
             tree: empty_tree(),
             memberships: HashMap::new(),
+            by_leaf: HashMap::new(),
             counts: Counts::default(),
             lez_block_id: 0,
             last_block_hash: None,
@@ -401,8 +405,9 @@ impl Mirror {
             })
             .transpose()?;
         for (id, membership) in state.memberships {
-            self.memberships
-                .insert(parse_32(&id, "membership id_commitment")?, membership);
+            let id = parse_32(&id, "membership id_commitment")?;
+            self.by_leaf.insert(membership.leaf_index(), id);
+            self.memberships.insert(id, membership);
         }
         for (index, leaf) in &state.leaves {
             let index: usize = index.parse().context("leaf index")?;
@@ -472,6 +477,7 @@ impl Mirror {
     }
 
     /// The program's `next_index`: successful registrations so far, the next leaf index.
+    #[cfg(test)]
     pub fn next_index(&self) -> u64 {
         self.config.as_ref().map_or(0, |c| c.next_index)
     }
@@ -597,6 +603,20 @@ impl Mirror {
                         self.inconsistent(block_id, tx_hash, "a second Initialize of the registry");
                         continue;
                     }
+                    // What the program asserts: a block LEZ accepts never carries another.
+                    if *max_total_rate_limit == 0
+                        || *active_duration_for_new_memberships_sec == 0
+                        || *min_rate_limit == 0
+                        || min_rate_limit > max_rate_limit
+                    {
+                        self.inconsistent(
+                            block_id,
+                            tx_hash,
+                            "Initialize with parameters the program refuses (a zero total, active \
+                             duration or minimum rate, or a minimum rate above the maximum)",
+                        );
+                        continue;
+                    }
                     // `Initialize` reaches the owner's own account: the tree id is the owner's
                     // under the label, as the program computes it.
                     self.config = Some(ConfigState {
@@ -650,6 +670,37 @@ impl Mirror {
                         self.inconsistent(block_id, tx_hash, "Register with the tree full");
                         continue;
                     }
+                    // The program's own bounds, which a `Register` LEZ accepted always meets:
+                    // a block LEZ skips may state anything, the mirror takes no more than the
+                    // program would.
+                    if *id_commitment == [0; 32] {
+                        self.inconsistent(block_id, tx_hash, "Register of the zero id_commitment");
+                        continue;
+                    }
+                    if !config.accepts_rate(*rate_limit) {
+                        self.inconsistent(
+                            block_id,
+                            tx_hash,
+                            &format!(
+                                "Register with rate limit {rate_limit}, outside the registry's \
+                                 {}..={}",
+                                config.min_rate_limit, config.max_rate_limit
+                            ),
+                        );
+                        continue;
+                    }
+                    if !config.can_register(*rate_limit) {
+                        self.inconsistent(
+                            block_id,
+                            tx_hash,
+                            &format!(
+                                "Register of {rate_limit} units over the registry's total ({} of \
+                                 {} taken)",
+                                config.current_total_rate_limit, config.max_total_rate_limit
+                            ),
+                        );
+                        continue;
+                    }
                     let leaf = match rate_commitment(id_commitment, *rate_limit) {
                         Ok(leaf) => leaf,
                         Err(e) => {
@@ -679,6 +730,10 @@ impl Mirror {
                     self.tree
                         .set(leaf_index as usize, leaf)
                         .with_context(|| format!("set leaf {leaf_index}"))?;
+                    if let Some(over) = self.memberships.get(id_commitment) {
+                        self.by_leaf.remove(&over.leaf_index());
+                    }
+                    self.by_leaf.insert(leaf_index, *id_commitment);
                     self.memberships.insert(
                         *id_commitment,
                         Membership {
@@ -909,10 +964,8 @@ impl Mirror {
 
     /// The membership at a leaf index, live or not: `(id_commitment, membership)`.
     pub fn membership_at(&self, leaf_index: u64) -> Option<([u8; 32], &Membership)> {
-        self.memberships
-            .iter()
-            .find(|(_, m)| m.leaf_index() == leaf_index)
-            .map(|(id, m)| (*id, m))
+        let id = self.by_leaf.get(&leaf_index)?;
+        self.memberships.get(id).map(|m| (*id, m))
     }
 }
 
@@ -1166,9 +1219,29 @@ pub enum Finalized {
     },
     /// The final tier already holds it.
     AlreadyApplied,
-    /// Blocks are missing before it (`expected..block_id`): the LEZ channel checkpoint ran
-    /// ahead of the final tier.
-    Gap { expected: u64 },
+    /// It does not extend the final tier, so the tier stays where it is: LEZ's own nodes fold
+    /// the channel the same way, applying a block that extends their tip and skipping the
+    /// rest (a faulty sequencer of the LEZ committee is a tolerated fault there).
+    Skipped(SkipReason),
+}
+
+/// Why a finalized LEZ block does not extend the final tier.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum SkipReason {
+    /// Blocks are missing before it.
+    #[error("it skips LEZ blocks {expected}..{}", .got - 1)]
+    Gap { expected: u64, got: u64 },
+    /// Its parent is not the final block.
+    #[error("it chains on {}, not on the final block {}", short(.got_prev), short(.expected_prev))]
+    OtherParent {
+        expected_prev: [u8; 32],
+        got_prev: [u8; 32],
+    },
+    /// The final tier applied another block at its id (the one hash the tier keeps is the
+    /// final block's): one of the two is a block LEZ skipped, and this tier cannot tell
+    /// which, since it executes nothing.
+    #[error("the final tier applied another block of that id, {}", short(.applied))]
+    OtherBlockApplied { applied: [u8; 32] },
 }
 
 /// The LEZ chain as the zone keeps it: a final tier (the LEZ blocks whose inscription Bedrock
@@ -1182,6 +1255,9 @@ pub struct LezChain {
     /// The final tier replayed over the view: a copy of the final mirror, taken on start and on
     /// every `Conflict`, the view applied over it.
     head: Registry,
+    /// The Bedrock slot through which the finalized LEZ channel has been read: every LEZ block
+    /// inscribed up to it is in the final tier (or was skipped). 0 while unknown.
+    final_read_to_slot: u64,
 }
 
 impl LezChain {
@@ -1191,7 +1267,18 @@ impl LezChain {
             final_registry,
             view: vec![],
             head,
+            final_read_to_slot: 0,
         }
+    }
+
+    /// The finalized LEZ channel was read through Bedrock slot `slot` (the Zone SDK's LIB slot
+    /// on the LEZ channel, once the finalized blocks it reported are applied).
+    pub fn read_through(&mut self, slot: u64) {
+        self.final_read_to_slot = self.final_read_to_slot.max(slot);
+    }
+
+    pub fn final_read_to_slot(&self) -> u64 {
+        self.final_read_to_slot
     }
 
     pub fn final_registry(&self) -> &Registry {
@@ -1271,18 +1358,34 @@ impl LezChain {
     /// the view.
     pub fn apply_finalized(&mut self, block: &Block) -> Result<Finalized> {
         if block.block_id() <= self.final_registry.lez_block_id {
-            return Ok(Finalized::AlreadyApplied);
+            return Ok(
+                match self
+                    .final_registry
+                    .last_block_hash()
+                    .filter(|_| block.block_id() == self.final_registry.lez_block_id)
+                {
+                    Some(applied) if applied != block.hash() => {
+                        Finalized::Skipped(SkipReason::OtherBlockApplied { applied })
+                    }
+                    _ => Finalized::AlreadyApplied,
+                },
+            );
         }
         match self.final_registry.check_chain(std::slice::from_ref(block)) {
             Ok(()) => {}
-            Err(BlockIngestError::UnexpectedBlockId { expected, .. }) => {
-                return Ok(Finalized::Gap { expected });
+            Err(BlockIngestError::UnexpectedBlockId { expected, got }) => {
+                return Ok(Finalized::Skipped(SkipReason::Gap { expected, got }));
             }
-            Err(e @ BlockIngestError::BrokenChainLink { .. }) => bail!(
-                "finalized LEZ block {} does not chain on the final tier ({e}): the final tier \
-                 holds a history Bedrock did not finalize; start once with REBUILD_TREE=true",
-                block.block_id()
-            ),
+            Err(BlockIngestError::BrokenChainLink {
+                expected_prev,
+                got_prev,
+                ..
+            }) => {
+                return Ok(Finalized::Skipped(SkipReason::OtherParent {
+                    expected_prev,
+                    got_prev,
+                }));
+            }
         }
         let changes = self.final_registry.apply_block(block)?;
         let (new_to_head, view_dropped) = match self.view.first() {
@@ -1884,11 +1987,16 @@ mod test {
             chain.apply_finalized(&b2).unwrap(),
             Finalized::AlreadyApplied
         ));
-        // A gap: block 5 before block 3 and 4 are final.
+        // A gap: block 5 before block 3 and 4 are final. Skipped, as LEZ skips it; the tier
+        // stays, and block 3 still applies afterwards.
         assert!(matches!(
             chain.apply_finalized(&chained(5, 4, 5, vec![])).unwrap(),
-            Finalized::Gap { expected: 3 }
+            Finalized::Skipped(SkipReason::Gap {
+                expected: 3,
+                got: 5
+            })
         ));
+        assert_eq!(chain.final_registry().lez_block_id, 2);
     }
 
     #[test]
@@ -1932,8 +2040,23 @@ mod test {
         assert!(chain.view().is_empty());
         assert_eq!(chain.head().lez_block_id, 3);
         assert_eq!(chain.head().only().root(), root_2);
-        // A finalized block that does not chain on the final tier is fatal.
-        assert!(chain.apply_finalized(&chained(4, 5, 6, vec![])).is_err());
+        // A finalized block on another parent is skipped, never fatal: the tier stays.
+        assert!(matches!(
+            chain.apply_finalized(&chained(4, 5, 6, vec![])).unwrap(),
+            Finalized::Skipped(SkipReason::OtherParent { .. })
+        ));
+        assert_eq!(chain.final_registry().lez_block_id, 3);
+        // Another block at the final block's id: said, not taken for the one applied. The
+        // same block again is known.
+        let applied = chain.final_registry().last_block_hash().unwrap();
+        assert!(matches!(
+            chain.apply_finalized(&chained(3, 2, 5, vec![])).unwrap(),
+            Finalized::Skipped(SkipReason::OtherBlockApplied { applied: held }) if held == applied
+        ));
+        assert!(matches!(
+            chain.apply_finalized(&finalized_3).unwrap(),
+            Finalized::AlreadyApplied
+        ));
     }
 
     /// The outcome says when the view was dropped by finality, so the owner can drop what it
@@ -2643,5 +2766,153 @@ mod test {
         assert!(
             RegistryId::parse_set(&["eip155:testnet:".to_string() + &"01".repeat(32)]).is_err()
         );
+    }
+
+    /// The mirror takes no more than the program would: a `Register` outside the registry's
+    /// rate bounds, over its total, or of the zero commitment, and an `Initialize` the program
+    /// asserts against, are inconsistencies. A block LEZ accepted never carries one; a block
+    /// LEZ skips (which the zone cannot tell apart) may state anything.
+    #[test]
+    fn test_the_mirror_applies_the_programs_bounds() {
+        let rated = |n: u8, rate_limit: u64| -> RegistryMessage {
+            Message::Register {
+                tree_id: tree_id(),
+                id_commitment: id(n),
+                rate_limit,
+                payer: PAYER,
+                now_ms: 2_000,
+            }
+            .into()
+        };
+        // The tests' registry takes rates 1..=1000 under a total of 1_000_000.
+        let mut registry = registry();
+        let root = registry.root();
+        let refused = vec![rated(1, 0), rated(2, 1_001), rated(0, 100)];
+        assert!(
+            registry
+                .apply_block(&block(2, 2_000, refused))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(registry.counts.inconsistencies, 3);
+        assert_eq!((registry.root(), registry.next_index()), (root, 0));
+        // The bounds themselves are taken.
+        let taken = vec![rated(1, 1), rated(2, 1_000)];
+        assert_eq!(
+            registry.apply_block(&block(3, 2_000, taken)).unwrap().len(),
+            2
+        );
+        assert_eq!(registry.config().unwrap().current_total_rate_limit, 1_001);
+        // The total: 100 more units do not fit under it, 99 do.
+        registry.config.as_mut().unwrap().current_total_rate_limit = 1_000_000 - 99;
+        assert!(
+            registry
+                .apply_block(&block(4, 2_000, vec![rated(3, 100)]))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(registry.counts.inconsistencies, 4);
+        assert_eq!(
+            registry
+                .apply_block(&block(5, 2_000, vec![rated(3, 99)]))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            registry.config().unwrap().current_total_rate_limit,
+            1_000_000
+        );
+
+        // An `Initialize` the program asserts against leaves the registry without a config.
+        let with = |change: fn(&mut Message)| -> RegistryMessage {
+            let mut message = initialize();
+            change(&mut message);
+            message.into()
+        };
+        let refused: Vec<RegistryMessage> = vec![
+            with(|m| {
+                if let Message::Initialize { min_rate_limit, .. } = m {
+                    *min_rate_limit = 0;
+                }
+            }),
+            with(|m| {
+                if let Message::Initialize { max_rate_limit, .. } = m {
+                    *max_rate_limit = 0;
+                }
+            }),
+            with(|m| {
+                if let Message::Initialize {
+                    max_total_rate_limit,
+                    ..
+                } = m
+                {
+                    *max_total_rate_limit = 0;
+                }
+            }),
+            with(|m| {
+                if let Message::Initialize {
+                    active_duration_for_new_memberships_sec,
+                    ..
+                } = m
+                {
+                    *active_duration_for_new_memberships_sec = 0;
+                }
+            }),
+        ];
+        let mut fresh = Mirror::new(config_account());
+        fresh.apply_block(&block(1, 1_000, refused)).unwrap();
+        assert_eq!(fresh.counts.inconsistencies, 4);
+        assert!(fresh.config().is_none());
+        fresh
+            .apply_block(&block(2, 1_000, vec![initialize().into()]))
+            .unwrap();
+        assert!(fresh.config().is_some());
+    }
+
+    /// The membership at a leaf index is found by the index (not by a scan): a commitment
+    /// registered again after its end holds its newest membership only, at the new leaf.
+    #[test]
+    fn test_the_membership_at_a_leaf_follows_a_registration_after_an_end() {
+        let keys =
+            IdentityKeys::generate::<PoseidonHash, rand::rngs::ThreadRng>(&mut rand::thread_rng());
+        let id_commitment = fr_to_bytes_le(&keys.id_commitment());
+        let slash: RegistryMessage = Message::Slash {
+            tree_id: tree_id(),
+            id_commitment,
+            identity_secret: fr_to_bytes_le(&keys.identity_secret()),
+        }
+        .into();
+        let mut registry = registry();
+        registry
+            .apply_block(&block(
+                2,
+                2_000,
+                vec![registered(1), register_of(id_commitment)],
+            ))
+            .unwrap();
+        assert_eq!(registry.membership_at(0).map(|(id, _)| id), Some(id(1)));
+        assert_eq!(
+            registry.membership_at(1).map(|(id, _)| id),
+            Some(id_commitment)
+        );
+        assert!(registry.membership_at(2).is_none());
+        registry
+            .apply_block(&block(3, 2_000, vec![slash, register_of(id_commitment)]))
+            .unwrap();
+        // The slashed membership's record is the new one's now: leaf 1 names nobody.
+        assert!(registry.membership_at(1).is_none());
+        let (found, membership) = registry.membership_at(2).unwrap();
+        assert_eq!((found, membership.leaf_index()), (id_commitment, 2));
+        assert!(!membership.is_ended());
+        // The same after a reopen from the stored state.
+        let mut reopened = Mirror::new(config_account());
+        reopened.restore(registry.state()).unwrap();
+        assert!(reopened.membership_at(1).is_none());
+        assert_eq!(
+            reopened.membership_at(2).map(|(id, _)| id),
+            Some(id_commitment)
+        );
+        assert_eq!(reopened.membership_at(0).map(|(id, _)| id), Some(id(1)));
     }
 }

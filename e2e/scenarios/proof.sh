@@ -48,8 +48,10 @@ root_wait_published '.root == $r' --arg r "$root" > /dev/null \
     || die "the zone's /roots does not list root $root; the proof would be refused"
 
 say "proving membership of leaf $leaf_index (rate limit $rate_limit)"
-RLN_IDENTITY_SECRET="$identity_secret" RLN_ID_COMMITMENT="$id_commitment" \
-    "$generate_proof" --user-message-limit "$rate_limit" --signal "$signal" --out "$proof_file" >&2 \
+# The secret goes in on stdin: a command-line argument is readable by every local user.
+printf '%s\n' "$identity_secret" | RLN_ID_COMMITMENT="$id_commitment" \
+    "$generate_proof" --identity-secret - --user-message-limit "$rate_limit" --signal "$signal" \
+    --out "$proof_file" >&2 \
     || die "generate_proof failed"
 
 say "fetching the zone's roots and verifying"
@@ -71,4 +73,25 @@ case "$rc" in
     *) die "verify_proof failed on the tampered proof with exit $rc (an error, not a refusal)" ;;
 esac
 
-echo "LEAF_INDEX=$leaf_index ID_COMMITMENT=$id_commitment PROOF_FILE=$proof_file VERIFIED=true TAMPERED_REFUSED=true"
+# must_refuse <what> <roots JSON>: the valid proof against another window is refused (exit 1).
+must_refuse() {
+    local rc
+    set +e
+    ZONE_ROOTS="$2" "$verify_proof" --proof "$proof_file" >&2
+    rc=$?
+    set -e
+    case "$rc" in
+        0) die "verify_proof accepted the proof against $1" ;;
+        1) ;;
+        *) die "verify_proof failed against $1 with exit $rc (an error, not a refusal)" ;;
+    esac
+}
+# Zerokit checks no root when it is given none: a window with no root that counts (a node with
+# no applied batch yet, --finalized-only before a batch is final) must refuse, not skip the check.
+say "verifying against a window with no root must be refused"
+must_refuse "a window with no root" "$(printf '%s' "$ZONE_ROOTS" | jq -c '.roots = []')"
+say "verifying against a window of other roots must be refused"
+must_refuse "a window of other roots" \
+    "$(printf '%s' "$ZONE_ROOTS" | jq -c '.roots |= map(.root = "01" + ("00" * 31))')"
+
+echo "LEAF_INDEX=$leaf_index ID_COMMITMENT=$id_commitment PROOF_FILE=$proof_file VERIFIED=true TAMPERED_REFUSED=true EMPTY_WINDOW_REFUSED=true OTHER_ROOTS_REFUSED=true"

@@ -71,6 +71,18 @@ zone_start() {
         . "$ZONE_ENV"
         set +a
         export MODE="$(zone_role_mode "$role")" DATA_DIR="$(zone_role_data "$role")" HTTP_ADDR="$(zone_role_http "$role")"
+        # An indexer is given the sequencer's channel key, read from the sequencer's API (waited
+        # for while the sequencer is starting): it refuses a channel another key holds.
+        if [ "$role" = indexer ]; then
+            key=""
+            for _ in $(seq 1 30); do
+                key=$(curl -sS -m 5 "http://$(zone_role_http sequencer)/" 2>/dev/null \
+                    | jq -r '.sequencer_key // empty' 2>/dev/null || true)
+                [ -z "$key" ] && [ -n "$(zone_role_pid sequencer)" ] || break
+                sleep 1
+            done
+            [ -z "$key" ] || export ZONE_SEQUENCER_KEY="$key"
+        fi
         export RUST_LOG="${ZONE_RUST_LOG:-info}"
         for kv in "$@"; do export "${kv?}"; done
         nohup "$ZONE_BIN" >> "$log" 2>&1 < /dev/null &
@@ -154,9 +166,9 @@ lez_seq_start() { bash "$E2E_DIR/local/stack.sh" lez; }
 # lez_wait_moving [seconds] [block]: the Zone sequencer's adopted LEZ block moves past the one
 # given (or past the current one), so LEZ inscribes again and the zone reads it.
 lez_wait_moving() {
-    local limit="${1:-300}" from="${2:-$(zone_field sequencer .lez.adopted_block_id)}" i now
+    local limit="${1:-300}" from="${2:-$(zone_field sequencer .head.lez_block_id)}" i now
     for i in $(seq 1 "$limit"); do
-        now=$(zone_field sequencer .lez.adopted_block_id 2>/dev/null || echo "")
+        now=$(zone_field sequencer .head.lez_block_id 2>/dev/null || echo "")
         if [ -n "$now" ] && [ "$now" != null ] && [ "$now" -gt "${from:-0}" ]; then
             say "zone: the adopted LEZ block moves again ($from -> $now)"
             return 0
@@ -194,8 +206,7 @@ bedrock_wait_moving() {
 # first, out of /roots/50: the same on every reader once they have read the same chain.
 roots_signature() {
     zone_at "$1" /roots/50 | jq -r '
-        [.roots[] | . as $r | .batches[] | select(.superseded == false)
-         | "\($r.root) \(.to_lez_block_id)"] | sort | .[]'
+        [.roots[] | . as $r | .batches[] | "\($r.root) \(.to_lez_block_id)"] | sort | .[]'
 }
 # zone_wait_agree [seconds]: the indexer reaches the sequencer's batch count and newest
 # published root, carries the same roots, decided nothing wrong (`stall` null) and excludes as
@@ -205,8 +216,8 @@ roots_signature() {
 zone_wait_agree() {
     local limit="${1:-300}" i seq idx stall stalled="" seq_x idx_x
     for i in $(seq 1 "$limit"); do
-        seq=$(zone_at sequencer / | jq -c '{batch_count, root: .newest_published.root}')
-        idx=$(zone_at indexer / | jq -c '{batch_count, root: .newest_published.root}')
+        seq=$(zone_at sequencer / | jq -c '{batch_count, root: .registries[0].newest_published.root}')
+        idx=$(zone_at indexer / | jq -c '{batch_count, root: .registries[0].newest_published.root}')
         stall=$(zone_field indexer .stall)
         # A stall may be on its way out (a wrong batch parked, its correction applied a tick
         # later; a rebuilt tree deciding the parked batches again): wait, say so once.

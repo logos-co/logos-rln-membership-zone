@@ -48,7 +48,8 @@ with the chain. See `testnet/README.md` for the box preparation and the commands
   `generate_proof` (the zone bin) takes the identity secret `register_member` printed and the
   zone's depth-20 path and makes a zerokit proof against the zone's root; `verify_proof` accepts
   it against the roots of `/roots/5` (every root a batch carries) and refuses the same proof
-  over another signal.
+  over another signal, against a window with no root and against a window of other roots (a
+  verifier that hands Zerokit an empty root list gets no root check at all).
 - `testnet/parity.sh`: the zone's tree depth (20), capacity (2^20), `next_index`, `ConfigState`
   counters and immutable fields equal the on-chain `ConfigState`, read with `getAccountView` on
   the public LEZ RPC (the zone itself never calls it). The local target runs it too, against its

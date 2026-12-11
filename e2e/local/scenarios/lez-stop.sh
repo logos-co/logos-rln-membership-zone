@@ -32,23 +32,21 @@ mark=$(log_mark "$(zone_role_log sequencer)")
 lez_seq_stop
 # The blocks LEZ inscribed before the stop still land on Bedrock for a few slots.
 sleep 20
-seen=$(zone_field sequencer .lez.adopted_block_id)
 head=$(zone_field sequencer .head.lez_block_id)
-say "zone: LEZ down, adopted LEZ block $seen, head at LEZ block $head; watching for $STOP_SEC s"
+say "zone: LEZ down, head at LEZ block $head; watching for $STOP_SEC s"
 sleep "$STOP_SEC"
 [ "$(zone_field sequencer .mode)" = sequencer ] || die "the Zone sequencer does not answer with LEZ down"
 [ "$(zone_field indexer .mode)" = indexer ] || die "the Zone indexer does not answer with LEZ down"
-[ "$(zone_field sequencer .lez.adopted_block_id)" = "$seen" ] || die "the zone's adopted LEZ block moved while LEZ was down"
 [ "$(zone_field sequencer .head.lez_block_id)" = "$head" ] || die "the zone's head moved while LEZ was down"
 if zone_log_has sequencer "$mark" 'ERROR|panicked'; then
     die "the zone logged an error with LEZ down: $(log_since "$(zone_role_log sequencer)" "$mark" | grep -E -m1 'ERROR|panicked')"
 fi
-say "zone: up, adopted LEZ block stays at $seen, head at $head, no error logged"
+say "zone: up, head stays at LEZ block $head, no error logged"
 
 lez_seq_start
-lez_wait_moving 300 "$seen"
+lez_wait_moving 300 "$head"
 
 read -r leaf_index id_commitment <<< "$(register_submit)"
 membership_wait_batched "$id_commitment" 600 > /dev/null
 zone_wait_agree 300
-echo "LEZ_STOP stopped_at=$seen leaf=$leaf_index registered_after_restart=true"
+echo "LEZ_STOP stopped_at=$head leaf=$leaf_index registered_after_restart=true"

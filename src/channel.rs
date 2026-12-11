@@ -19,7 +19,10 @@
 //! statement too, and supersedes every applied batch whose span it re-covers: their roots are
 //! not valid any more. Its size is the changes since the first wrong batch, not the whole tree.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    sync::{Arc, OnceLock},
+};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -116,6 +119,19 @@ pub enum BatchIngestError {
     },
     #[error("LEZ not read up to block {to} yet")]
     LezNotRead { to: u64 },
+    /// The batch ends at LEZ block `to`, while the finalized LEZ channel, read through slot
+    /// `lez_read_to_slot` (well past the Bedrock slot the batch is final in, which its entry
+    /// states), holds no block past `lez_block_id`: the batch covers LEZ blocks that were not
+    /// inscribed when it was. Not a wait: nothing LEZ inscribes later makes it true.
+    #[error(
+        "The batch ends at LEZ block {to}, ahead of LEZ: the LEZ channel read through slot \
+         {lez_read_to_slot} ends at block {lez_block_id}"
+    )]
+    AheadOfLez {
+        to: u64,
+        lez_block_id: u64,
+        lez_read_to_slot: u64,
+    },
 }
 
 impl BatchIngestError {
@@ -124,6 +140,13 @@ impl BatchIngestError {
         matches!(self, Self::LezNotRead { .. })
     }
 }
+
+/// How far past a finalized batch's Bedrock slot the finalized LEZ channel must have been read
+/// before a batch it still does not reach is ahead of LEZ, in slots. An honest batch covers
+/// LEZ blocks adopted before it was published, so they are inscribed before it; after a
+/// Bedrock reorg both go back to the mempool and may land in the other order, a few blocks
+/// apart. Half an hour of slots is far more than that and far less than Bedrock finality.
+pub const LEZ_AHEAD_MARGIN_SLOTS: u64 = 1_800;
 
 /// Outcome of feeding a batch to a statement.
 #[derive(Debug, PartialEq)]
@@ -148,6 +171,7 @@ pub struct StallReason {
     pub error: BatchIngestError,
     /// Later finalized batches that could not apply since (parked after it, the statement
     /// being frozen).
+    #[serde(rename = "parked_after_count")]
     pub orphans_since: u64,
 }
 
@@ -157,6 +181,14 @@ pub trait Derivation {
     /// The root of every registry's tree at `to_lez_block_id`, by `tree_id` (a registry whose
     /// `Initialize` was not read yet has no tree); `None` while LEZ is not read that far.
     fn derived_roots_at(&self, to_lez_block_id: u64) -> Option<BTreeMap<[u8; 32], [u8; 32]>>;
+
+    /// The newest LEZ block the derivation holds and the Bedrock slot through which it has
+    /// read the finalized LEZ channel (every LEZ block inscribed up to that slot is held).
+    /// `None` when the derivation does not follow finality (the sequencer's own head, a test):
+    /// then a batch past it only waits.
+    fn lez_read_to(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// Whether `batch` corrects a channel whose statement is `statement`: it starts inside the
@@ -171,15 +203,20 @@ pub fn is_correction(statement: Option<&Statement>, batch: &Batch) -> bool {
 /// correction (`None` when no applied batch ends there: the correction does not chain). A
 /// batch may not end before it starts or before the statement. Its entries are in increasing
 /// `tree_id` then `tree_number`, one per tree at most; every entry replays to its own root; the
-/// derivation must hold the same root for every tree either side knows.
+/// derivation must hold the same root for every tree either side knows. `final_at` is the
+/// Bedrock slot the batch is final in, `None` for a batch that is not final yet: a final batch
+/// the derivation does not reach although it has read the LEZ channel well past that slot is
+/// ahead of LEZ, not early.
 fn apply_batch(
     first_lez_block_id: u64,
     statement: Option<&Statement>,
     batch: &Batch,
     base: Option<&ReplayTree>,
     derivation: Option<&dyn Derivation>,
+    final_at: Option<u64>,
 ) -> Result<ReplayTree, BatchIngestError> {
-    let expected = statement.map_or(first_lez_block_id, |s| s.to_lez_block_id + 1);
+    // Block ids come from the channel: a statement at `u64::MAX` has no next block.
+    let expected = statement.map_or(first_lez_block_id, |s| s.to_lez_block_id.saturating_add(1));
     let (from, to) = (batch.from_lez_block_id, batch.to_lez_block_id);
     let correction = is_correction(statement, batch);
     // A gap, a correction after no batch the channel stands by, a span that ends before it
@@ -190,7 +227,7 @@ fn apply_batch(
             got: from,
         });
     };
-    if to < from || to + 1 < expected {
+    if to < from || to.checked_add(1).is_none_or(|next| next < expected) {
         return Err(BatchIngestError::UnexpectedBlockId {
             expected,
             got: from,
@@ -239,8 +276,19 @@ fn apply_batch(
     }
     if let Some(derivation) = derivation {
         let Some(derived) = derivation.derived_roots_at(batch.to_lez_block_id) else {
-            return Err(BatchIngestError::LezNotRead {
-                to: batch.to_lez_block_id,
+            return Err(match (final_at, derivation.lez_read_to()) {
+                (Some(l1_slot), Some((lez_block_id, lez_read_to_slot)))
+                    if lez_read_to_slot >= l1_slot.saturating_add(LEZ_AHEAD_MARGIN_SLOTS) =>
+                {
+                    BatchIngestError::AheadOfLez {
+                        to: batch.to_lez_block_id,
+                        lez_block_id,
+                        lez_read_to_slot,
+                    }
+                }
+                _ => BatchIngestError::LezNotRead {
+                    to: batch.to_lez_block_id,
+                },
             });
         };
         // Every tree the channel has named must be one the derivation mirrors, at the same
@@ -272,10 +320,13 @@ struct OneTree {
 /// The trees the batches replay to, one per registry a batch has named, by `tree_id`: in
 /// memory, replayed from the final tier on start. A registry's tree at the newest applied batch
 /// is the one a Module proves against (its root is a valid root). A registry no batch named yet
-/// has the empty tree.
+/// has the empty tree. A copy shares every tree with the original until one of the two changes
+/// it: the channel keeps one `ReplayTree` per entry it has not finalized, and a batch changes
+/// the trees it names only (a heartbeat none), so an entry costs the trees it changed, not a
+/// megabyte per registry.
 #[derive(Clone)]
 pub struct ReplayTree {
-    trees: BTreeMap<[u8; 32], OneTree>,
+    trees: BTreeMap<[u8; 32], Arc<OneTree>>,
 }
 
 impl ReplayTree {
@@ -304,10 +355,17 @@ impl ReplayTree {
     /// Apply an entry's changes to the tree of `tree_id`: an insert sets the leaf, a removal
     /// empties it.
     pub fn apply(&mut self, tree_id: &[u8; 32], changes: &[Change]) -> Result<()> {
-        let one = self.trees.entry(*tree_id).or_insert_with(|| OneTree {
-            tree: empty_tree(),
-            leaves: BTreeMap::new(),
+        let shared = self.trees.entry(*tree_id).or_insert_with(|| {
+            Arc::new(OneTree {
+                tree: empty_tree(),
+                leaves: BTreeMap::new(),
+            })
         });
+        if changes.is_empty() {
+            // Named and left alone: the tree stays shared with the copies of it.
+            return Ok(());
+        }
+        let one = Arc::make_mut(shared);
         for change in changes {
             match &change.kind {
                 Some(Kind::Insert(insert)) => {
@@ -414,12 +472,26 @@ pub struct FinalEntry {
     pub batch: Option<String>,
     /// The final tier's outcome: `None` applied, `Some` the error it parked on.
     pub error: Option<BatchIngestError>,
+    /// The batch decoded, once: the final tier is read at every request and never pruned, so
+    /// decoding hex and protobuf again each time would cost the whole history per request.
+    #[serde(skip)]
+    decoded: OnceLock<Option<Batch>>,
 }
 
 impl FinalEntry {
+    /// The entry's batch, decoded on first use; `None` for an entry that carried none (or
+    /// bytes that are no batch).
+    pub fn batch_ref(&self) -> Option<&Batch> {
+        self.decoded
+            .get_or_init(|| {
+                let hex = self.batch.as_ref()?;
+                Batch::decode(hex::decode(hex).ok()?.as_slice()).ok()
+            })
+            .as_ref()
+    }
+
     pub fn batch(&self) -> Option<Batch> {
-        let hex = self.batch.as_ref()?;
-        Batch::decode(hex::decode(hex).ok()?.as_slice()).ok()
+        self.batch_ref().cloned()
     }
 
     /// Whether the derivation has still to decide it (LEZ not read that far yet).
@@ -500,6 +572,7 @@ impl ZoneChain {
                             chain.final_statement.as_ref(),
                             &batch,
                             base.as_ref(),
+                            None,
                             None,
                         )
                         .map_err(|e| anyhow!("final batch msg {}: {e}", short(&entry.msg)))?;
@@ -602,20 +675,25 @@ impl ZoneChain {
             .final_entries
             .iter()
             .filter(|f| f.error.is_none())
-            .filter_map(|f| Some((f.msg, f.batch()?)));
+            .filter_map(|f| Some((f.msg, f.batch_ref()?)));
         let view_batches = self
             .view_outcomes()
             .filter(|(_, outcome)| outcome.is_ok())
-            .filter_map(|(e, _)| Some((e.msg.into(), e.batch.clone()?)));
-        let mut applied: Vec<([u8; 32], Batch)> = vec![];
+            .filter_map(|(e, _)| Some((e.msg.into(), e.batch.as_ref()?)));
+        // The batches the channel stands by so far, `(msg, to_lez_block_id)` in lineage order.
+        // An applied batch ends at or after its start, so the ones standing end at increasing
+        // blocks: the ones a batch re-covers are the newest, and one pass finds them all.
+        let mut standing: Vec<([u8; 32], u64)> = vec![];
         let mut superseded = HashSet::new();
         for (msg, batch) in final_batches.chain(view_batches) {
-            for (held, earlier) in &applied {
-                if earlier.to_lez_block_id >= batch.from_lez_block_id {
-                    superseded.insert(*held);
-                }
+            while let Some((held, _)) = standing
+                .last()
+                .filter(|(_, to)| *to >= batch.from_lez_block_id)
+            {
+                superseded.insert(*held);
+                standing.pop();
             }
-            applied.push((msg, batch));
+            standing.push((msg, batch.to_lez_block_id));
         }
         superseded
     }
@@ -669,7 +747,7 @@ impl ZoneChain {
             effective.pop();
         }
         let (held, last) = effective.last()?;
-        if last.to_lez_block_id + 1 != from {
+        if last.to_lez_block_id.checked_add(1) != Some(from) {
             return None;
         }
         match held {
@@ -878,6 +956,7 @@ impl ZoneChain {
             batch,
             base.as_ref(),
             derivation,
+            None,
         )
         .map(|_| ())
     }
@@ -951,6 +1030,7 @@ impl ZoneChain {
                 }
                 _ => None,
             },
+            decoded: OnceLock::from(entry.batch.clone()),
         });
         self.advance_final_msg(entry.msg, derivation);
         outcome
@@ -1005,6 +1085,7 @@ impl ZoneChain {
             batch,
             base.as_ref(),
             derivation,
+            Some(l1_slot),
         ) {
             Ok(state) => {
                 self.final_state = state;
@@ -1136,6 +1217,7 @@ impl ZoneChain {
                     batch,
                     base.as_ref(),
                     derivation,
+                    None,
                 )
                 .map(|next| (next, Statement::from(batch), batch.entries.clone()))
             }
@@ -2194,5 +2276,155 @@ mod test {
         // A final tier that holds an entry already started somewhere: nothing to say.
         chain.apply_finalized(entry(1, 0, None), 10, None);
         assert_eq!(chain.unread_history_before(&entry(9, 8, None)), None);
+    }
+
+    /// A derivation that follows finality: the oracle's tree, the LEZ block it holds and the
+    /// Bedrock slot through which it has read the finalized LEZ channel.
+    struct Following {
+        oracle: Oracle,
+        read_to_slot: u64,
+    }
+
+    impl Derivation for Following {
+        fn derived_roots_at(&self, to: u64) -> Option<BTreeMap<[u8; 32], [u8; 32]>> {
+            self.oracle.derived_roots_at(to)
+        }
+
+        fn lez_read_to(&self) -> Option<(u64, u64)> {
+            Some((self.oracle.read_to, self.read_to_slot))
+        }
+    }
+
+    /// A final batch that ends at a LEZ block LEZ has not reached waits while LEZ may still
+    /// get there: the LEZ channel read up to the batch's own Bedrock slot, and a margin past
+    /// it. Read well past that slot and still short, the batch covers blocks that were not
+    /// inscribed when it was: it is parked, the stall is recorded, and the batch after it is
+    /// decided as on any frozen tip. Without this one batch with a far `to_lez_block_id`
+    /// keeps every later one waiting for good, with no stall to show for it.
+    #[test]
+    fn test_a_final_batch_ahead_of_lez_is_parked_once_lez_is_read_past_its_slot() {
+        let empty = ReplayTree::empty();
+        let b1 = batch(1, 1, vec![Change::insert(0, leaf(1))], &empty);
+        let mut one = empty.clone();
+        one.apply_changes(&b1.changes()).unwrap();
+        let far = batch(2, u64::MAX - 1, vec![], &one);
+        let b2 = batch(2, 2, vec![Change::insert(1, leaf(2))], &one);
+        let mut lez = Following {
+            oracle: Oracle {
+                roots: vec![(1, stated(&b1)), (2, stated(&b2))],
+                read_to: 2,
+            },
+            read_to_slot: 20,
+        };
+        let mut chain = ZoneChain::new(1);
+        assert!(matches!(
+            chain.apply_finalized(entry(1, 0, Some(b1)), 10, Some(&lez)),
+            Some(AcceptOutcome::Applied(_))
+        ));
+        // Final in slot 20, LEZ read through slot 20: it may still be early.
+        assert_eq!(
+            chain.apply_finalized(entry(2, 1, Some(far)), 20, Some(&lez)),
+            Some(AcceptOutcome::RetryableFailure(
+                BatchIngestError::LezNotRead { to: u64::MAX - 1 }
+            ))
+        );
+        assert!(chain.stall().is_none());
+        // The batch after it waits behind it, whatever it says.
+        assert!(matches!(
+            chain.apply_finalized(entry(3, 2, Some(b2)), 30, Some(&lez)),
+            Some(AcceptOutcome::RetryableFailure(_))
+        ));
+        // One slot short of the margin: still waiting.
+        lez.read_to_slot = 20 + LEZ_AHEAD_MARGIN_SLOTS - 1;
+        assert_eq!(chain.retry_replays(Some(&lez)), 0);
+        assert!(chain.stall().is_none());
+        // Past it: parked as ahead of LEZ, the stall names it, and the next batch applies on
+        // the frozen tip, which ends the stall.
+        lez.read_to_slot = 20 + LEZ_AHEAD_MARGIN_SLOTS;
+        assert_eq!(chain.retry_replays(Some(&lez)), 1);
+        assert_eq!(
+            chain.final_entries()[1].error,
+            Some(BatchIngestError::AheadOfLez {
+                to: u64::MAX - 1,
+                lez_block_id: 2,
+                lez_read_to_slot: 20 + LEZ_AHEAD_MARGIN_SLOTS,
+            })
+        );
+        assert_eq!(chain.stall().unwrap().msg, [2; 32]);
+        assert_eq!(chain.parked(), 1);
+        assert_eq!(chain.retry_replays(Some(&lez)), 1);
+        assert!(chain.final_entries()[2].error.is_none());
+        assert!(chain.stall().is_none());
+        assert_eq!(chain.final_statement().unwrap().to_lez_block_id, 2);
+        assert_eq!(chain.parked(), 1);
+    }
+
+    /// Block ids come from the channel: a batch that ends at `u64::MAX` has no next block and
+    /// is parked, with no arithmetic overflow on the way (a debug build would panic on one,
+    /// under the state lock, at every start).
+    #[test]
+    fn test_a_batch_that_ends_at_the_last_block_id_is_parked_not_added_to() {
+        let empty = ReplayTree::empty();
+        let last = batch(1, u64::MAX, vec![], &empty);
+        let mut chain = ZoneChain::new(1);
+        assert!(matches!(
+            chain.apply_finalized(entry(1, 0, Some(last.clone())), 10, None),
+            Some(AcceptOutcome::Parked(
+                BatchIngestError::UnexpectedBlockId { .. }
+            ))
+        ));
+        assert!(chain.stall().is_some());
+        // The same in the view of a sequencer, which decides nothing: skipped, not applied.
+        let mut view = ZoneChain::new(1);
+        view.apply_extension(vec![entry(1, 0, Some(last))], None);
+        assert!(view.head_statement().is_none());
+        assert!(matches!(
+            view.view_outcomes().next().unwrap().1,
+            Err(BatchIngestError::UnexpectedBlockId { .. })
+        ));
+    }
+
+    /// A copy of the replayed trees shares every tree until one side changes it: the entry of
+    /// a batch costs the trees the batch changed, a heartbeat none.
+    #[test]
+    fn test_a_copy_shares_the_trees_it_leaves_alone() {
+        let (relay, mix) = ([1u8; 32], [2u8; 32]);
+        let mut base = ReplayTree::empty();
+        base.apply(&relay, &[Change::insert(0, leaf(1))]).unwrap();
+        base.apply(&mix, &[Change::insert(0, leaf(2))]).unwrap();
+        let (relay_root, mix_root) = (base.root_of(&relay), base.root_of(&mix));
+        let mut next = base.clone();
+        assert!(Arc::ptr_eq(&base.trees[&relay], &next.trees[&relay]));
+        next.apply(&relay, &[Change::insert(1, leaf(3))]).unwrap();
+        next.apply(&mix, &[]).unwrap();
+        // The changed tree is the copy's own; the original keeps its root.
+        assert!(!Arc::ptr_eq(&base.trees[&relay], &next.trees[&relay]));
+        assert_ne!(next.root_of(&relay), relay_root);
+        assert_eq!(base.root_of(&relay), relay_root);
+        // The tree named and left alone is still the one tree.
+        assert!(Arc::ptr_eq(&base.trees[&mix], &next.trees[&mix]));
+        assert_eq!(next.root_of(&mix), mix_root);
+    }
+
+    /// A batch ahead of LEZ is a decision, not a wait: it parks, and the final tier keeps the
+    /// cause under its own name, as `/` serves it and `final.jsonl` stores it.
+    #[test]
+    fn test_ahead_of_lez_parks_and_is_named_on_the_wire() {
+        let error = BatchIngestError::AheadOfLez {
+            to: 9,
+            lez_block_id: 2,
+            lez_read_to_slot: 2_000,
+        };
+        assert!(!error.is_retryable());
+        assert!(BatchIngestError::LezNotRead { to: 9 }.is_retryable());
+        let wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(wire["kind"], "ahead_of_lez");
+        // The Bedrock slot the batch is final in is its entry's, not the error's.
+        assert_eq!(wire["to"], 9);
+        assert!(wire.get("l1_slot").is_none());
+        assert_eq!(
+            serde_json::from_value::<BatchIngestError>(wire).unwrap(),
+            error
+        );
     }
 }

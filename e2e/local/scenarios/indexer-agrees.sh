@@ -33,4 +33,4 @@ if [ -n "${id_commitment:-}" ]; then
     [ "$seq" = "$idx" ] || die "leaf $leaf_index differs: sequencer $seq, indexer $idx"
     say "leaf $leaf_index: both answer $seq"
 fi
-echo "INDEXER_AGREES batch_count=$(zone_field indexer .batch_count) root=$(zone_field indexer .newest_published.root)"
+echo "INDEXER_AGREES batch_count=$(zone_field indexer .batch_count) root=$(zone_field indexer '.registries[0].newest_published.root')"

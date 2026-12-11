@@ -6,9 +6,13 @@
 //!
 //! ```bash
 //! ZONE_MERKLE_PROOF=$(curl -s localhost:3000/merkle_proof/<id_commitment>) \
-//! RLN_IDENTITY_SECRET=<64 hex> RLN_ID_COMMITMENT=<64 hex> \
-//!     cargo run --bin generate_proof -- --out proof.json
+//! RLN_ID_COMMITMENT=<64 hex> \
+//!     cargo run --bin generate_proof -- --identity-secret - --out proof.json < secret.txt
 //! ```
+//!
+//! The identity secret is read from the first line of stdin with `--identity-secret -`, which
+//! keeps it out of the process table (a command-line argument is readable by every local
+//! user); `RLN_IDENTITY_SECRET` is readable by the same user and root only.
 
 use std::{fs, path::PathBuf};
 
@@ -36,8 +40,8 @@ struct Args {
     #[arg(long, env = "ZONE_REGISTRY")]
     registry: Option<String>,
     /// The identity secret, 32 bytes little-endian in hex (`IDENTITY_SECRET_HASH` of
-    /// `register_member`).
-    #[arg(long, env = "RLN_IDENTITY_SECRET")]
+    /// `register_member`), or `-` to read it from the first line of stdin.
+    #[arg(long, env = "RLN_IDENTITY_SECRET", hide_env_values = true)]
     identity_secret: String,
     /// The identity commitment, 32 bytes little-endian in hex; must be `poseidon(secret)`.
     #[arg(long, env = "RLN_ID_COMMITMENT")]
@@ -123,7 +127,10 @@ fn fr_to_hex(fr: &Fr) -> String {
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    let mut identity_secret = fr_from_hex(&args.identity_secret, "identity secret")?;
+    let mut identity_secret = fr_from_hex(
+        &secret_argument(&args.identity_secret, std::io::stdin().lock())?,
+        "identity secret",
+    )?;
     let id_commitment = fr_from_hex(&args.id_commitment, "id_commitment")?;
     if Hasher::<PoseidonHash>::hash_single(identity_secret) != id_commitment {
         bail!("the identity secret does not hash to the id_commitment");
@@ -262,9 +269,34 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// The identity secret as given: the argument itself, or the first line of `input` for `-`.
+fn secret_argument(argument: &str, mut input: impl std::io::BufRead) -> Result<String> {
+    if argument != "-" {
+        return Ok(argument.to_owned());
+    }
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .context("--identity-secret -: stdin")?;
+    let line = line.trim();
+    if line.is_empty() {
+        bail!("--identity-secret -: stdin holds no secret");
+    }
+    Ok(line.to_owned())
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// The secret is the argument itself, or the first line of stdin for `-`, never empty.
+    #[test]
+    fn test_the_secret_comes_from_the_argument_or_stdin() {
+        assert_eq!(secret_argument("ab", "cd\n".as_bytes()).unwrap(), "ab");
+        assert_eq!(secret_argument("-", " cd \nef\n".as_bytes()).unwrap(), "cd");
+        assert!(secret_argument("-", "\n".as_bytes()).is_err());
+        assert!(secret_argument("-", "".as_bytes()).is_err());
+    }
 
     /// The zone's `/merkle_proof` answers as read here: a membership a batch carries, with its
     /// proof at the newest valid root, and one in the tree no batch carries yet (no proof).
