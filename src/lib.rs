@@ -4,7 +4,8 @@
 //! Both follow two channels on Bedrock through the Zone SDK and nothing else, each kept as a
 //! final tier plus a view: the LEZ channel (`lez.rs`), whose inscriptions are the LEZ blocks the
 //! registry is mirrored from (`registry.rs`), and the zone channel (`channel.rs`, fed by
-//! `publish.rs`), whose inscriptions are the batches (`batch.rs`). The sequencer publishes one
+//! `publish.rs`), whose inscriptions are the batches (`batch.rs`) it replays on trees that
+//! share their nodes (`tree.rs`). The sequencer publishes one
 //! batch per change or heartbeat over the LEZ blocks adopted on Bedrock; the indexer publishes
 //! nothing and decides every batch against the tree of the LEZ blocks finalized on Bedrock.
 //! Both serve the registry over HTTP (`http.rs`).
@@ -21,3 +22,4 @@ pub mod node;
 pub mod publish;
 pub mod registry;
 pub mod state;
+pub mod tree;

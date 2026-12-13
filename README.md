@@ -152,6 +152,7 @@ src/                              the node: sequencer and indexer (MODE), HTTP r
   src/registry.rs                 the registry as the zone mirrors it: ConfigState, memberships, the depth-20 tree, the derivation rules; the LEZ chain as two tiers (final + head)
   src/batch.rs                    batch wire format (protobuf)
   src/channel.rs                  the zone channel as a consumer keeps it: final tier, view, replay, corrections, supersession
+  src/tree.rs                     the tree the channel replays batches on: copies share their nodes, a changed leaf costs its path
   src/publish.rs                  the zone channel through the Zone SDK: start-up checks, extension, conflict, finality, the finality scan, the sequencer's tick, publish, the L1 watchdog
   src/state.rs                    one node's state: LEZ chain, zone channel, pending changes, own publishes, both Zone SDK checkpoints, the state files and their write order
   src/http.rs                     HTTP API: summary, roots, membership with its Merkle proof, memberships

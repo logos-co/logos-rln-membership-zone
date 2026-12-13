@@ -21,21 +21,21 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use borsh::{BorshDeserialize, BorshSerialize};
 use lb_core::mantle::ops::channel::MsgId;
 use prost::Message as _;
-use rln::prelude::{PoseidonHash, RLNMerkleProof};
+use rln::prelude::RLNMerkleProof;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
-use zerokit_utils::merkle_tree::{OptimalMerkleTree, ZerokitMerkleTree};
 
 use crate::{
     batch::{Batch, Change, FIRST_TREE_NUMBER, Kind, TreeEntry},
-    registry::{EMPTY_ROOT, empty_tree, fr_from_bytes_le, fr_to_bytes_le, proof_at, short},
+    registry::{EMPTY_ROOT, fr_from_bytes_le, fr_to_bytes_le, short},
+    tree::SharedTree,
 };
 
 /// One inscription on the channel's message lineage.
@@ -309,24 +309,15 @@ fn apply_batch(
     Ok(next)
 }
 
-/// One registry's tree as the batches replay it. The leaves set are kept by index, so a
-/// correction can state the difference between two trees.
-#[derive(Clone)]
-struct OneTree {
-    tree: OptimalMerkleTree<PoseidonHash>,
-    leaves: BTreeMap<u64, [u8; 32]>,
-}
-
 /// The trees the batches replay to, one per registry a batch has named, by `tree_id`: in
 /// memory, replayed from the final tier on start. A registry's tree at the newest applied batch
 /// is the one a Module proves against (its root is a valid root). A registry no batch named yet
-/// has the empty tree. A copy shares every tree with the original until one of the two changes
-/// it: the channel keeps one `ReplayTree` per entry it has not finalized, and a batch changes
-/// the trees it names only (a heartbeat none), so an entry costs the trees it changed, not a
-/// megabyte per registry.
+/// has the empty tree. A copy shares every node with the original (`SharedTree`): the channel
+/// keeps one `ReplayTree` per entry it has not finalized, and an entry costs the path of each
+/// leaf its batch changed (a heartbeat nothing), not a tree.
 #[derive(Clone)]
 pub struct ReplayTree {
-    trees: BTreeMap<[u8; 32], Arc<OneTree>>,
+    trees: BTreeMap<[u8; 32], SharedTree>,
 }
 
 impl ReplayTree {
@@ -341,31 +332,21 @@ impl ReplayTree {
     pub fn root_of(&self, tree_id: &[u8; 32]) -> [u8; 32] {
         self.trees
             .get(tree_id)
-            .map_or(*EMPTY_ROOT, |one| fr_to_bytes_le(&one.tree.root()))
+            .map_or(*EMPTY_ROOT, |tree| fr_to_bytes_le(&tree.root()))
     }
 
     /// The root of every tree a batch has named, by `tree_id`.
     pub fn roots(&self) -> BTreeMap<[u8; 32], [u8; 32]> {
         self.trees
             .iter()
-            .map(|(tree_id, one)| (*tree_id, fr_to_bytes_le(&one.tree.root())))
+            .map(|(tree_id, tree)| (*tree_id, fr_to_bytes_le(&tree.root())))
             .collect()
     }
 
     /// Apply an entry's changes to the tree of `tree_id`: an insert sets the leaf, a removal
-    /// empties it.
+    /// empties it. A tree an entry names is among `roots` from then on, changed or not.
     pub fn apply(&mut self, tree_id: &[u8; 32], changes: &[Change]) -> Result<()> {
-        let shared = self.trees.entry(*tree_id).or_insert_with(|| {
-            Arc::new(OneTree {
-                tree: empty_tree(),
-                leaves: BTreeMap::new(),
-            })
-        });
-        if changes.is_empty() {
-            // Named and left alone: the tree stays shared with the copies of it.
-            return Ok(());
-        }
-        let one = Arc::make_mut(shared);
+        let tree = self.trees.entry(*tree_id).or_default();
         for change in changes {
             match &change.kind {
                 Some(Kind::Insert(insert)) => {
@@ -375,16 +356,12 @@ impl ReplayTree {
                         .try_into()
                         .context("a leaf that is not 32 bytes")?;
                     let leaf = fr_from_bytes_le(&bytes)?;
-                    one.tree
-                        .set(insert.leaf_index as usize, leaf)
+                    tree.set(insert.leaf_index, leaf)
                         .with_context(|| format!("insert leaf {}", insert.leaf_index))?;
-                    one.leaves.insert(insert.leaf_index, bytes);
                 }
                 Some(Kind::Remove(remove)) => {
-                    one.tree
-                        .delete(remove.leaf_index as usize)
+                    tree.delete(remove.leaf_index)
                         .with_context(|| format!("remove leaf {}", remove.leaf_index))?;
-                    one.leaves.remove(&remove.leaf_index);
                 }
                 None => bail!("a change has no kind"),
             }
@@ -415,7 +392,11 @@ impl ReplayTree {
         tree_ids
             .into_iter()
             .filter_map(|tree_id| {
-                let held = self.trees.get(tree_id).map_or(&none, |one| &one.leaves);
+                let held = self
+                    .trees
+                    .get(tree_id)
+                    .map(SharedTree::leaves)
+                    .unwrap_or_default();
                 let wanted = target.get(tree_id).unwrap_or(&none);
                 let mut changes: Vec<Change> = held
                     .keys()
@@ -448,7 +429,7 @@ impl ReplayTree {
     /// The Merkle proof of the leaf at `leaf_index` of the tree of `tree_id` at its root, if
     /// the leaf is set: the leaf and the path from it up.
     pub fn proof(&self, tree_id: &[u8; 32], leaf_index: u64) -> Option<([u8; 32], RLNMerkleProof)> {
-        proof_at(&self.trees.get(tree_id)?.tree, leaf_index)
+        self.trees.get(tree_id)?.proof(leaf_index)
     }
 }
 
@@ -1039,11 +1020,38 @@ impl ZoneChain {
     /// Makes `msg` the final entry and keeps only the view entries chained on it.
     fn advance_final_msg(&mut self, msg: MsgId, derivation: Option<&dyn Derivation>) {
         self.final_msg = msg;
+        let first_became_final = self.first_replay_is_final_tier(msg);
+        let held = self.view.len();
         let mut lineage = HashSet::from([msg]);
         self.view
             .retain(|entry| lineage.contains(&entry.parent) && lineage.insert(entry.msg));
-        // The replays sit on the final tier, so none survives it moving.
-        self.replay_from(0, derivation);
+        if first_became_final && self.view.len() + 1 == held {
+            // The usual case: the view's first entry finalized as it replayed and every other
+            // entry chains on it. The later replays sit on the trees the final tier is at now.
+            self.replayed.remove(0);
+        } else {
+            // The replays sit on the final tier, so none survives it moving anywhere else.
+            self.replay_from(0, derivation);
+        }
+    }
+
+    /// Whether `msg`, just finalized, is the view's first entry and the final tier decided it
+    /// as its replay did: the same statement and the same trees (their roots), nothing left
+    /// for the derivation to decide on either side. The replays after it then hold as they
+    /// are (the derivation answers for finalized LEZ blocks, so what it decided stands); a
+    /// view replayed again at every finalized entry would cost its length each time.
+    fn first_replay_is_final_tier(&self, msg: MsgId) -> bool {
+        let (Some(entry), Some(replay)) = (self.view.first(), self.replayed.first()) else {
+            return false;
+        };
+        entry.msg == msg
+            && !self.final_entries.iter().any(FinalEntry::is_waiting)
+            && !replay
+                .outcome
+                .as_ref()
+                .is_err_and(BatchIngestError::is_retryable)
+            && replay.statement.as_ref() == self.final_statement.as_ref()
+            && replay.state.roots() == self.final_state.roots()
     }
 
     /// Applies a finalized batch straight to the final tier: a failure parks it and every
@@ -1360,6 +1368,103 @@ mod test {
         let again = ZoneChain::restore(1, chain.final_entries().to_vec(), &[], None).unwrap();
         assert_eq!(again.final_statement(), chain.final_statement());
         assert_eq!(again.head_root(), chain.head_root());
+    }
+
+    /// What a chain states, for comparing two of them: the statements, the head's roots, every
+    /// view entry's outcome, the batches parked and the ones superseded.
+    fn summary(chain: &ZoneChain) -> impl PartialEq + std::fmt::Debug {
+        (
+            chain.final_statement().cloned(),
+            chain.head_statement().cloned(),
+            chain.head_state().roots(),
+            chain
+                .view_outcomes()
+                .map(|(entry, outcome)| (entry.msg, outcome.clone()))
+                .collect::<Vec<_>>(),
+            chain.parked(),
+            chain.superseded().into_iter().collect::<BTreeSet<_>>(),
+        )
+    }
+
+    /// Finalizing the view entry by entry leaves the chain a restart rebuilds from the final
+    /// tier and the view: the replays kept past a finalized first entry are the ones a replay
+    /// from the start gives, whether the entry applied, carried no batch, parked, corrected
+    /// the batch before it or still waits for the derivation.
+    #[test]
+    fn test_finalizing_entry_by_entry_keeps_the_replays_a_restart_rebuilds() {
+        let after = |before: &ReplayTree, batch: &Batch| {
+            let mut tree = before.clone();
+            tree.apply_changes(&batch.changes()).unwrap();
+            tree
+        };
+        let empty = ReplayTree::empty();
+        let first = batch(1, 1, vec![Change::insert(0, leaf(1))], &empty);
+        let one = after(&empty, &first);
+        // A batch whose root is not its changes': it parks, the statement stays at block 1.
+        let wrong = Batch::of(2, 2, vec![Change::insert(1, leaf(2))], one.root().to_vec());
+        let second = batch(2, 3, vec![Change::insert(1, leaf(3))], &one);
+        let two = after(&one, &second);
+        // A correction: blocks 2 to 4 again, on the tree at block 1.
+        let correction = batch(
+            2,
+            4,
+            vec![Change::insert(1, leaf(5)), Change::insert(2, leaf(4))],
+            &one,
+        );
+        let three = after(&one, &correction);
+        let heartbeat = Batch::of(5, 5, vec![], three.root().to_vec());
+        let last = batch(6, 6, vec![Change::remove(0)], &three);
+        let four = after(&three, &last);
+        let entries = vec![
+            entry(1, 0, Some(first)),
+            entry(2, 1, None),
+            entry(3, 2, Some(wrong)),
+            entry(4, 3, Some(second)),
+            entry(5, 4, Some(correction)),
+            entry(6, 5, Some(heartbeat)),
+            entry(7, 6, Some(last)),
+        ];
+        // LEZ read up to block 4 at first: the two last batches wait, in the view then in the
+        // final tier.
+        let oracle = |read_to| Oracle {
+            roots: vec![
+                (1, one.root()),
+                (2, two.root()),
+                (4, three.root()),
+                (6, four.root()),
+            ],
+            read_to,
+        };
+        let (behind, caught_up) = (oracle(4), oracle(6));
+        let derivations: [Option<&dyn Derivation>; 2] = [None, Some(&behind)];
+        for derivation in derivations {
+            let mut chain = ZoneChain::new(1);
+            chain.apply_extension(entries.clone(), derivation);
+            for (done, entry) in (1..).zip(&entries) {
+                chain.apply_finalized(entry.clone(), 100, derivation);
+                let restarted = ZoneChain::restore(
+                    1,
+                    chain.final_entries().to_vec(),
+                    &chain.encode_view(),
+                    derivation,
+                )
+                .unwrap();
+                assert_eq!(
+                    format!("{:?}", summary(&chain)),
+                    format!("{:?}", summary(&restarted)),
+                    "after entry {done}"
+                );
+                assert_eq!(chain.view().len(), entries.len() - done);
+            }
+            if derivation.is_some() {
+                assert_eq!(chain.final_statement().unwrap().to_lez_block_id, 4);
+                assert_eq!(chain.retry_replays(Some(&caught_up)), 2);
+            }
+            assert_eq!(chain.final_statement().unwrap().to_lez_block_id, 6);
+            assert_eq!(chain.head_root(), four.root());
+            assert_eq!(chain.parked(), 1);
+            assert_eq!(chain.superseded().len(), 1);
+        }
     }
 
     #[test]
@@ -2209,7 +2314,7 @@ mod test {
         let target: BTreeMap<[u8; 32], BTreeMap<u64, [u8; 32]>> = truth
             .trees
             .iter()
-            .map(|(tree_id, one)| (*tree_id, one.leaves.clone()))
+            .map(|(tree_id, tree)| (*tree_id, tree.leaves()))
             .collect();
         let mut chain = ZoneChain::new(1);
         chain.record_publish(entry(1, 0, Some(b1)), None);
@@ -2384,25 +2489,31 @@ mod test {
         ));
     }
 
-    /// A copy of the replayed trees shares every tree until one side changes it: the entry of
-    /// a batch costs the trees the batch changed, a heartbeat none.
+    /// A copy of the replayed trees shares every node until one side changes a leaf: the entry
+    /// of a batch costs the path of each leaf the batch changed, a heartbeat nothing.
     #[test]
-    fn test_a_copy_shares_the_trees_it_leaves_alone() {
+    fn test_a_copy_shares_all_but_the_changed_paths() {
         let (relay, mix) = ([1u8; 32], [2u8; 32]);
         let mut base = ReplayTree::empty();
         base.apply(&relay, &[Change::insert(0, leaf(1))]).unwrap();
         base.apply(&mix, &[Change::insert(0, leaf(2))]).unwrap();
         let (relay_root, mix_root) = (base.root_of(&relay), base.root_of(&mix));
         let mut next = base.clone();
-        assert!(Arc::ptr_eq(&base.trees[&relay], &next.trees[&relay]));
+        assert_eq!(
+            next.trees[&relay].nodes_not_shared_with(&base.trees[&relay]),
+            0
+        );
         next.apply(&relay, &[Change::insert(1, leaf(3))]).unwrap();
         next.apply(&mix, &[]).unwrap();
-        // The changed tree is the copy's own; the original keeps its root.
-        assert!(!Arc::ptr_eq(&base.trees[&relay], &next.trees[&relay]));
+        // The changed tree has its own path to the new leaf; the original keeps its root.
+        assert_eq!(
+            next.trees[&relay].nodes_not_shared_with(&base.trees[&relay]),
+            rln_layouts::MEMBERSHIP_TREE_DEPTH + 1
+        );
         assert_ne!(next.root_of(&relay), relay_root);
         assert_eq!(base.root_of(&relay), relay_root);
         // The tree named and left alone is still the one tree.
-        assert!(Arc::ptr_eq(&base.trees[&mix], &next.trees[&mix]));
+        assert_eq!(next.trees[&mix].nodes_not_shared_with(&base.trees[&mix]), 0);
         assert_eq!(next.root_of(&mix), mix_root);
     }
 
