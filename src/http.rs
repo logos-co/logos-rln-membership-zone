@@ -1,5 +1,6 @@
 //! The HTTP API a Module's node reads (its registry access): the valid roots with the batches
-//! that carry them, the Merkle proof of a leaf at the newest valid root (the tree of the newest
+//! that carry them, the roots of an earlier time range with the LEZ times each one stood for
+//! (`/roots/history`), the Merkle proof of a leaf at the newest valid root (the tree of the newest
 //! applied batch, so a validator holds the root the proof is made against), a membership's
 //! state as the LEZ head knows it. A Zone carries one or more registries: `/` lists them (the
 //! one a request names alone), and every other endpoint is about one, named by `?registry=`
@@ -371,10 +372,10 @@ pub struct HistoricalRootEntry {
 }
 
 /// Canonical, non-superseded `adopted`/`finalized` roots valid over `[from_ms, to_ms]`, plus
-/// the leading `window` prior valid roots active at `from_ms` (truncated at any removal active
-/// before `from_ms`, while preserving earlier roots on removals inside `[from_ms, to_ms]` and
-/// ignoring removals after `to_ms`). Returned newest first, capped at `limit` (`truncated` is
-/// `true` when more roots matched).
+/// the leading `window` prior valid roots active at `from_ms`. A removal cuts nothing: a root
+/// from before it stays in the history, as in `/roots/{window_size}`, and `has_removal` lets the
+/// reader apply its own rule. Returned newest first, capped at `limit` (`truncated` is `true`
+/// when more roots matched).
 pub fn roots_history_of(
     state: &NodeState,
     head: &Mirror,
@@ -444,36 +445,19 @@ pub fn roots_history_of(
         None => vec![],
     };
 
-    let mut leading: Vec<usize> = vec![];
-    if let Some(&first) = in_range.first() {
-        let active_before_from = all[first].from_timestamp_ms < from_ms;
-        if !(active_before_from && all[first].has_removal) {
-            let need = if active_before_from {
-                window.saturating_sub(1)
-            } else {
-                window
-            };
-            for p in (0..first).rev() {
-                if leading.len() >= need {
-                    break;
-                }
-                leading.push(p);
-                if all[p].has_removal {
-                    break;
-                }
-            }
-        }
+    let mut leading: Vec<usize> = if let Some(&first) = in_range.first() {
+        // A root already active at `from_ms` is one of the window's.
+        let need = if all[first].from_timestamp_ms < from_ms {
+            window.saturating_sub(1)
+        } else {
+            window
+        };
+        (0..first).rev().take(need).collect()
     } else if let Some(last_before) = (0..n).rfind(|&i| all[i].to_timestamp_ms < from_ms) {
-        for p in (0..=last_before).rev() {
-            if leading.len() >= window {
-                break;
-            }
-            leading.push(p);
-            if all[p].has_removal {
-                break;
-            }
-        }
-    }
+        (0..=last_before).rev().take(window).collect()
+    } else {
+        vec![]
+    };
     leading.reverse();
 
     let mut selected: Vec<HistoricalRootEntry> = leading
@@ -482,12 +466,6 @@ pub fn roots_history_of(
         .map(|i| all[i].clone())
         .collect();
     selected.reverse();
-    if let Some(cut) = selected
-        .iter()
-        .position(|e| e.has_removal && e.from_timestamp_ms < from_ms)
-    {
-        selected.truncate(cut + 1);
-    }
     let truncated = selected.len() > limit;
     selected.truncate(limit);
     Ok((selected, truncated))
@@ -2447,11 +2425,11 @@ mod test {
         assert_eq!(before["truncated"], false);
     }
 
-    /// Removals before `from_ms` truncate earlier roots; removals inside `[from_ms, to_ms]`
-    /// preserve earlier roots in the range and leading window; removals after `to_ms` are
-    /// ignored.
+    /// A removal cuts nothing, before `from_ms`, inside `[from_ms, to_ms]` or after `to_ms`: the
+    /// roots from before it stay in the range and in the leading window, flagged by
+    /// `has_removal`.
     #[tokio::test]
-    async fn test_roots_history_removal_cutoff_semantics() {
+    async fn test_roots_history_keeps_roots_before_removal() {
         let k1 = keys();
         let k2 = keys();
         let k3 = keys();
@@ -2502,8 +2480,7 @@ mod test {
 
         // 1. Query [4200, 4800] (between removal at 3000 and removal at 5000):
         //    In-range: block 4 ([4000, 5000]).
-        //    Leading: block 3 (removal at 3000) included, stops there -> blocks 1, 2 excluded.
-        //    Removal at 5000 and 7000 (after to_ms) ignored.
+        //    Leading: blocks 3, 2, 1 (the removal at 3000 does not stop the window).
         let Json(r1) = roots_history(
             State(app.clone()),
             history_query(None, 4_200, 4_800, Some(5), None),
@@ -2516,40 +2493,28 @@ mod test {
             .iter()
             .map(|r| r["to_lez_block_id"].as_u64().unwrap())
             .collect();
-        assert_eq!(b1, vec![4, 3]);
+        assert_eq!(b1, vec![4, 3, 2, 1]);
         assert_eq!(r1["roots"][0]["has_removal"], false);
         assert_eq!(r1["roots"][1]["has_removal"], true);
-        // `slashed` includes members slashed strictly after the oldest returned root block (3)
-        // with their hex identity_secrets (k2 at block 5, k3 at block 7), and excludes k1 (block 3).
+        assert_eq!(r1["roots"][2]["has_removal"], false);
+        // `slashed` includes members slashed strictly after the oldest returned root block (1)
+        // with their hex identity_secrets: k1 at block 3, k2 at block 5, k3 at block 7.
         let slashed1 = r1["slashed"].as_array().unwrap();
-        assert_eq!(slashed1.len(), 2);
-        assert_eq!(
-            slashed1[0]["id_commitment"],
-            hex::encode(fr_to_bytes_le(&k2.id_commitment()))
-        );
-        assert_eq!(
-            slashed1[0]["identity_secret"],
-            hex::encode(fr_to_bytes_le(&k2.identity_secret()))
-        );
-        assert_eq!(slashed1[0]["lez_block_id"], 5);
-        assert_eq!(
-            slashed1[1]["id_commitment"],
-            hex::encode(fr_to_bytes_le(&k3.id_commitment()))
-        );
-        assert_eq!(
-            slashed1[1]["identity_secret"],
-            hex::encode(fr_to_bytes_le(&k3.identity_secret()))
-        );
-        assert_eq!(slashed1[1]["lez_block_id"], 7);
-        let k1_hex = hex::encode(fr_to_bytes_le(&k1.id_commitment()));
-        assert!(
-            slashed1
-                .iter()
-                .all(|s| s["id_commitment"].as_str() != Some(k1_hex.as_str()))
-        );
+        assert_eq!(slashed1.len(), 3);
+        for (slashed, (keys, lez_block_id)) in slashed1.iter().zip([(&k1, 3), (&k2, 5), (&k3, 7)]) {
+            assert_eq!(
+                slashed["id_commitment"],
+                hex::encode(fr_to_bytes_le(&keys.id_commitment()))
+            );
+            assert_eq!(
+                slashed["identity_secret"],
+                hex::encode(fr_to_bytes_le(&keys.identity_secret()))
+            );
+            assert_eq!(slashed["lez_block_id"], lez_block_id);
+        }
 
         // 2. Query [3200, 3800] where the oldest in-range root (block 3, t=3000) itself has
-        //    has_removal=true and was active BEFORE from_ms=3200 -> stops at block 3 alone.
+        //    has_removal=true and was active BEFORE from_ms=3200 -> blocks 2 and 1 still lead.
         let Json(r2) = roots_history(
             State(app.clone()),
             history_query(None, 3_200, 3_800, Some(5), None),
@@ -2562,11 +2527,12 @@ mod test {
             .iter()
             .map(|r| r["to_lez_block_id"].as_u64().unwrap())
             .collect();
-        assert_eq!(b2, vec![3]);
+        assert_eq!(b2, vec![3, 2, 1]);
+        // The slash of k1 (block 3) is after the oldest root served (block 1): its secret is listed.
+        assert_eq!(r2["slashed"].as_array().unwrap().len(), 3);
 
         // 3. Query [4500, 5500] where removal at 5000 is INSIDE [from_ms, to_ms]:
-        //    In-range: blocks 4 and 5; leading: block 3 (stops at removal at 3000).
-        //    Removal at 7000 (after to_ms) is ignored.
+        //    In-range: blocks 4 and 5; leading: blocks 3, 2, 1.
         let Json(r3) = roots_history(
             State(app.clone()),
             history_query(None, 4_500, 5_500, Some(5), None),
@@ -2579,10 +2545,11 @@ mod test {
             .iter()
             .map(|r| r["to_lez_block_id"].as_u64().unwrap())
             .collect();
-        assert_eq!(b3, vec![5, 4, 3]);
+        assert_eq!(b3, vec![5, 4, 3, 2, 1]);
 
         // 4. Query [5000, 5500] where removal at 5000 is at the boundary (from_timestamp_ms == from_ms):
-        //    Block 4 ([4000, 5000]) also overlaps from_ms=5000, so blocks 5, 4, 3 are returned.
+        //    Block 4 ([4000, 5000]) also overlaps from_ms=5000, so blocks 5 and 4 are in range and
+        //    blocks 3, 2, 1 lead.
         let Json(r4) = roots_history(State(app), history_query(None, 5_000, 5_500, Some(5), None))
             .await
             .unwrap();
@@ -2592,7 +2559,7 @@ mod test {
             .iter()
             .map(|r| r["to_lez_block_id"].as_u64().unwrap())
             .collect();
-        assert_eq!(b4, vec![5, 4, 3]);
+        assert_eq!(b4, vec![5, 4, 3, 2, 1]);
     }
 
     /// LEZ clock regressions never produce inverted `[from_timestamp_ms, to_timestamp_ms]`
@@ -2665,8 +2632,9 @@ mod test {
         );
     }
 
-    /// Assert the exact invariants enforced by `rln-zone-query`'s `check_roots_in_range`.
-    fn assert_check_roots_in_range_invariants(roots: &[Value], from_ms: u64) {
+    /// Assert what a reader may rely on in a `/roots/history` answer: the cap, no empty root, no
+    /// inverted interval, no root listed twice.
+    fn assert_roots_history_invariants(roots: &[Value]) {
         assert!(roots.len() <= MAX_HISTORY_ROOTS);
         let zero = hex::encode([0u8; 32]);
         for (i, r) in roots.iter().enumerate() {
@@ -2686,18 +2654,13 @@ mod test {
                 }),
                 "duplicate root at {i}"
             );
-            let has_removal = r["has_removal"].as_bool().unwrap();
-            assert!(
-                !(has_removal && r_from < from_ms && i + 1 < roots.len()),
-                "roots listed past index {i} which removes a leaf before from_ms={from_ms}"
-            );
         }
     }
 
-    /// Clock regression combined with a `slash` never emits entries after a removal whose
-    /// `from_timestamp_ms < from_ms`, and never skips a removal inside a non-contiguous overlap.
+    /// Clock regression combined with a `slash` keeps the roots from before the removal, and
+    /// never skips a root inside a non-contiguous overlap.
     #[tokio::test]
-    async fn test_roots_history_clock_regression_with_removal_cutoff() {
+    async fn test_roots_history_clock_regression_with_removal() {
         let k1 = keys();
         let mut state = NodeState::open_temporary(false).unwrap();
         // Block 1 (t=5000): insert k1 -> [5000, 5000]
@@ -2721,8 +2684,8 @@ mod test {
         adopt_batch(&mut state, 3, Some(30));
         let app1 = app(state, "sequencer");
 
-        // Query [4900, 5500]: both block 1 and block 2 overlap, but block 2 removes a leaf with
-        // from_timestamp_ms=4500 < 4900, so block 1 must be cut off.
+        // Query [4900, 5500]: both block 1 and block 2 overlap; block 2 removes a leaf with
+        // from_timestamp_ms=4500 < 4900 and block 1 is still listed.
         let Json(resp) = roots_history(
             State(app1),
             history_query(None, 4_900, 5_500, Some(5), None),
@@ -2730,18 +2693,19 @@ mod test {
         .await
         .unwrap();
         let list = resp["roots"].as_array().unwrap();
-        assert_check_roots_in_range_invariants(list, 4_900);
+        assert_roots_history_invariants(list);
         let blocks: Vec<u64> = list
             .iter()
             .map(|r| r["to_lez_block_id"].as_u64().unwrap())
             .collect();
-        assert_eq!(blocks, vec![2]);
+        assert_eq!(blocks, vec![2, 1]);
         assert_eq!(list[0]["has_removal"], true);
+        assert_eq!(list[1]["has_removal"], false);
 
         // Non-contiguous overlap case: block 1 (t=5000, insert), block 2 (t=4000, slash,
         // [4000, 4200]), block 3 (t=4200, insert, [4200, 5500]), block 4 (t=5500, insert).
         // Query [4900, 5200]: blocks 1 and 3 match pointwise while block 2 does not; contiguous
-        // in_range includes block 2, and removal cutoff at block 2 drops block 1 -> [3, 2].
+        // in_range includes block 2 -> [3, 2, 1].
         let k2 = keys();
         let mut state2 = NodeState::open_temporary(false).unwrap();
         state2
@@ -2773,12 +2737,12 @@ mod test {
         .await
         .unwrap();
         let list2 = resp2["roots"].as_array().unwrap();
-        assert_check_roots_in_range_invariants(list2, 4_900);
+        assert_roots_history_invariants(list2);
         let blocks2: Vec<u64> = list2
             .iter()
             .map(|r| r["to_lez_block_id"].as_u64().unwrap())
             .collect();
-        assert_eq!(blocks2, vec![3, 2]);
+        assert_eq!(blocks2, vec![3, 2, 1]);
     }
 
     /// Multi-registry `?registry=` selection works on `/roots/history`, and superseded batches
