@@ -504,6 +504,19 @@ not apply is `null`, never absent. Every root and proof comes with the tree's `d
   `lez_block_id`, `lez_tx_hash`. A root from before a `Slash` still holds the slashed leaf, so a
   validator refuses a proof made with one of these secrets: with the proof's `x`, `y` and
   nullifier, `poseidon((y - identity_secret) / x)` equals the nullifier (`verify_proof` does).
+- `/roots/history?from_ms=&to_ms=` lists the registry's roots of a time range, for a reader that
+  checks an earlier message against the roots valid when it was sent: the roots of the
+  `adopted` and `finalized` batches whose interval meets `[from_ms, to_ms]`, then the `window`
+  roots before them (5 by default, 100 at most), newest first, `limit` at most (500 by default
+  and at most; `truncated` says that older ones were left out). Each has `root`,
+  `from_lez_block_id`, `to_lez_block_id`, `from_timestamp_ms`, `to_timestamp_ms`,
+  `has_removal`, `channel_status`, `l1_slot`. The times are LEZ block times: a root counts from
+  the block that made it, before its batch reached the channel, to the block that made the next
+  root (the head's, for the newest). `has_removal` says the producing batch removed a leaf; the
+  roots from before a removal are listed like any other, as in `/roots/{window_size}`, and
+  `slashed` is the same list, from the oldest root served. Answers 400 when `from_ms` is after
+  `to_ms` and 503 while the root times are not known: a `registry.json` written before this
+  endpoint has none, start once with `REBUILD_TREE=true`.
 - `/merkle_proof/{leaf_index or id_commitment}` answers 404 for a leaf or commitment the
   registry does not know, 400 for a path that is neither a decimal leaf index nor 32 hex bytes.
   It carries the registry's `tree_id` and the membership as the LEZ head knows it:

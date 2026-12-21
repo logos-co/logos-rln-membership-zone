@@ -75,6 +75,15 @@ pub enum BlockIngestError {
     },
 }
 
+/// Why [`Mirror::root_timestamp_at`] could not resolve the LEZ timestamp for a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootTimestampError {
+    /// `block_id` is ahead of the LEZ block this mirror has applied so far.
+    HeadBehind,
+    /// The mirror loaded a pre-upgrade `registry.json` lacking `root_timestamps_by_block`.
+    TimestampsUnindexed,
+}
+
 /// The first four bytes of a hash in hex with `..`, for logs: `ab12cd34..`.
 pub fn short(bytes: &[u8; 32]) -> String {
     format!("{}..", hex::encode(&bytes[..4]))
@@ -329,6 +338,10 @@ struct MirrorState {
     /// The root after every LEZ block that changed the tree, by block id (as a string, JSON
     /// keys), root hex.
     roots_by_block: BTreeMap<String, String>,
+    /// The LEZ block `timestamp_ms` of every block in `roots_by_block`, by block id (as a
+    /// string, JSON keys).
+    #[serde(default)]
+    root_timestamps_by_block: BTreeMap<String, u64>,
 }
 
 /// The mirrors' state as `registry.json` keeps it: every registry of the Zone in one file,
@@ -375,6 +388,9 @@ pub struct Mirror {
     /// The root after every LEZ block that changed the tree: what the tree was at any block
     /// (`root_at`), to check a batch's root against.
     roots_by_block: BTreeMap<u64, [u8; 32]>,
+    /// The LEZ block `timestamp_ms` of every block in `roots_by_block`: when each root became
+    /// active (`root_timestamp_at`), for historical root queries.
+    root_timestamps_by_block: BTreeMap<u64, u64>,
 }
 
 impl Mirror {
@@ -391,6 +407,7 @@ impl Mirror {
             last_block_hash: None,
             lez_timestamp_ms: 0,
             roots_by_block: BTreeMap::new(),
+            root_timestamps_by_block: BTreeMap::new(),
         }
     }
 
@@ -429,6 +446,13 @@ impl Mirror {
             self.roots_by_block
                 .insert(block_id, parse_32(root, "root history root")?);
         }
+        for (block_id, timestamp_ms) in &state.root_timestamps_by_block {
+            let block_id: u64 = block_id
+                .parse()
+                .context("root timestamp history block id")?;
+            self.root_timestamps_by_block
+                .insert(block_id, *timestamp_ms);
+        }
         Ok(())
     }
 
@@ -458,6 +482,11 @@ impl Mirror {
                 .roots_by_block
                 .iter()
                 .map(|(block_id, root)| (block_id.to_string(), hex::encode(root)))
+                .collect(),
+            root_timestamps_by_block: self
+                .root_timestamps_by_block
+                .iter()
+                .map(|(block_id, timestamp_ms)| (block_id.to_string(), *timestamp_ms))
                 .collect(),
         }
     }
@@ -877,6 +906,8 @@ impl Mirror {
         self.lez_timestamp_ms = block.timestamp_ms();
         if !changes.is_empty() {
             self.roots_by_block.insert(block_id, self.root());
+            self.root_timestamps_by_block
+                .insert(block_id, block.timestamp_ms());
         }
         Ok(changes)
     }
@@ -948,6 +979,28 @@ impl Mirror {
                 .next_back()
                 .map_or(*EMPTY_ROOT, |(_, root)| *root),
         )
+    }
+
+    /// The LEZ `timestamp_ms` of the last block up to `block_id` that changed the tree, or `0`
+    /// before any change (the empty tree). Returns [`RootTimestampError::HeadBehind`] past the
+    /// block applied last, or [`RootTimestampError::TimestampsUnindexed`] when a pre-upgrade
+    /// `registry.json` has not been rebuilt with `REBUILD_TREE=true` yet.
+    pub fn root_timestamp_at(&self, block_id: u64) -> std::result::Result<u64, RootTimestampError> {
+        if block_id > self.lez_block_id {
+            return Err(RootTimestampError::HeadBehind);
+        }
+        let Some((&change_block_id, _)) = self.roots_by_block.range(..=block_id).next_back() else {
+            return Ok(0);
+        };
+        self.root_timestamps_by_block
+            .get(&change_block_id)
+            .copied()
+            .ok_or(RootTimestampError::TimestampsUnindexed)
+    }
+
+    #[cfg(test)]
+    pub fn clear_root_timestamps(&mut self) {
+        self.root_timestamps_by_block.clear();
     }
 
     /// The Merkle proof of the leaf at `leaf_index` at this mirror's root, if the leaf is set.
@@ -1114,6 +1167,11 @@ impl Registry {
     #[cfg(test)]
     pub fn only(&self) -> &Mirror {
         &self.mirrors[0]
+    }
+
+    #[cfg(test)]
+    pub fn only_mut(&mut self) -> &mut Mirror {
+        &mut self.mirrors[0]
     }
 
     /// Check that `blocks` continue the chain the mirrors follow (`Mirror::check_chain`: they
@@ -1287,6 +1345,11 @@ impl LezChain {
 
     pub fn head(&self) -> &Registry {
         &self.head
+    }
+
+    #[cfg(test)]
+    pub fn head_mut(&mut self) -> &mut Registry {
+        &mut self.head
     }
 
     pub fn view(&self) -> &[Block] {
@@ -2914,5 +2977,96 @@ mod test {
             Some(id_commitment)
         );
         assert_eq!(reopened.membership_at(0).map(|(id, _)| id), Some(id(1)));
+    }
+
+    /// `root_timestamps_by_block` records only blocks that changed the tree, persists across
+    /// `registry.json` save/open, loads pre-upgrade files without the field cleanly, and
+    /// records regressed timestamps faithfully.
+    #[test]
+    fn test_root_timestamps_persist_load_legacy_and_handle_clock_regression() {
+        let dir = std::env::temp_dir().join(format!(
+            "rln-zone-root-ts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut reg = Registry::open(&dir, REGISTRATION, &[config_account()]).unwrap();
+        // Block 1: Initialize (no tree change).
+        reg.apply_block(&block(1, 1_000, vec![initialize().into()]))
+            .unwrap();
+        assert_eq!(reg.only().root_timestamp_at(1), Ok(0));
+        assert_eq!(
+            reg.only().root_timestamp_at(2),
+            Err(RootTimestampError::HeadBehind)
+        );
+        assert!(reg.only().root_timestamps_by_block.is_empty());
+
+        // Block 2: Register -> tree changes at t=2_000.
+        reg.apply_block(&block(2, 2_000, vec![registered(1)]))
+            .unwrap();
+        // Block 3: empty block at t=3_000 -> not added to root_timestamps_by_block.
+        reg.apply_block(&block(3, 3_000, vec![])).unwrap();
+        // Block 4: clock regression (t=2_500 < 3_000) with Register -> recorded at 2_500.
+        reg.apply_block(&block(4, 2_500, vec![registered(2)]))
+            .unwrap();
+        assert_eq!(reg.counts.clock_regressions, 1);
+        assert_eq!(reg.only().root_timestamps_by_block.len(), 2);
+        assert_eq!(reg.only().root_timestamp_at(1), Ok(0));
+        assert_eq!(reg.only().root_timestamp_at(2), Ok(2_000));
+        assert_eq!(reg.only().root_timestamp_at(3), Ok(2_000));
+        assert_eq!(reg.only().root_timestamp_at(4), Ok(2_500));
+        assert_eq!(
+            reg.only().root_timestamp_at(5),
+            Err(RootTimestampError::HeadBehind)
+        );
+
+        // Persist and reopen: timestamps survive intact.
+        reg.persist().unwrap();
+        let reopened = Registry::open(&dir, REGISTRATION, &[config_account()]).unwrap();
+        assert_eq!(reopened.only().root_timestamp_at(1), Ok(0));
+        assert_eq!(reopened.only().root_timestamp_at(2), Ok(2_000));
+        assert_eq!(reopened.only().root_timestamp_at(3), Ok(2_000));
+        assert_eq!(reopened.only().root_timestamp_at(4), Ok(2_500));
+
+        // Simulate a pre-upgrade `registry.json` lacking `root_timestamps_by_block`.
+        let path = dir.join(REGISTRY_FILE);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        json["registries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("root_timestamps_by_block");
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let legacy = Registry::open(&dir, REGISTRATION, &[config_account()]).unwrap();
+        assert_eq!(legacy.only().root_timestamp_at(1), Ok(0));
+        assert_eq!(
+            legacy.only().root_timestamp_at(2),
+            Err(RootTimestampError::TimestampsUnindexed)
+        );
+        assert_eq!(
+            legacy.only().root_timestamp_at(4),
+            Err(RootTimestampError::TimestampsUnindexed)
+        );
+
+        // Dropping `registry.json` (as `REBUILD_TREE=true` does) and replaying backfills them.
+        fs::remove_file(&path).unwrap();
+        let mut rebuilt = Registry::open(&dir, REGISTRATION, &[config_account()]).unwrap();
+        rebuilt
+            .apply_block(&block(1, 1_000, vec![initialize().into()]))
+            .unwrap();
+        rebuilt
+            .apply_block(&block(2, 2_000, vec![registered(1)]))
+            .unwrap();
+        rebuilt.apply_block(&block(3, 3_000, vec![])).unwrap();
+        rebuilt
+            .apply_block(&block(4, 2_500, vec![registered(2)]))
+            .unwrap();
+        assert_eq!(rebuilt.only().root_timestamp_at(2), Ok(2_000));
+        assert_eq!(rebuilt.only().root_timestamp_at(4), Ok(2_500));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

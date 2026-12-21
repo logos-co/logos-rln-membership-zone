@@ -1,5 +1,6 @@
 //! The HTTP API a Module's node reads (its registry access): the valid roots with the batches
-//! that carry them, the Merkle proof of a leaf at the newest valid root (the tree of the newest
+//! that carry them, the roots of an earlier time range with the LEZ times each one stood for
+//! (`/roots/history`), the Merkle proof of a leaf at the newest valid root (the tree of the newest
 //! applied batch, so a validator holds the root the proof is made against), a membership's
 //! state as the LEZ head knows it. A Zone carries one or more registries: `/` lists them (the
 //! one a request names alone), and every other endpoint is about one, named by `?registry=`
@@ -33,7 +34,7 @@ use serde_json::{Value, json};
 use crate::{
     batch::{Batch, Change, Kind, TreeEntry},
     channel::BatchIngestError,
-    registry::{EMPTY_ROOT, Membership, Mirror, Registry, RegistryId},
+    registry::{EMPTY_ROOT, Membership, Mirror, Registry, RegistryId, RootTimestampError},
     state::{ChannelStatus, NodeState},
 };
 
@@ -135,6 +136,12 @@ pub const API_VERSION: u32 = 1;
 /// The most roots `/roots/{window_size}` serves, whatever the window asked.
 pub const MAX_ROOTS_WINDOW: usize = 100;
 
+/// The default leading root window active at `from_ms` for `/roots/history`.
+pub const DEFAULT_HISTORY_WINDOW: usize = 5;
+
+/// The most roots `/roots/history` serves in one answer.
+pub const MAX_HISTORY_ROOTS: usize = 500;
+
 /// The most batches listed for one root: the one that produced it and the newest ones that
 /// carry it (a root may stand for months of heartbeats; `batch_count` says how many there are).
 pub const MAX_ROOT_BATCHES: usize = 10;
@@ -214,6 +221,30 @@ impl EntryView {
     /// root is valid.
     pub fn applied(&self) -> bool {
         self.root.is_some() && self.error.is_none() && !self.superseded
+    }
+
+    /// Whether the entry's batch removes at least one leaf from the registry's tree.
+    fn has_removal(&self, state: &NodeState, head: &Mirror) -> bool {
+        let batch = match self.at {
+            EntryAt::Final(i) => state
+                .zone
+                .final_entries()
+                .get(i)
+                .and_then(|entry| entry.batch_ref()),
+            EntryAt::View(i) => state
+                .zone
+                .view()
+                .get(i)
+                .and_then(|entry| entry.batch.as_ref()),
+        };
+        batch
+            .and_then(|b| head.tree_id().and_then(|tree_id| b.entry(&tree_id)))
+            .is_some_and(|entry| {
+                entry
+                    .changes
+                    .iter()
+                    .any(|change| matches!(change.kind, Some(Kind::Remove(_))))
+            })
     }
 }
 
@@ -324,6 +355,122 @@ pub fn roots_of(state: &NodeState, head: &Mirror, window_size: usize) -> Vec<Roo
         .collect()
 }
 
+/// One canonical, non-superseded root as `/roots/history` shows it: its LEZ block span, the
+/// LEZ timestamp interval `[from_timestamp_ms, to_timestamp_ms]` during which it was the active
+/// root, whether its producing batch removed a leaf, its Bedrock settlement status and, when
+/// finalized, its `l1_slot`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HistoricalRootEntry {
+    pub root: String,
+    pub from_lez_block_id: u64,
+    pub to_lez_block_id: u64,
+    pub from_timestamp_ms: u64,
+    pub to_timestamp_ms: u64,
+    pub has_removal: bool,
+    pub channel_status: ChannelStatus,
+    pub l1_slot: Option<u64>,
+}
+
+/// Canonical, non-superseded `adopted`/`finalized` roots valid over `[from_ms, to_ms]`, plus
+/// the leading `window` prior valid roots active at `from_ms`. A removal cuts nothing: a root
+/// from before it stays in the history, as in `/roots/{window_size}`, and `has_removal` lets the
+/// reader apply its own rule. Returned newest first, capped at `limit` (`truncated` is `true`
+/// when more roots matched).
+pub fn roots_history_of(
+    state: &NodeState,
+    head: &Mirror,
+    from_ms: u64,
+    to_ms: u64,
+    window: usize,
+    limit: usize,
+) -> Result<(Vec<HistoricalRootEntry>, bool), &'static str> {
+    let mut runs: Vec<Vec<EntryView>> = vec![];
+    for entry in entries(state, head)
+        .into_iter()
+        .filter(|e| e.applied() && e.channel_status != ChannelStatus::Pending)
+    {
+        match runs.last_mut() {
+            Some(run) if run[0].root == entry.root => run.push(entry),
+            _ => runs.push(vec![entry]),
+        }
+    }
+    if runs.is_empty() {
+        return Ok((vec![], false));
+    }
+    let mut all: Vec<HistoricalRootEntry> = Vec::with_capacity(runs.len());
+    for run in &runs {
+        let produced_by = &run[0];
+        let produced_to = produced_by.to_lez_block_id.unwrap_or_default();
+        let from_timestamp_ms = head.root_timestamp_at(produced_to).map_err(|err| match err {
+            RootTimestampError::HeadBehind => "zone LEZ mirror is catching up; retry shortly",
+            RootTimestampError::TimestampsUnindexed => {
+                "historical root timestamps are not indexed yet: restart once with REBUILD_TREE=true"
+            }
+        })?;
+        let carried_to = run
+            .iter()
+            .filter_map(|e| e.to_lez_block_id)
+            .max()
+            .unwrap_or_default();
+        all.push(HistoricalRootEntry {
+            root: produced_by.root.clone().unwrap_or_default(),
+            from_lez_block_id: produced_by.from_lez_block_id.unwrap_or_default(),
+            to_lez_block_id: carried_to,
+            from_timestamp_ms,
+            to_timestamp_ms: from_timestamp_ms,
+            has_removal: produced_by.has_removal(state, head),
+            channel_status: produced_by.channel_status,
+            l1_slot: produced_by.l1_slot,
+        });
+    }
+    let n = all.len();
+    for i in 0..n {
+        let next_ts = if i + 1 < n {
+            all[i + 1].from_timestamp_ms
+        } else {
+            state.head().lez_timestamp_ms
+        };
+        all[i].to_timestamp_ms = all[i].from_timestamp_ms.max(next_ts);
+    }
+
+    let in_range: Vec<usize> = match (0..n)
+        .find(|&i| all[i].to_timestamp_ms >= from_ms && all[i].from_timestamp_ms <= to_ms)
+    {
+        Some(first) => {
+            let last = (first..n)
+                .rfind(|&i| all[i].to_timestamp_ms >= from_ms && all[i].from_timestamp_ms <= to_ms)
+                .unwrap_or(first);
+            (first..=last).collect()
+        }
+        None => vec![],
+    };
+
+    let mut leading: Vec<usize> = if let Some(&first) = in_range.first() {
+        // A root already active at `from_ms` is one of the window's.
+        let need = if all[first].from_timestamp_ms < from_ms {
+            window.saturating_sub(1)
+        } else {
+            window
+        };
+        (0..first).rev().take(need).collect()
+    } else if let Some(last_before) = (0..n).rfind(|&i| all[i].to_timestamp_ms < from_ms) {
+        (0..=last_before).rev().take(window).collect()
+    } else {
+        vec![]
+    };
+    leading.reverse();
+
+    let mut selected: Vec<HistoricalRootEntry> = leading
+        .into_iter()
+        .chain(in_range)
+        .map(|i| all[i].clone())
+        .collect();
+    selected.reverse();
+    let truncated = selected.len() > limit;
+    selected.truncate(limit);
+    Ok((selected, truncated))
+}
+
 /// The newest applied entry, a finalized one only when `finalized_only`.
 pub fn newest(state: &NodeState, head: &Mirror, finalized_only: bool) -> Option<EntryView> {
     entries(state, head)
@@ -364,10 +511,23 @@ pub struct PageQuery {
     offset: Option<usize>,
 }
 
+/// Query parameters for `/roots/history`: `?registry=`, `?from_ms=`, `?to_ms=`, optional
+/// `?window=` (`DEFAULT_HISTORY_WINDOW` by default, `MAX_ROOTS_WINDOW` at most) and `?limit=`
+/// (`MAX_HISTORY_ROOTS` by default and at most).
+#[derive(Debug, Deserialize)]
+pub struct HistoryQuery {
+    registry: Option<String>,
+    from_ms: u64,
+    to_ms: u64,
+    window: Option<usize>,
+    limit: Option<usize>,
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(summary))
         .route("/health", get(|| async { "ok" }))
+        .route("/roots/history", get(roots_history))
         .route("/roots/{window_size}", get(roots))
         .route("/merkle_proof/{leaf}", get(merkle_proof))
         .route("/memberships", get(memberships))
@@ -579,6 +739,7 @@ async fn summary(
         "endpoints": [
             "/?registry={registry}",
             "/roots/{window_size}?registry={registry}",
+            "/roots/history?registry={registry}&from_ms={from_ms}&to_ms={to_ms}",
             "/merkle_proof/{leaf_index or id_commitment}?registry={registry}",
             "/memberships?registry={registry}",
             "/health"
@@ -629,6 +790,67 @@ async fn roots(
         json!({
             "tree_id": mirror.tree_id().map(hex::encode),
             "depth": MEMBERSHIP_TREE_DEPTH,
+            "roots": roots,
+            "slashed": slashed,
+        }),
+    ))
+}
+
+/// Canonical, non-superseded `adopted`/`finalized` roots covering `[from_ms, to_ms]` plus the
+/// leading `window` prior valid roots active at `from_ms`, newest first.
+async fn roots_history(
+    State(app): State<AppState>,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if query.from_ms > query.to_ms {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "from_ms must be less than or equal to to_ms",
+        ));
+    }
+    let window = query
+        .window
+        .unwrap_or(DEFAULT_HISTORY_WINDOW)
+        .min(MAX_ROOTS_WINDOW);
+    let limit = query
+        .limit
+        .unwrap_or(MAX_HISTORY_ROOTS)
+        .min(MAX_HISTORY_ROOTS);
+    let state = app.state.read().expect("state lock");
+    let mirror = selected(
+        state.head(),
+        &RegistryQuery {
+            registry: query.registry,
+        },
+    )?;
+    let (roots, truncated) =
+        roots_history_of(&state, mirror, query.from_ms, query.to_ms, window, limit)
+            .map_err(|msg| error(StatusCode::SERVICE_UNAVAILABLE, msg))?;
+    let slashed: Vec<_> = roots
+        .last()
+        .map(|oldest| mirror.slashed_after(oldest.to_lez_block_id))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id_commitment, m)| {
+            json!({
+                "id_commitment": hex::encode(id_commitment),
+                "identity_secret": m.identity_secret.map(hex::encode),
+                "leaf_index": m.leaf_index(),
+                "lez_block_id": m.ended.map(|(_, at)| at.lez_block_id),
+                "lez_tx_hash": m.ended.map(|(_, at)| at.lez_tx_hash.to_string()),
+            })
+        })
+        .collect();
+    Ok(with_head(
+        &state,
+        mirror,
+        json!({
+            "tree_id": mirror.tree_id().map(hex::encode),
+            "depth": MEMBERSHIP_TREE_DEPTH,
+            "from_ms": query.from_ms,
+            "to_ms": query.to_ms,
+            "window": window,
+            "truncated": truncated,
             "roots": roots,
             "slashed": slashed,
         }),
@@ -2053,5 +2275,582 @@ mod test {
         assert_eq!(window["roots"].as_array().unwrap().len(), 1);
         assert_eq!(window["roots"][0]["batch_count"], 1);
         assert_eq!(window["roots"][0]["to_lez_block_id"], 1);
+    }
+
+    fn history_query(
+        registry: Option<&str>,
+        from_ms: u64,
+        to_ms: u64,
+        window: Option<usize>,
+        limit: Option<usize>,
+    ) -> Query<HistoryQuery> {
+        Query(HistoryQuery {
+            registry: registry.map(str::to_owned),
+            from_ms,
+            to_ms,
+            window,
+            limit,
+        })
+    }
+
+    fn block_at(block_id: u64, timestamp: u64, messages: Vec<RegistryMessage>) -> Block {
+        let mut b = block(block_id, messages);
+        b.header.timestamp = timestamp;
+        b
+    }
+
+    fn adopt_batch(state: &mut NodeState, n: u8, finalized_slot: Option<u64>) {
+        let batch = state.next_batch(MAX).unwrap();
+        let parent = state.zone.parent();
+        let msg = MsgId::from([n; 32]);
+        state.record_publish(msg, parent, &batch);
+        state.mark_adopted_up_to([n; 32]);
+        if let Some(slot) = finalized_slot {
+            state.apply_zone_finalized(
+                ChannelEntry {
+                    msg,
+                    parent,
+                    batch: Some(batch),
+                },
+                slot,
+            );
+        }
+    }
+
+    /// `/roots/history` returns canonical `adopted`/`finalized` roots overlapping `[from_ms, to_ms]`
+    /// plus the leading `window` prior valid roots active at `from_ms`, newest first, with the
+    /// exact response shape and key set; `pending`, superseded, and parked batches are excluded.
+    #[tokio::test]
+    async fn test_roots_history_range_leading_window_and_exclusions() {
+        let mut state = NodeState::open_temporary(false).unwrap();
+        // 7 inserts at blocks 1..=7 (timestamps 1000..=7000): 1..=4 finalized, 5..=6 adopted, 7 pending.
+        for i in 1..=7u64 {
+            state
+                .apply_lez_adopted(&block(i, vec![registered(i as u8)]))
+                .unwrap();
+            if i <= 4 {
+                adopt_batch(&mut state, i as u8, Some(100 + i));
+            } else if i <= 6 {
+                adopt_batch(&mut state, i as u8, None);
+            } else {
+                // Pending batch: published, never adopted.
+                let batch = state.next_batch(MAX).unwrap();
+                let parent = state.zone.parent();
+                state.record_publish(MsgId::from([7; 32]), parent, &batch);
+            }
+        }
+        let app = app(state, "sequencer");
+
+        // Query [5500, 6500] with window=5:
+        // In-range: block 5 ([5000, 6000]) and block 6 ([6000, 7000]). Block 7 is pending -> excluded.
+        // Leading window before 5500: block 5 is already active before 5500 -> adds 4 prior (4, 3, 2, 1).
+        let Json(resp) = roots_history(
+            State(app.clone()),
+            history_query(None, 5_500, 6_500, Some(5), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            keys_of(&resp),
+            [
+                "depth",
+                "from_ms",
+                "head",
+                "roots",
+                "slashed",
+                "to_ms",
+                "tree_id",
+                "truncated",
+                "window",
+            ]
+        );
+        assert_eq!(resp["truncated"], false);
+        assert_eq!(resp["window"], 5);
+        let list = resp["roots"].as_array().unwrap();
+        let blocks: Vec<u64> = list
+            .iter()
+            .map(|r| r["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(blocks, vec![6, 5, 4, 3, 2, 1]);
+        assert_eq!(
+            keys_of(&list[0]),
+            [
+                "channel_status",
+                "from_lez_block_id",
+                "from_timestamp_ms",
+                "has_removal",
+                "l1_slot",
+                "root",
+                "to_lez_block_id",
+                "to_timestamp_ms",
+            ]
+        );
+        assert_eq!(list[0]["channel_status"], json!("adopted"));
+        assert!(list[0]["l1_slot"].is_null());
+        assert_eq!(list[0]["from_timestamp_ms"], 6_000);
+        assert_eq!(list[0]["to_timestamp_ms"], 7_000);
+        assert_eq!(list[2]["channel_status"], json!("finalized"));
+        assert_eq!(list[2]["l1_slot"], 104);
+
+        // `limit` caps the response and sets `truncated: true`.
+        let Json(capped) = roots_history(
+            State(app.clone()),
+            history_query(None, 5_500, 6_500, Some(5), Some(3)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(capped["truncated"], true);
+        let capped_blocks: Vec<u64> = capped["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(capped_blocks, vec![6, 5, 4]);
+
+        // `from_ms > to_ms` is rejected with 400 Bad Request.
+        let (code, _) = roots_history(
+            State(app.clone()),
+            history_query(None, 6_000, 5_000, None, None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        // Range strictly before the first root returns empty.
+        let Json(before) = roots_history(State(app), history_query(None, 0, 500, Some(5), None))
+            .await
+            .unwrap();
+        assert!(before["roots"].as_array().unwrap().is_empty());
+        assert_eq!(before["truncated"], false);
+    }
+
+    /// A removal cuts nothing, before `from_ms`, inside `[from_ms, to_ms]` or after `to_ms`: the
+    /// roots from before it stay in the range and in the leading window, flagged by
+    /// `has_removal`.
+    #[tokio::test]
+    async fn test_roots_history_keeps_roots_before_removal() {
+        let k1 = keys();
+        let k2 = keys();
+        let k3 = keys();
+        let mut state = NodeState::open_temporary(false).unwrap();
+        // Block 1 (t=1000): register k1, k2, k3
+        state
+            .apply_lez_adopted(&block(
+                1,
+                vec![
+                    register(fr_to_bytes_le(&k1.id_commitment())),
+                    register(fr_to_bytes_le(&k2.id_commitment())),
+                    register(fr_to_bytes_le(&k3.id_commitment())),
+                ],
+            ))
+            .unwrap();
+        adopt_batch(&mut state, 1, Some(10));
+        // Block 2 (t=2000): insert id(10)
+        state
+            .apply_lez_adopted(&block(2, vec![registered(10)]))
+            .unwrap();
+        adopt_batch(&mut state, 2, Some(20));
+        // Block 3 (t=3000): REMOVE k1 (slash)
+        state
+            .apply_lez_adopted(&block(3, vec![slash(&k1, 3)]))
+            .unwrap();
+        adopt_batch(&mut state, 3, Some(30));
+        // Block 4 (t=4000): insert id(11)
+        state
+            .apply_lez_adopted(&block(4, vec![registered(11)]))
+            .unwrap();
+        adopt_batch(&mut state, 4, Some(40));
+        // Block 5 (t=5000): REMOVE k2 (slash)
+        state
+            .apply_lez_adopted(&block(5, vec![slash(&k2, 5)]))
+            .unwrap();
+        adopt_batch(&mut state, 5, Some(50));
+        // Block 6 (t=6000): insert id(12)
+        state
+            .apply_lez_adopted(&block(6, vec![registered(12)]))
+            .unwrap();
+        adopt_batch(&mut state, 6, Some(60));
+        // Block 7 (t=7000): REMOVE k3 (slash)
+        state
+            .apply_lez_adopted(&block(7, vec![slash(&k3, 7)]))
+            .unwrap();
+        adopt_batch(&mut state, 7, Some(70));
+        let app = app(state, "sequencer");
+
+        // 1. Query [4200, 4800] (between removal at 3000 and removal at 5000):
+        //    In-range: block 4 ([4000, 5000]).
+        //    Leading: blocks 3, 2, 1 (the removal at 3000 does not stop the window).
+        let Json(r1) = roots_history(
+            State(app.clone()),
+            history_query(None, 4_200, 4_800, Some(5), None),
+        )
+        .await
+        .unwrap();
+        let b1: Vec<u64> = r1["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(b1, vec![4, 3, 2, 1]);
+        assert_eq!(r1["roots"][0]["has_removal"], false);
+        assert_eq!(r1["roots"][1]["has_removal"], true);
+        assert_eq!(r1["roots"][2]["has_removal"], false);
+        // `slashed` includes members slashed strictly after the oldest returned root block (1)
+        // with their hex identity_secrets: k1 at block 3, k2 at block 5, k3 at block 7.
+        let slashed1 = r1["slashed"].as_array().unwrap();
+        assert_eq!(slashed1.len(), 3);
+        for (slashed, (keys, lez_block_id)) in slashed1.iter().zip([(&k1, 3), (&k2, 5), (&k3, 7)]) {
+            assert_eq!(
+                slashed["id_commitment"],
+                hex::encode(fr_to_bytes_le(&keys.id_commitment()))
+            );
+            assert_eq!(
+                slashed["identity_secret"],
+                hex::encode(fr_to_bytes_le(&keys.identity_secret()))
+            );
+            assert_eq!(slashed["lez_block_id"], lez_block_id);
+        }
+
+        // 2. Query [3200, 3800] where the oldest in-range root (block 3, t=3000) itself has
+        //    has_removal=true and was active BEFORE from_ms=3200 -> blocks 2 and 1 still lead.
+        let Json(r2) = roots_history(
+            State(app.clone()),
+            history_query(None, 3_200, 3_800, Some(5), None),
+        )
+        .await
+        .unwrap();
+        let b2: Vec<u64> = r2["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(b2, vec![3, 2, 1]);
+        // The slash of k1 (block 3) is after the oldest root served (block 1): its secret is listed.
+        assert_eq!(r2["slashed"].as_array().unwrap().len(), 3);
+
+        // 3. Query [4500, 5500] where removal at 5000 is INSIDE [from_ms, to_ms]:
+        //    In-range: blocks 4 and 5; leading: blocks 3, 2, 1.
+        let Json(r3) = roots_history(
+            State(app.clone()),
+            history_query(None, 4_500, 5_500, Some(5), None),
+        )
+        .await
+        .unwrap();
+        let b3: Vec<u64> = r3["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(b3, vec![5, 4, 3, 2, 1]);
+
+        // 4. Query [5000, 5500] where removal at 5000 is at the boundary (from_timestamp_ms == from_ms):
+        //    Block 4 ([4000, 5000]) also overlaps from_ms=5000, so blocks 5 and 4 are in range and
+        //    blocks 3, 2, 1 lead.
+        let Json(r4) = roots_history(State(app), history_query(None, 5_000, 5_500, Some(5), None))
+            .await
+            .unwrap();
+        let b4: Vec<u64> = r4["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(b4, vec![5, 4, 3, 2, 1]);
+    }
+
+    /// LEZ clock regressions never produce inverted `[from_timestamp_ms, to_timestamp_ms]`
+    /// intervals or drop overlapping roots; pre-upgrade stores without indexed timestamps
+    /// return `503 Service Unavailable`.
+    #[tokio::test]
+    async fn test_roots_history_clock_regression_and_missing_timestamps() {
+        let mut state = NodeState::open_temporary(false).unwrap();
+        state
+            .apply_lez_adopted(&block_at(1, 5_000, vec![registered(1)]))
+            .unwrap();
+        adopt_batch(&mut state, 1, Some(10));
+        // Clock regresses from 5000 to 4500 at block 2, then advances to 6000 at block 3.
+        state
+            .apply_lez_adopted(&block_at(2, 4_500, vec![registered(2)]))
+            .unwrap();
+        adopt_batch(&mut state, 2, Some(20));
+        state
+            .apply_lez_adopted(&block_at(3, 6_000, vec![registered(3)]))
+            .unwrap();
+        adopt_batch(&mut state, 3, Some(30));
+        let app = app(state, "sequencer");
+
+        let Json(resp) = roots_history(
+            State(app.clone()),
+            history_query(None, 4_600, 5_500, Some(5), None),
+        )
+        .await
+        .unwrap();
+        let list = resp["roots"].as_array().unwrap();
+        for entry in list {
+            assert!(
+                entry["from_timestamp_ms"].as_u64().unwrap()
+                    <= entry["to_timestamp_ms"].as_u64().unwrap()
+            );
+        }
+        let blocks: Vec<u64> = list
+            .iter()
+            .map(|r| r["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(blocks, vec![2, 1]);
+
+        // Pre-upgrade store missing `root_timestamps_by_block` -> 503 Service Unavailable.
+        {
+            let mut st = app.state.write().unwrap();
+            st.lez.head_mut().only_mut().clear_root_timestamps();
+        }
+        let (code, Json(err)) = roots_history(
+            State(app.clone()),
+            history_query(None, 4_600, 5_500, Some(5), None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err["error"].as_str().unwrap().contains("REBUILD_TREE=true"));
+
+        // Mirror head behind an adopted batch -> transient 503 catch-up message.
+        {
+            let mut st = app.state.write().unwrap();
+            st.apply_lez_conflict();
+        }
+        let (code, Json(err)) =
+            roots_history(State(app), history_query(None, 4_600, 5_500, Some(5), None))
+                .await
+                .unwrap_err();
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            err["error"],
+            "zone LEZ mirror is catching up; retry shortly"
+        );
+    }
+
+    /// Assert what a reader may rely on in a `/roots/history` answer: the cap, no empty root, no
+    /// inverted interval, no root listed twice.
+    fn assert_roots_history_invariants(roots: &[Value]) {
+        assert!(roots.len() <= MAX_HISTORY_ROOTS);
+        let zero = hex::encode([0u8; 32]);
+        for (i, r) in roots.iter().enumerate() {
+            assert_ne!(r["root"].as_str().unwrap(), zero);
+            let r_from = r["from_timestamp_ms"].as_u64().unwrap();
+            let r_to = r["to_timestamp_ms"].as_u64().unwrap();
+            assert!(
+                r_from <= r_to,
+                "inverted timestamps at {i}: {r_from} > {r_to}"
+            );
+            let r_root = r["root"].as_str().unwrap();
+            let r_block = r["to_lez_block_id"].as_u64().unwrap();
+            assert!(
+                !roots[..i].iter().any(|o| {
+                    o["root"].as_str().unwrap() == r_root
+                        && o["to_lez_block_id"].as_u64().unwrap() == r_block
+                }),
+                "duplicate root at {i}"
+            );
+        }
+    }
+
+    /// Clock regression combined with a `slash` keeps the roots from before the removal, and
+    /// never skips a root inside a non-contiguous overlap.
+    #[tokio::test]
+    async fn test_roots_history_clock_regression_with_removal() {
+        let k1 = keys();
+        let mut state = NodeState::open_temporary(false).unwrap();
+        // Block 1 (t=5000): insert k1 -> [5000, 5000]
+        state
+            .apply_lez_adopted(&block_at(
+                1,
+                5_000,
+                vec![register(fr_to_bytes_le(&k1.id_commitment()))],
+            ))
+            .unwrap();
+        adopt_batch(&mut state, 1, Some(10));
+        // Block 2 (t=4500, clock regression): slash k1 -> [4500, 6000], has_removal=true
+        state
+            .apply_lez_adopted(&block_at(2, 4_500, vec![slash(&k1, 2)]))
+            .unwrap();
+        adopt_batch(&mut state, 2, Some(20));
+        // Block 3 (t=6000): insert id(3) -> [6000, 6000]
+        state
+            .apply_lez_adopted(&block_at(3, 6_000, vec![registered(3)]))
+            .unwrap();
+        adopt_batch(&mut state, 3, Some(30));
+        let app1 = app(state, "sequencer");
+
+        // Query [4900, 5500]: both block 1 and block 2 overlap; block 2 removes a leaf with
+        // from_timestamp_ms=4500 < 4900 and block 1 is still listed.
+        let Json(resp) = roots_history(
+            State(app1),
+            history_query(None, 4_900, 5_500, Some(5), None),
+        )
+        .await
+        .unwrap();
+        let list = resp["roots"].as_array().unwrap();
+        assert_roots_history_invariants(list);
+        let blocks: Vec<u64> = list
+            .iter()
+            .map(|r| r["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(blocks, vec![2, 1]);
+        assert_eq!(list[0]["has_removal"], true);
+        assert_eq!(list[1]["has_removal"], false);
+
+        // Non-contiguous overlap case: block 1 (t=5000, insert), block 2 (t=4000, slash,
+        // [4000, 4200]), block 3 (t=4200, insert, [4200, 5500]), block 4 (t=5500, insert).
+        // Query [4900, 5200]: blocks 1 and 3 match pointwise while block 2 does not; contiguous
+        // in_range includes block 2 -> [3, 2, 1].
+        let k2 = keys();
+        let mut state2 = NodeState::open_temporary(false).unwrap();
+        state2
+            .apply_lez_adopted(&block_at(
+                1,
+                5_000,
+                vec![register(fr_to_bytes_le(&k2.id_commitment()))],
+            ))
+            .unwrap();
+        adopt_batch(&mut state2, 1, Some(10));
+        state2
+            .apply_lez_adopted(&block_at(2, 4_000, vec![slash(&k2, 2)]))
+            .unwrap();
+        adopt_batch(&mut state2, 2, Some(20));
+        state2
+            .apply_lez_adopted(&block_at(3, 4_200, vec![registered(3)]))
+            .unwrap();
+        adopt_batch(&mut state2, 3, Some(30));
+        state2
+            .apply_lez_adopted(&block_at(4, 5_500, vec![registered(4)]))
+            .unwrap();
+        adopt_batch(&mut state2, 4, Some(40));
+        let app2 = app(state2, "sequencer");
+
+        let Json(resp2) = roots_history(
+            State(app2),
+            history_query(None, 4_900, 5_200, Some(5), None),
+        )
+        .await
+        .unwrap();
+        let list2 = resp2["roots"].as_array().unwrap();
+        assert_roots_history_invariants(list2);
+        let blocks2: Vec<u64> = list2
+            .iter()
+            .map(|r| r["to_lez_block_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(blocks2, vec![3, 2, 1]);
+    }
+
+    /// Multi-registry `?registry=` selection works on `/roots/history`, and superseded batches
+    /// are excluded.
+    #[tokio::test]
+    async fn test_roots_history_multi_registry_and_superseded() {
+        use crate::lez::test_blocks::{mix_config_account, mix_initialize, mix_register, of_mix};
+        let mut state =
+            NodeState::open_temporary_of(&[config_account(), mix_config_account()], false).unwrap();
+        state
+            .apply_lez_adopted(&block(
+                1,
+                vec![
+                    registered(1),
+                    of_mix(mix_initialize()),
+                    of_mix(mix_register(1)),
+                ],
+            ))
+            .unwrap();
+        adopt_batch(&mut state, 1, Some(10));
+        // Block 2 changes only mix.
+        state
+            .apply_lez_adopted(&block(2, vec![of_mix(mix_register(2))]))
+            .unwrap();
+        adopt_batch(&mut state, 2, Some(20));
+
+        let relay_id = registry_id();
+        let mix_id = RegistryId::parse(&format!(
+            "logos:test:{}",
+            hex::encode(mix_config_account().value())
+        ))
+        .unwrap();
+        let app = AppState {
+            state: Arc::new(RwLock::new(state)),
+            registries: vec![relay_id.clone(), mix_id.clone()],
+            registration_program: "test".into(),
+            zone_channel_id: "aa".repeat(32),
+            lez_channel_id: "01".repeat(32),
+            sequencer_key: Some("0c".repeat(32)),
+            mode: "sequencer".into(),
+        };
+
+        // Missing `?registry=` on a multi-registry zone -> 400 Bad Request.
+        let (code, _) = roots_history(
+            State(app.clone()),
+            history_query(None, 1_000, 2_000, None, None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        // Relay has 1 root (produced at block 1, carried to block 2).
+        let Json(relay) = roots_history(
+            State(app.clone()),
+            history_query(Some(&relay_id.canonical()), 1_000, 2_000, Some(5), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(relay["roots"].as_array().unwrap().len(), 1);
+        assert_eq!(relay["roots"][0]["from_lez_block_id"], 1);
+        assert_eq!(relay["roots"][0]["to_lez_block_id"], 2);
+
+        // Mix has 2 roots (block 2 and block 1).
+        let Json(mix) = roots_history(
+            State(app.clone()),
+            history_query(Some(&mix_id.canonical()), 1_000, 2_000, Some(5), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mix["roots"].as_array().unwrap().len(), 2);
+        assert_eq!(mix["roots"][0]["to_lez_block_id"], 2);
+        assert_eq!(mix["roots"][1]["to_lez_block_id"], 1);
+        let superseded_mix_root = mix["roots"][0]["root"].as_str().unwrap().to_owned();
+
+        // Simulate a LEZ reorg at block 2: a correction batch supersedes the old block 2 batch
+        // and `/roots/history` excludes the superseded root.
+        {
+            let mut st = app.state.write().unwrap();
+            st.apply_lez_conflict();
+            st.apply_lez_adopted(&block(
+                1,
+                vec![
+                    registered(1),
+                    of_mix(mix_initialize()),
+                    of_mix(mix_register(1)),
+                ],
+            ))
+            .unwrap();
+            st.apply_lez_adopted(&block(2, vec![of_mix(mix_register(9))]))
+                .unwrap();
+            let correction = st.correction_batch().unwrap();
+            let parent = st.zone.parent();
+            st.record_publish(MsgId::from([3; 32]), parent, &correction);
+            st.mark_adopted_up_to([3; 32]);
+        }
+        let Json(mix_after) = roots_history(
+            State(app),
+            history_query(Some(&mix_id.canonical()), 1_000, 2_000, Some(5), None),
+        )
+        .await
+        .unwrap();
+        let after_roots = mix_after["roots"].as_array().unwrap();
+        assert_eq!(after_roots.len(), 2);
+        assert_eq!(after_roots[0]["to_lez_block_id"], 2);
+        assert_ne!(
+            after_roots[0]["root"].as_str().unwrap(),
+            superseded_mix_root
+        );
+        assert_eq!(after_roots[1]["to_lez_block_id"], 1);
     }
 }
